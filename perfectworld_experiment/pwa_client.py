@@ -5,16 +5,21 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import re
+import threading
 import unicodedata
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import requests
+from requests.adapters import HTTPAdapter
 
+from .native_signer import PerfectWorldSigningError
 from .pwa_protocol import (
+    PerfectWorldProtocolError,
     WEB_API_BASE,
     build_api_headers,
     build_demo_url,
     build_download_headers,
+    build_plain_download_headers,
     build_signature_params,
     build_signed_params,
     decode_api_payload,
@@ -45,6 +50,21 @@ class PerfectWorldError(RuntimeError):
 
 class PerfectWorldDependencyError(PerfectWorldError):
     pass
+
+
+class PerfectWorldSigningBlockedError(PerfectWorldDependencyError):
+    """Target map matches were found unsigned, but demo URL signing failed."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        map_name: str,
+        discovered_match_ids: Sequence[str] = (),
+    ):
+        super().__init__(message)
+        self.map_name = map_name
+        self.discovered_match_ids = tuple(discovered_match_ids)
 
 
 class PerfectWorldLookupError(PerfectWorldError):
@@ -135,15 +155,26 @@ class PerfectWorldClient:
         metadata_fetcher: Callable[..., Iterable[Any]] | None = None,
         header_builder: Callable[[str], dict[str, str]] | None = None,
         session: requests.Session | None = None,
+        detail_cache: dict[
+            str, tuple[str | None, int | str | None, bool, str | None] | None
+        ]
+        | None = None,
+        detail_cache_lock: threading.Lock | None = None,
     ):
         self.steamid = validate_steamid(steamid)
         self._access_token = validate_access_token(access_token)
-        self._session = session or requests.Session()
+        if session is not None:
+            self._session = session
+        else:
+            owned_session = requests.Session()
+            adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+            owned_session.mount("https://", adapter)
+            owned_session.mount("http://", adapter)
+            self._session = owned_session
         self._metadata_fetcher = metadata_fetcher or self._fetch_metadata
         self._header_builder = header_builder or self._build_headers
-        self._detail_cache: dict[
-            str, tuple[str | None, int | str | None, bool] | None
-        ] = {}
+        self._detail_cache = detail_cache if detail_cache is not None else {}
+        self._detail_cache_lock = detail_cache_lock or threading.Lock()
 
     def resolve_player(self, identity: str) -> PerfectWorldPlayer:
         """Resolve an exact Perfect World nickname or SteamID64.
@@ -213,7 +244,14 @@ class PerfectWorldClient:
             raise PerfectWorldLookupError("完美平台用户名不唯一，请改用 SteamID64")
         return next(iter(matches.values()))
 
-    def _fetch_metadata(self, target_steamid: str, access_token: str, *, size: int) -> list[_Metadata]:
+    def _fetch_metadata(
+        self,
+        target_steamid: str,
+        access_token: str,
+        *,
+        size: int,
+        skip_match_ids: set[str] | None = None,
+    ) -> list[_Metadata]:
         params = build_signed_params(
             {"access_token": access_token, "size": size, "uid": target_steamid}
         )
@@ -235,27 +273,29 @@ class PerfectWorldClient:
             # Requests exceptions can contain the signed URL, so never expose them.
             raise PerfectWorldLookupError("完美平台对局查询失败") from exc
 
+        skipped = skip_match_ids or set()
         output: list[_Metadata] = []
         for row in _records(payload):
             match_id = next((str(row[key]) for key in ("match", "match_id", "matchId") if row.get(key)), "")
-            if not MATCH_ID_RE.fullmatch(match_id):
+            if not MATCH_ID_RE.fullmatch(match_id) or match_id in skipped:
                 continue
+            skipped.add(match_id)
             map_value = row.get("map") or row.get("map_name")
             cup_id = row.get("cup_id")
             downloadable = True
+            direct_url: str | None = None
             if map_value is None:
                 detail = self._fetch_match_detail(match_id, access_token)
                 if detail is None:
                     continue
-                map_value, cup_id, downloadable = detail
+                map_value, cup_id, downloadable, direct_url = detail
+            demo_url = ""
+            if downloadable:
+                demo_url = direct_url or build_demo_url(match_id, cup_id or 0, access_token)
             output.append(
                 _Metadata(
                     match_id=match_id,
-                    demo_url=(
-                        build_demo_url(match_id, cup_id or 0, access_token)
-                        if downloadable
-                        else ""
-                    ),
+                    demo_url=demo_url,
                     map_name=str(map_value) if map_value is not None else None,
                 )
             )
@@ -265,16 +305,18 @@ class PerfectWorldClient:
         self,
         match_id: str,
         access_token: str,
-    ) -> tuple[str | None, int | str | None, bool] | None:
-        if match_id in self._detail_cache:
-            return self._detail_cache[match_id]
+    ) -> tuple[str | None, int | str | None, bool, str | None] | None:
+        with self._detail_cache_lock:
+            if match_id in self._detail_cache:
+                return self._detail_cache[match_id]
         body = json.dumps({"match_id": match_id}, ensure_ascii=False, separators=(",", ":"))
+        sig_params = build_signature_params(body)
         headers = build_api_headers(self.steamid, access_token)
         headers["Content-Type"] = "application/json;charset=UTF-8"
         try:
             response = self._session.post(
                 WEB_API_BASE + "/match-api/detail",
-                params=build_signature_params(body),
+                params=sig_params,
                 headers=headers,
                 data=body.encode("utf-8"),
                 timeout=(10, 20),
@@ -282,14 +324,17 @@ class PerfectWorldClient:
             response.raise_for_status()
             envelope = response.json()
             if not isinstance(envelope, Mapping) or int(envelope.get("code", -1)) != 0:
-                self._detail_cache[match_id] = None
+                with self._detail_cache_lock:
+                    self._detail_cache[match_id] = None
                 return None
-            data = envelope.get("data")
+            data = decode_api_payload(envelope)
             if not isinstance(data, Mapping):
-                self._detail_cache[match_id] = None
+                with self._detail_cache_lock:
+                    self._detail_cache[match_id] = None
                 return None
-        except (requests.RequestException, ValueError):
-            self._detail_cache[match_id] = None
+        except (requests.RequestException, ValueError, PerfectWorldProtocolError):
+            with self._detail_cache_lock:
+                self._detail_cache[match_id] = None
             return None
 
         # Current client (2026) detail shape.
@@ -303,17 +348,30 @@ class PerfectWorldClient:
                 map_name = base_info.get("map") or base_info.get("map_name")
             cup_id = base_info.get("cup_id") or base_info.get("cupId")
             downloadable = True
+            direct_url: str | None = None
             if isinstance(demo_info, Mapping):
                 available = demo_info.get("demo_is_available")
                 if available is None:
                     available = demo_info.get("demoIsAvailable")
-                downloadable = available is not False and demo_info.get("expired") is not True
+                disabled = demo_info.get("is_disabled")
+                if disabled is None:
+                    disabled = demo_info.get("isDisabled")
+                downloadable = (
+                    available is not False
+                    and demo_info.get("expired") is not True
+                    and disabled is not True
+                )
+                raw_url = demo_info.get("demo_url") or demo_info.get("demoUrl")
+                if isinstance(raw_url, str) and raw_url.strip().casefold().startswith("https://"):
+                    direct_url = raw_url.strip()
             result = (
                 str(map_name) if map_name is not None else None,
                 cup_id,
                 downloadable,
+                direct_url,
             )
-            self._detail_cache[match_id] = result
+            with self._detail_cache_lock:
+                self._detail_cache[match_id] = result
             return result
 
         # Older report shape retained for compatibility with archived records.
@@ -322,37 +380,73 @@ class PerfectWorldClient:
         if isinstance(report, Mapping):
             map_name = report.get("map") or report.get("map_name")
             cup_id = cup.get("id") if isinstance(cup, Mapping) else data.get("cup_id")
+            raw_url = report.get("demo_url") or report.get("demoUrl")
+            direct_url = (
+                raw_url.strip()
+                if isinstance(raw_url, str) and raw_url.strip().casefold().startswith("https://")
+                else None
+            )
             result = (
                 str(map_name) if map_name is not None else None,
                 cup_id,
                 not bool(report.get("no_demo")),
+                direct_url,
             )
-            self._detail_cache[match_id] = result
+            with self._detail_cache_lock:
+                self._detail_cache[match_id] = result
             return result
-        self._detail_cache[match_id] = None
+        with self._detail_cache_lock:
+            self._detail_cache[match_id] = None
         return None
 
-    def _build_headers(self, steamid: str) -> dict[str, str]:
-        return build_download_headers(steamid, session=self._session)
-
-    def recent(
+    def _fetch_match_list_page(
         self,
+        target_steamid: str,
+        access_token: str,
         *,
-        limit: int = 20,
-        target_steamid: str | None = None,
-    ) -> list[PerfectWorldDemo]:
-        """Return newest records across maps; signed URLs remain in memory only."""
-        if not 1 <= int(limit) <= 20:
-            raise ValueError("limit 必须在 1 到 20 之间")
-        target = validate_steamid(target_steamid or self.steamid)
+        page: int,
+        page_size: int = 15,
+    ) -> list[Mapping[str, object]]:
+        """Query the unsigned paginated ladder match-list endpoint."""
+        headers = {
+            "User-Agent": "CSMatchHelper/3 PerfectWebLogin",
+            "Referer": "https://client.wmpvp.com",
+            "PwaSteamId": self.steamid,
+        }
         try:
-            metadata = self._metadata_fetcher(
-                target, self._access_token, size=int(limit)
+            response = self._session.get(
+                WEB_API_BASE + "/user-info/match-list",
+                params={
+                    "access_token": access_token,
+                    "uid": target_steamid,
+                    "page": str(page),
+                    "page_size": str(page_size),
+                    "game_types": "12",
+                },
+                headers=headers,
+                timeout=(10, 20),
             )
-        except PerfectWorldLookupError:
-            raise
-        except Exception as exc:
-            raise PerfectWorldLookupError("完美平台对局查询失败") from exc
+            response.raise_for_status()
+            envelope = response.json()
+            if not isinstance(envelope, Mapping) or int(envelope.get("code", -1)) != 0:
+                return []
+            payload = decode_api_payload(envelope)
+        except Exception:
+            return []
+        if not isinstance(payload, Mapping) or not isinstance(payload.get("list"), list):
+            return []
+        return [row for row in payload["list"] if isinstance(row, Mapping)]
+
+    def _build_headers(self, steamid: str) -> dict[str, str]:
+        try:
+            return build_download_headers(steamid, session=self._session)
+        except PerfectWorldProtocolError:
+            return build_plain_download_headers(steamid)
+
+    def _normalize_metadata(
+        self,
+        metadata: Iterable[Any] | None,
+    ) -> list[PerfectWorldDemo]:
         output: list[PerfectWorldDemo] = []
         seen: set[str] = set()
         for item in metadata or []:
@@ -371,6 +465,26 @@ class PerfectWorldClient:
             ))
         return output
 
+    def recent(
+        self,
+        *,
+        limit: int = 20,
+        target_steamid: str | None = None,
+    ) -> list[PerfectWorldDemo]:
+        """Return newest records across maps; signed URLs remain in memory only."""
+        if not 1 <= int(limit) <= 20:
+            raise ValueError("limit 必须在 1 到 20 之间")
+        target = validate_steamid(target_steamid or self.steamid)
+        try:
+            metadata = self._metadata_fetcher(
+                target, self._access_token, size=int(limit)
+            )
+        except (PerfectWorldLookupError, PerfectWorldDependencyError, PerfectWorldSigningError):
+            raise
+        except Exception as exc:
+            raise PerfectWorldLookupError("完美平台对局查询失败") from exc
+        return self._normalize_metadata(metadata)
+
     def discover(
         self,
         *,
@@ -383,29 +497,120 @@ class PerfectWorldClient:
             raise ValueError(f"不支持的地图：{map_name}")
         if not 1 <= int(limit) <= 20:
             raise ValueError("limit 必须在 1 到 20 之间")
-        fetch_size = min(20, max(int(limit) * 4, int(limit)))
-        metadata = self.recent(
-            limit=fetch_size,
-            target_steamid=target_steamid,
-        )
+
+        if self._metadata_fetcher != self._fetch_metadata:
+            fetch_size = min(20, max(int(limit) * 4, int(limit)))
+            metadata = self.recent(
+                limit=fetch_size,
+                target_steamid=target_steamid,
+            )
+            demos: list[PerfectWorldDemo] = []
+            seen: set[str] = set()
+            for item in metadata:
+                if item.map_name != wanted_map or item.match_id in seen:
+                    continue
+                seen.add(item.match_id)
+                demos.append(item)
+                if len(demos) >= limit:
+                    break
+            return demos
+
+        target = validate_steamid(target_steamid or self.steamid)
         demos: list[PerfectWorldDemo] = []
         seen: set[str] = set()
-        for item in metadata or []:
-            match_id = item.match_id
-            demo_url = item.demo_url
-            item_map = item.map_name
-            if item_map != wanted_map or not isinstance(demo_url, str) or not demo_url:
-                continue
-            try:
-                safe_match_id = validate_match_id(match_id)
-            except ValueError:
-                continue
-            if safe_match_id in seen:
-                continue
-            seen.add(safe_match_id)
-            demos.append(PerfectWorldDemo(safe_match_id, demo_url, item_map))
-            if len(demos) >= limit:
+        inspected: set[str] = set()
+        signing_unavailable = False
+        unsigned_discovered: list[str] = []
+
+        # 1. Filter by map first via /user-info/match-list so we never waste
+        # /match-api/detail calls on other maps.
+        for page in range(1, 6):
+            if len(demos) + len(unsigned_discovered) >= limit:
                 break
+            rows = self._fetch_match_list_page(
+                target, self._access_token, page=page, page_size=15
+            )
+            if not rows:
+                break
+            for row in rows:
+                if len(demos) + len(unsigned_discovered) >= limit:
+                    break
+                raw_id = next(
+                    (str(row[key]) for key in ("match", "match_id", "matchId") if row.get(key)),
+                    "",
+                )
+                try:
+                    safe_match_id = validate_match_id(raw_id)
+                except ValueError:
+                    continue
+                if safe_match_id in inspected:
+                    continue
+                inspected.add(safe_match_id)
+                raw_map = row.get("map")
+                if isinstance(raw_map, Mapping):
+                    row_map = normalize_map_name(
+                        raw_map.get("name_en") or raw_map.get("name_cn")
+                    )
+                else:
+                    row_map = normalize_map_name(
+                        raw_map or row.get("map_name") or row.get("mapName")
+                    )
+                match_result = row.get("match_result")
+                if row_map is None and isinstance(match_result, Mapping):
+                    row_map = normalize_map_name(match_result.get("map"))
+                if row_map is not None and row_map != wanted_map:
+                    continue
+                if signing_unavailable:
+                    if row_map == wanted_map:
+                        unsigned_discovered.append(safe_match_id)
+                    continue
+                try:
+                    detail = self._fetch_match_detail(safe_match_id, self._access_token)
+                    if detail is None:
+                        continue
+                    detail_map, cup_id, downloadable, direct_url = detail
+                    if normalize_map_name(detail_map) != wanted_map or not downloadable:
+                        continue
+                    demo_url = direct_url or build_demo_url(
+                        safe_match_id, cup_id or 0, self._access_token
+                    )
+                except PerfectWorldSigningError:
+                    signing_unavailable = True
+                    if row_map == wanted_map:
+                        unsigned_discovered.append(safe_match_id)
+                    continue
+                seen.add(safe_match_id)
+                demos.append(PerfectWorldDemo(safe_match_id, demo_url, wanted_map))
+            if len(rows) < 15:
+                break
+
+        # 2. Supplement via /user-info/recent-ladder-score-list when match-list
+        # yielded fewer than `limit` demos (e.g., empty match-list response).
+        if len(demos) < limit and not signing_unavailable:
+            fetch_size = min(20, max(int(limit) * 4, int(limit)))
+            try:
+                raw_recent = self._fetch_metadata(
+                    target,
+                    self._access_token,
+                    size=fetch_size,
+                    skip_match_ids=set(inspected),
+                )
+                for item in self._normalize_metadata(raw_recent):
+                    if item.map_name != wanted_map or item.match_id in seen:
+                        continue
+                    seen.add(item.match_id)
+                    demos.append(item)
+                    if len(demos) >= limit:
+                        break
+            except (PerfectWorldSigningError, PerfectWorldDependencyError):
+                signing_unavailable = True
+
+        if signing_unavailable and not demos and unsigned_discovered:
+            raise PerfectWorldSigningBlockedError(
+                f"已发现 {len(unsigned_discovered)} 场 {wanted_map} 历史对局，但当前完美客户端签名组件（PvpAlive.dll）版本不兼容，无法生成 Demo 下载签名",
+                map_name=wanted_map,
+                discovered_match_ids=tuple(unsigned_discovered),
+            )
         return demos
 
     def build_download_headers(self) -> dict[str, str]:

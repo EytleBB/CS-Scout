@@ -1413,3 +1413,231 @@ def test_index_wires_the_pre_match_panel():
     assert "/static/prep.js" in html
     # The renderer must load before the app script that calls it.
     assert html.index("/static/prep.js") < html.index("/static/app.js")
+
+
+def test_pwa_config_accepts_and_validates_auto_analyze(
+    monkeypatch, isolated_web_state
+):
+    monkeypatch.setattr(web_server.config, "LOCAL_MODE", True)
+    monkeypatch.setattr(web_server.config, "HOST", "127.0.0.1")
+
+    class FakeService:
+        def __init__(self):
+            self.started = 0
+            self.calls = []
+
+        def start(self):
+            self.started += 1
+
+        def configure(self, *, max_demos, auto_analyze=None):
+            self.calls.append((max_demos, auto_analyze))
+            result = {"max_demos": max_demos, "busy": False}
+            if auto_analyze is not None:
+                result["auto_analyze"] = auto_analyze
+            return result
+
+    service = FakeService()
+    monkeypatch.setattr(web_server, "_pwa_service", service)
+    client = web_server.app.test_client()
+
+    bad = client.post(
+        "/api/pwa/config", json={"max_demos": 4, "auto_analyze": "yes"}
+    )
+    assert bad.status_code == 400
+
+    good = client.post(
+        "/api/pwa/config", json={"max_demos": 5, "auto_analyze": True}
+    )
+    assert good.status_code == 200
+    assert good.get_json() == {
+        "max_demos": 5, "auto_analyze": True, "busy": False
+    }
+    assert service.calls == [(5, True)]
+
+    prep = client.get("/api/prep/current")
+    assert prep.headers["Cache-Control"] == "no-store"
+
+    html = client.get("/").get_data(as_text=True)
+    assert 'id="pwa-auto-analyze"' in html
+    assert 'id="fivee-auto-analyze"' in html
+
+
+def test_fivee_config_auto_analyze_and_prep_current_platform(
+    monkeypatch, isolated_web_state
+):
+    monkeypatch.setattr(web_server.config, "LOCAL_MODE", True)
+    monkeypatch.setattr(web_server.config, "HOST", "127.0.0.1")
+
+    fivee_panel = {
+        "available": True,
+        "source": "fivee",
+        "match_id": "g161-live",
+        "map": "de_mirage",
+        "own_side": 1,
+        "teams": [
+            {"side": 1, "label": "ours", "players": []},
+            {"side": 2, "label": "theirs", "players": []},
+        ],
+        "unassigned": [],
+        "stats_coverage": {"with_stats": 10, "total": 10},
+    }
+
+    class FakeFiveEService:
+        def __init__(self):
+            self.started = 0
+            self.calls = []
+
+        def start(self):
+            self.started += 1
+
+        def configure(self, *, max_demos, mode, auto_analyze=None):
+            self.calls.append((max_demos, mode, auto_analyze))
+            result = {"max_demos": max_demos, "mode": mode, "busy": False}
+            if auto_analyze is not None:
+                result["auto_analyze"] = auto_analyze
+            return result
+
+        def snapshot(self):
+            return {
+                "platform": "fivee",
+                "phase": "awaiting_confirmation",
+                "cdp_listening": True,
+                "auto_analyze": True,
+                "prep": dict(fivee_panel),
+                "targets": [],
+                "team_options": [],
+            }
+
+    class EmptyPwaService:
+        def snapshot(self):
+            return {"prep": None, "log": {"file_mtime": None}}
+
+    fivee_service = FakeFiveEService()
+    monkeypatch.setattr(web_server, "_fivee_service", fivee_service)
+    monkeypatch.setattr(web_server, "_pwa_service", EmptyPwaService())
+    client = web_server.app.test_client()
+
+    bad = client.post(
+        "/api/5e/config", json={"max_demos": 4, "mode": "fast", "auto_analyze": "yes"}
+    )
+    assert bad.status_code == 400
+
+    good = client.post(
+        "/api/5e/config", json={"max_demos": 5, "mode": "fast", "auto_analyze": True}
+    )
+    assert good.status_code == 200
+    assert good.get_json() == {
+        "max_demos": 5, "mode": "fast", "auto_analyze": True, "busy": False
+    }
+    assert fivee_service.calls == [(5, "fast", True)]
+
+    explicit_fivee = client.get("/api/prep/current?platform=5e")
+    assert explicit_fivee.status_code == 200
+    body = explicit_fivee.get_json()
+    assert body["source"] == "fivee"
+    assert body["map"] == "de_mirage"
+    assert body["fresh"] is True
+
+    # Default /api/prep/current falls back to active 5E panel when PWA has no match.
+    fallback = client.get("/api/prep/current")
+    assert fallback.status_code == 200
+    assert fallback.get_json()["source"] == "fivee"
+
+    # /api/5e/status also surfaces prep.fresh directly.
+    status_body = client.get("/api/5e/status").get_json()
+    assert status_body["prep"]["source"] == "fivee"
+    assert status_body["prep"]["fresh"] is True
+
+
+def test_fivee_auto_analyze_respects_pwa_analysis_mutex(
+    monkeypatch, isolated_web_state
+):
+    monkeypatch.setattr(web_server.maps, "available_maps", lambda: ["de_mirage"])
+
+    class FakeFiveEService:
+        def analysis_payload(self, *, map_override=""):
+            return {
+                "usernames": [f"Opp{i}" for i in range(5)],
+                "player_hints": [{"username": f"Opp{i}", "domain": f"opp-{i}", "steamid": f"7656119800000{i:04d}"} for i in range(5)],
+                "map": map_override or "de_mirage",
+                "max_demos": 4,
+                "mode": "fast",
+            }
+
+        def mark_analysis_started(self, _analysis_id=None):
+            raise AssertionError("mutex should reject while PWA analysis holds slot")
+
+    with web_server.state_lock:
+        web_server._pwa_analysis_token = 42
+
+    assert web_server._trigger_fivee_auto_analysis(FakeFiveEService()) is False
+
+
+def test_pwa_auth_routes_and_verify_only_config_are_local_only(
+    monkeypatch, isolated_web_state
+):
+    monkeypatch.setattr(web_server.config, "LOCAL_MODE", False)
+    client = web_server.app.test_client()
+    assert client.get("/api/pwa/auth/status").status_code == 404
+    assert client.post("/api/pwa/auth/qr/start").status_code == 404
+    assert client.post("/api/pwa/auth/cancel").status_code == 404
+    assert client.post("/api/pwa/auth/clear").status_code == 404
+
+    monkeypatch.setattr(web_server.config, "LOCAL_MODE", True)
+
+    class FakePwaService:
+        def __init__(self):
+            self.configured = []
+
+        def start(self):
+            pass
+
+        def configure(self, **kwargs):
+            self.configured.append(kwargs)
+            return {**kwargs, "busy": False}
+
+        def auth_status(self):
+            return {"phase": "idle", "authenticated": False}
+
+        def start_qr_login(self):
+            return {
+                "phase": "waiting_scan",
+                "authenticated": False,
+                "qr_image_data_url": "data:image/svg+xml;base64,PHN2Zz4=",
+            }
+
+        def cancel_qr_login(self):
+            return {"phase": "idle", "authenticated": False}
+
+        def clear_auth(self):
+            return {"phase": "idle", "authenticated": False}
+
+    fake = FakePwaService()
+    monkeypatch.setattr(web_server, "_pwa_service", fake)
+
+    cfg = client.post(
+        "/api/pwa/config",
+        json={"max_demos": 4, "auto_analyze": True, "verify_only": True},
+    )
+    assert cfg.status_code == 200
+    assert cfg.get_json() == {
+        "max_demos": 4,
+        "auto_analyze": True,
+        "verify_only": True,
+        "busy": False,
+    }
+    assert fake.configured[-1] == {
+        "max_demos": 4,
+        "auto_analyze": True,
+        "verify_only": True,
+    }
+    assert client.post(
+        "/api/pwa/config", json={"max_demos": 4, "verify_only": "yes"}
+    ).status_code == 400
+
+    assert client.get("/api/pwa/auth/status").get_json()["phase"] == "idle"
+    qr = client.post("/api/pwa/auth/qr/start").get_json()
+    assert qr["phase"] == "waiting_scan"
+    assert qr["qr_image_data_url"].startswith("data:image/svg+xml;base64,")
+    assert client.post("/api/pwa/auth/cancel").status_code == 200
+    assert client.post("/api/pwa/auth/clear").status_code == 200

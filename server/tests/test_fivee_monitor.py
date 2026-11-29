@@ -540,3 +540,333 @@ def test_completed_analysis_keeps_confirmed_roster_for_retry(success):
     assert service.analysis_payload()["usernames"] == [
         f"Opponent {index}" for index in range(1, 6)
     ]
+
+
+def test_cdp_targets_fall_back_to_other_fivee_subdomain_when_primary_missing(monkeypatch):
+    targets = [
+        {
+            "id": "sub",
+            "type": "page",
+            "url": "https://arena-v2.5eplay.com/match",
+            "webSocketDebuggerUrl": "ws://127.0.0.1/sub",
+        },
+        {
+            "id": "evil",
+            "type": "page",
+            "url": "https://not5eplay.com/match",
+            "webSocketDebuggerUrl": "ws://127.0.0.1/evil",
+        },
+        {
+            "id": "worker",
+            "type": "worker",
+            "url": "https://arena-v2.5eplay.com/worker.js",
+            "webSocketDebuggerUrl": "ws://127.0.0.1/worker",
+        },
+    ]
+
+    class FakeResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return targets
+
+    service = fivee_monitor.FiveEAutoScoutService(
+        auto_launch=False,
+        http_session=SimpleNamespace(get=lambda *_args, **_kwargs: FakeResponse()),
+        websocket_module=object(),
+    )
+    monkeypatch.setattr(fivee_monitor, "cdp_listener_is_5e", lambda _port: True)
+
+    assert [target["id"] for target in service._cdp_targets()] == ["sub"]
+
+
+def test_resolve_match_publishes_prep_enriches_kd_and_triggers_auto_analyze_once(monkeypatch):
+    team_1 = [_uuid(i) for i in range(1, 6)]
+    team_2 = [_uuid(i) for i in range(6, 11)]
+    roster = team_1 + team_2
+    triggered = []
+
+    class FakeResponse:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self._payload
+
+    class FakeHttp:
+        def post(self, url, json=None, **_kwargs):
+            if "elo/info/batch" in url:
+                return FakeResponse({
+                    "code": 0,
+                    "data": {
+                        uid: {
+                            "modes": {
+                                "9": {
+                                    "elo": 1850 + idx,
+                                    "matchTotal": 25,
+                                    "specialData": '{"match_data":[{"is_win":1,"match_id":"m1","change_elo":20}]}',
+                                }
+                            }
+                        }
+                        for idx, uid in enumerate(roster, 1)
+                    },
+                })
+            if "map-ext/batch" in url:
+                return FakeResponse({
+                    "code": 0,
+                    "data": {
+                        uid: {
+                            "de_mirage": {
+                                "matchTotal": "10",
+                                "winTotal": "6",
+                                "perWin": 0.6,
+                                "rating": 1.12,
+                                "adr": 82.0,
+                                "rws": 10.8,
+                            }
+                        }
+                        for uid in roster
+                    },
+                })
+            return FakeResponse({
+                "code": 0,
+                "data": {
+                    uid: {
+                        "uuid": uid,
+                        "username": f"Player{idx}",
+                        "domain": f"player-{idx}",
+                        "steam_id": f"7656119800000{idx:04d}",
+                    }
+                    for idx, uid in enumerate(roster, 1)
+                },
+            })
+
+        def get(self, url, **_kwargs):
+            if "match/list" in url:
+                return FakeResponse({
+                    "code": 0,
+                    "data": [
+                        {"kill": "24", "death": "16", "round_total": "24", "is_win": "1"},
+                    ],
+                })
+            return FakeResponse({})
+
+    monkeypatch.setattr(fivee_monitor.maps, "available_maps", lambda: ["de_mirage"])
+    monkeypatch.setattr(fivee_monitor.api_client, "get_match_detail", lambda _mid: {})
+    monkeypatch.setattr(fivee_monitor, "_fetch_user_info_in_page", lambda *_a, **_kw: {})
+    monkeypatch.setattr(fivee_monitor, "_matching_map_in_page", lambda *_a, **_kw: "")
+
+    done_event = fivee_monitor.threading.Event()
+
+    def on_auto(svc):
+        triggered.append(svc.snapshot()["current_match_id"])
+        done_event.set()
+
+    service = fivee_monitor.FiveEAutoScoutService(
+        auto_launch=False,
+        auto_analyze=True,
+        on_auto_analyze=on_auto,
+        enrich_stats=True,
+        http_session=FakeHttp(),
+        websocket_module=object(),
+    )
+
+    match = {
+        "match_id": "g161-auto-1",
+        "map": "de_mirage",
+        "team_1": team_1,
+        "team_2": team_2,
+        "self_uuid": team_1[0],
+        "team_1_rooms": [team_1[:2], team_1[2:]],
+        "team_2_rooms": [team_2],
+        "target_ws_url": "",
+    }
+    service._resolve_match(match)
+    assert done_event.wait(timeout=3.0)
+    # Wait briefly for background enrichment thread using FakeHttp.
+    for _ in range(40):
+        prep = service.snapshot().get("prep")
+        if prep and prep["teams"][0]["players"][0].get("kd") == 1.5:
+            break
+        fivee_monitor.time.sleep(0.05)
+
+    snapshot = service.snapshot()
+    assert snapshot["phase"] == "awaiting_confirmation"
+    assert triggered == ["g161-auto-1"]
+    prep = snapshot["prep"]
+    assert prep["available"] is True
+    assert prep["source"] == "fivee"
+    assert prep["map"] == "de_mirage"
+    assert [t["label"] for t in prep["teams"]] == ["ours", "theirs"]
+    p1 = prep["teams"][0]["players"][0]
+    assert p1["score"] == 1851
+    assert p1["kd"] == 1.5
+    assert p1["we_avg"] == 10.8
+    assert p1["party_size"] == 2
+
+    # Completing analysis returns to awaiting_confirmation without re-triggering auto_analyze.
+    service.mark_analysis_started(99)
+    service.finish_analysis(success=True, message="完成")
+    service._maybe_trigger_auto_analyze("g161-auto-1", "de_mirage")
+    assert triggered == ["g161-auto-1"]
+
+
+def test_capture_fallback_queues_match_and_sets_watchdog_warning(monkeypatch):
+    roster = [_uuid(i) for i in range(1, 11)]
+    queued = []
+    monkeypatch.setattr(fivee_monitor.maps, "available_maps", lambda: ["de_mirage"])
+
+    service = fivee_monitor.FiveEAutoScoutService(
+        auto_launch=False,
+        capture_responses=True,
+        enrich_stats=False,
+        websocket_module=object(),
+    )
+    monkeypatch.setattr(service, "_queue_match", lambda match: queued.append(match))
+
+    sent = []
+
+    class FakeConn:
+        def send(self, raw):
+            sent.append(json.loads(raw))
+
+    conn = FakeConn()
+    # First verify zero-event watchdog after 20 ignored URLs.
+    for idx in range(20):
+        service._handle_capture_message(
+            {
+                "method": "Network.requestWillBeSent",
+                "params": {
+                    "requestId": f"ign-{idx}",
+                    "request": {"url": f"https://example.com/static/{idx}.js"},
+                },
+            },
+            conn,
+            ws_url="ws://127.0.0.1/main",
+        )
+    assert service.snapshot()["capture"].get("watchdog_warning") is True
+
+    # Feed user_info + elo_info_batch for 10 UUIDs -> fallback match queued and watchdog cleared.
+    def deliver(req_id, url, req_body, resp_body):
+        service._handle_capture_message(
+            {
+                "method": "Network.requestWillBeSent",
+                "params": {
+                    "requestId": req_id,
+                    "request": {"url": url, "method": "POST", "postData": json.dumps(req_body)},
+                },
+            },
+            conn,
+            ws_url="ws://127.0.0.1/main",
+        )
+        service._handle_capture_message(
+            {"method": "Network.loadingFinished", "params": {"requestId": req_id}},
+            conn,
+            ws_url="ws://127.0.0.1/main",
+        )
+        cmd = sent[-1]
+        service._handle_capture_message(
+            {
+                "id": cmd["id"],
+                "result": {"body": json.dumps(resp_body), "base64Encoded": False},
+            },
+            conn,
+            ws_url="ws://127.0.0.1/main",
+        )
+
+    deliver(
+        "r-user",
+        "https://platform-api.5eplay.com/api/user/info",
+        {"uuids": roster},
+        {
+            "code": 0,
+            "data": {
+                uid: {"uuid": uid, "username": f"P{i}", "domain": f"p{i}", "steam_id": f"7656119800000{i:04d}"}
+                for i, uid in enumerate(roster, 1)
+            },
+        },
+    )
+    deliver(
+        "r-elo",
+        "https://gate.5eplay.com/cranenew/http/api/data/player/elo/info/batch",
+        {"user": roster, "match_mode": [9]},
+        {"code": 0, "data": {uid: {"modes": {"9": {"elo": 1750}}} for uid in roster}},
+    )
+
+    assert len(queued) == 1
+    assert queued[0]["source"] == "cdp_capture"
+    assert queued[0]["team_1"] == roster[:5]
+    assert queued[0]["team_2"] == roster[5:]
+    assert queued[0]["target_ws_url"] == "ws://127.0.0.1/main"
+    assert "watchdog_warning" not in service.snapshot()["capture"]
+
+
+def test_pending_map_detected_after_bp_refreshes_prep_and_triggers_auto_analyze(monkeypatch):
+    team_1 = [_uuid(i) for i in range(1, 6)]
+    team_2 = [_uuid(i) for i in range(6, 11)]
+    roster = team_1 + team_2
+    triggered = []
+    done_event = fivee_monitor.threading.Event()
+
+    monkeypatch.setattr(fivee_monitor.maps, "available_maps", lambda: ["de_mirage", "de_dust2"])
+    monkeypatch.setattr(fivee_monitor.api_client, "get_match_detail", lambda _mid: {})
+    monkeypatch.setattr(fivee_monitor, "_fetch_user_info_in_page", lambda *_a, **_kw: {})
+    # At match-found, BP has not finished yet -> no map in page.
+    map_polls = iter(["", "de_mirage"])
+    monkeypatch.setattr(fivee_monitor, "_matching_map_in_page", lambda *_a, **_kw: next(map_polls))
+
+    def on_auto(svc):
+        triggered.append((svc.snapshot()["current_match_id"], svc.snapshot()["map"]))
+        done_event.set()
+
+    service = fivee_monitor.FiveEAutoScoutService(
+        auto_launch=False,
+        auto_analyze=True,
+        on_auto_analyze=on_auto,
+        enrich_stats=False,
+        websocket_module=object(),
+    )
+    with service._capture_lock:
+        service._aggregator.ingest_user_info({
+            uid: {"uuid": uid, "username": f"P{i}", "domain": f"p-{i}", "steam_id": f"7656119800000{i:04d}"}
+            for i, uid in enumerate(roster, 1)
+        })
+        service._aggregator.ingest_map_ext({
+            uid: {
+                "de_mirage": {"matchTotal": "10", "winTotal": "6", "perWin": 0.6, "rating": 1.1, "adr": 80.0, "rws": 10.5},
+                "de_dust2": {"matchTotal": "8", "winTotal": "4", "perWin": 0.5, "rating": 1.0, "adr": 75.0, "rws": 9.5},
+            }
+            for uid in roster
+        })
+
+    service._resolve_match({
+        "match_id": "g161-bp-1",
+        "map": "",
+        "team_1": team_1,
+        "team_2": team_2,
+        "self_uuid": team_1[0],
+        "target_ws_url": "ws://127.0.0.1/main",
+    })
+    service._active_target_ws_url = "ws://127.0.0.1/main"
+
+    snap_before = service.snapshot()
+    assert snap_before["phase"] == "awaiting_confirmation"
+    assert snap_before["needs_map"] is True
+    assert snap_before["map"] is None
+    assert snap_before["prep"]["teams"][0]["players"][0]["map_win_rate"] is None
+    assert triggered == []
+
+    # Next supervisor tick polls _matching_map_in_page -> BP finished with de_mirage!
+    service._poll_pending_map()
+    assert done_event.wait(timeout=3.0)
+
+    snap_after = service.snapshot()
+    assert snap_after["map"] == "de_mirage"
+    assert snap_after["needs_map"] is False
+    assert snap_after["prep"]["map"] == "de_mirage"
+    assert snap_after["prep"]["teams"][0]["players"][0]["map_win_rate"] == 0.6
+    assert triggered == [("g161-bp-1", "de_mirage")]

@@ -9,7 +9,8 @@ using System.Text;
 internal static class PwaSwapBridge
 {
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate int SwapDataDelegate(
+    [return: MarshalAs(UnmanagedType.I1)]
+    private delegate bool SwapDataDelegate(
         IntPtr input,
         UInt32 inputLength,
         IntPtr output,
@@ -95,12 +96,12 @@ internal static class PwaSwapBridge
                     Marshal.WriteByte(output, index, 0);
 
                 UInt32 outputLength = outputCapacity;
-                int result = swapData(
+                bool ok = swapData(
                     input,
                     checked((UInt32)inputBytes.Length),
                     output,
                     ref outputLength);
-                if (result == 0)
+                if (!ok)
                 {
                     Console.Error.WriteLine("swapData rejected the payload");
                     return 1;

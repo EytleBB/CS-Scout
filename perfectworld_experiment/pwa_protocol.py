@@ -29,6 +29,7 @@ RESPONSE_KEY_PREFIX = "G#r%*VCDYj6P5$mny0838MhH8d"
 PUBLIC_IP_ENDPOINTS = (
     "https://api.ipify.org/",
     "https://ifconfig.me/ip",
+    "https://ipv4.icanhazip.com",
 )
 _PUBLIC_IPV4_CACHE: str | None = None
 
@@ -128,7 +129,7 @@ def get_public_ipv4(session: requests.Session | None = None) -> str:
     client = session or requests.Session()
     for endpoint in PUBLIC_IP_ENDPOINTS:
         try:
-            response = client.get(endpoint, timeout=(5, 10))
+            response = client.get(endpoint, timeout=(3, 5))
             response.raise_for_status()
             value = response.text.strip()
             if ipaddress.ip_address(value).version == 4:
@@ -167,6 +168,20 @@ def build_x_pwa_signature(
     return f"{timestamp_value}-{encrypted.hex()}"
 
 
+def build_plain_download_headers(steamid: str) -> dict[str, str]:
+    """Build standard download headers without needing external public-IP lookup."""
+    return {
+        "User-Agent": USER_AGENT,
+        "Referer": CLIENT_REFERER,
+        "X-PWA-SteamId": steamid,
+        "PwaSteamId": steamid,
+        "x-pwa-steamid": steamid,
+        "pwasteamid": steamid,
+        "Accept-Encoding": "gzip, deflate",
+        "Accept-Language": "zh-CN",
+    }
+
+
 def build_download_headers(
     steamid: str,
     *,
@@ -175,17 +190,9 @@ def build_download_headers(
     timestamp: int | str | None = None,
 ) -> dict[str, str]:
     address = public_ip or get_public_ipv4(session)
-    return {
-        "User-Agent": USER_AGENT,
-        "Referer": CLIENT_REFERER,
-        "X-PWA-SteamId": steamid,
-        "X-PWA-Signature": build_x_pwa_signature(steamid, address, timestamp),
-        "PwaSteamId": steamid,
-        "x-pwa-steamid": steamid,
-        "pwasteamid": steamid,
-        "Accept-Encoding": "gzip, deflate",
-        "Accept-Language": "zh-CN",
-    }
+    headers = build_plain_download_headers(steamid)
+    headers["X-PWA-Signature"] = build_x_pwa_signature(steamid, address, timestamp)
+    return headers
 
 
 def build_api_headers(steamid: str, access_token: str) -> dict[str, str]:

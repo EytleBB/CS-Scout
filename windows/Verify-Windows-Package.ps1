@@ -115,7 +115,8 @@ foreach ($fileName in @(
 }
 
 $runtimePython = @(
-    "api_client.py", "combat.py", "config.py", "fivee_monitor.py", "maps.py",
+    "api_client.py", "combat.py", "config.py", "fivee_capture.py",
+    "fivee_monitor.py", "fivee_prep.py", "maps.py",
     "parse.py", "pipeline.py", "player_json.py", "web_server.py"
 )
 foreach ($fileName in $runtimePython) {
@@ -137,13 +138,17 @@ $perfectWorldRuntime = @(
     "perfectworld_experiment\auto_scout.py",
     "perfectworld_experiment\current_match.py",
     "perfectworld_experiment\demo_io.py",
+    "perfectworld_experiment\ipc_cache.py",
     "perfectworld_experiment\native_signer.py",
     "perfectworld_experiment\pipeline.py",
     "perfectworld_experiment\player_stats.py",
     "perfectworld_experiment\prep_panel.py",
+    "perfectworld_experiment\pwa_auth.py",
     "perfectworld_experiment\pwa_client.py",
     "perfectworld_experiment\pwa_protocol.py",
+    "perfectworld_experiment\pwa_web_api.py",
     "perfectworld_experiment\requirements.txt",
+    "perfectworld_experiment\watch_stage.py",
     "perfectworld_experiment\web_server.py",
     "perfectworld_experiment\native\PwaSwapBridge.cs"
 )
@@ -213,6 +218,17 @@ Assert-True ($installScript -match 'sys\.path\.insert\(0, sys\.argv\[1\]\)') `
     "Installer must import-check packages from the packaged project root."
 Assert-True ($installScript -match 'sys\.path\.insert\(0, sys\.argv\[2\]\)') `
     "Installer must import-check the 5E monitor from the packaged server directory."
+Assert-True ($installScript -match 'import[^\r\n]*fivee_prep[^\r\n]*web_server[^\r\n]*perfectworld_experiment\.web_server') `
+    "Installer must import-check fivee_prep, web_server, and perfectworld_experiment.web_server."
+$buildScript = Get-Content -LiteralPath (Join-Path $windowsRoot "Build-Windows-Release.ps1") -Raw
+foreach ($fileName in $runtimePython) {
+    Assert-True ($buildScript -match [regex]::Escape("server\$fileName")) `
+        "Build script allowlist is missing server\$fileName"
+}
+foreach ($relativePath in $perfectWorldRuntime) {
+    Assert-True ($buildScript -match [regex]::Escape($relativePath)) `
+        "Build script allowlist is missing $relativePath"
+}
 Assert-True ($startScript -match 'CS_SCOUT_5E_CDP_PORT') `
     "Starter must pass the validated 5E CDP port to the local service."
 Assert-True ($startScript -match 'CS_SCOUT_5E_AUTO_LAUNCH') `

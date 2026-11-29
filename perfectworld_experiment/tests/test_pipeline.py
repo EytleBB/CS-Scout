@@ -321,3 +321,74 @@ def test_default_parse_parallelism_is_capped_by_available_memory(monkeypatch):
 
     monkeypatch.setattr(pipeline, "_available_memory_bytes", lambda: 9 * gib)
     assert pipeline._memory_safe_parse_workers(4) == 4
+
+
+def test_roster_pipeline_verify_only_never_downloads_or_parses(tmp_path, monkeypatch):
+    fake_maps = SimpleNamespace(load_map=lambda map_name: {"name": map_name})
+    monkeypatch.setattr(
+        pipeline,
+        "_load_cs_scout_modules",
+        lambda: (None, fake_maps, None, None),
+    )
+
+    class RosterClient:
+        def discover(self, *, map_name, limit, target_steamid):
+            return [
+                PerfectWorldDemo(
+                    f"match-{target_steamid[-1]}",
+                    f"https://example.test/demo/{target_steamid}?access_token=never-leak",
+                    "de_mirage",
+                )
+            ]
+
+        def build_download_headers(self):
+            return {"X-PWA-Signature": "signed-header"}
+
+    def forbidden_downloader(*_args, **_kwargs):
+        raise AssertionError("downloader must never run when verify_only=True")
+
+    verified_ids = []
+
+    def fake_verifier(match_id, demo_url, *, headers, require_public_dns=True):
+        verified_ids.append(match_id)
+        assert headers["X-PWA-Signature"] == "signed-header"
+        return {
+            "match_id": match_id,
+            "downloadable": True,
+            "status_code": 206,
+            "content_length": 52428800,
+            "content_type": "application/zip",
+            "method": "GET_RANGE",
+            "reason": None,
+        }
+
+    demo_dir = tmp_path / "demos"
+    output_dir = tmp_path / "output"
+    summary = pipeline.run_roster(
+        [
+            PerfectWorldPlayer("1", "76561198111111111", "Enemy1"),
+            PerfectWorldPlayer("2", "76561198222222222", "Enemy2"),
+        ],
+        "76561198000000000",
+        "never-leak",
+        "de_mirage",
+        2,
+        demo_dir=demo_dir,
+        output_dir=output_dir,
+        client=RosterClient(),
+        downloader=forbidden_downloader,
+        verifier=fake_verifier,
+        verify_only=True,
+        require_public_dns=False,
+    )
+
+    assert summary["verify_only"] is True
+    assert summary["unique_demos_downloaded"] == 0
+    assert summary["unique_demos_verified"] == 2
+    assert summary["unique_demos_downloadable"] == 2
+    assert sorted(verified_ids) == ["match-1", "match-2"]
+    assert [r["username"] for r in summary["results"]] == ["Enemy1", "Enemy2"]
+    assert all(r["verify_only"] is True and r["demos_downloadable"] == 1 for r in summary["results"])
+    assert not demo_dir.exists()
+    assert not output_dir.exists()
+    assert "never-leak" not in json.dumps(summary)

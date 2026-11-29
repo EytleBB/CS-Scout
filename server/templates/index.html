@@ -703,6 +703,65 @@
 }
 .prep-team[data-label="ours"] { border-color: rgba(78, 168, 222, .5); }
 .prep-team[data-label="theirs"] { border-color: rgba(222, 110, 110, .45); }
+.prep-team[data-label="unassigned"] { grid-column: 1 / -1; }
+.pwa-auth-box {
+  margin-top: 8px;
+  padding: 8px;
+  border: 1px solid var(--border-color);
+  border-radius: 7px;
+  background: rgba(255, 255, 255, .02);
+}
+.pwa-auth-box[hidden] { display: none; }
+.pwa-auth-box .pwa-component { margin-top: 0; }
+.pwa-auth-qr {
+  margin-top: 8px;
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+}
+.pwa-auth-qr[hidden] { display: none; }
+.pwa-auth-qr img {
+  width: 156px;
+  height: 156px;
+  padding: 4px;
+  border-radius: 6px;
+  background: #ffffff;
+  image-rendering: pixelated;
+}
+.pwa-auth-qr-actions {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-color-secondary);
+}
+.pwa-auth-qr-actions button {
+  padding: 4px 8px;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, .04);
+  color: var(--text-color-primary);
+  font-size: 11px;
+}
+.pwa-verify-panel {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+}
+.pwa-verify-panel[hidden] { display: none; }
+.pwa-verify-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, .03);
+  font-size: 12px;
+}
+.pwa-verify-item span { color: var(--muted); font-size: 11px; }
 .prep-team-head {
   display: flex;
   align-items: baseline;
@@ -758,6 +817,30 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.prep-steamid {
+  flex: none;
+  font-size: 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--muted);
+  opacity: .75;
+  white-space: nowrap;
+}
+.pwa-auto-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+}
+.pwa-auto-toggle[hidden] { display: none; }
+.pwa-auto-toggle input {
+  width: auto;
+  margin: 0;
+  accent-color: #4ea8de;
 }
 .prep-party {
   flex: none;
@@ -873,10 +956,35 @@
       <span id="pwa-component-status">正在检测组件…</span>
       <button id="pwa-select-directory" type="button">选择目录</button>
      </div>
+     <label id="pwa-auto-analyze-row" class="pwa-auto-toggle" hidden>
+      <input id="pwa-auto-analyze" type="checkbox">
+      <span>匹配成功自动下载分析</span>
+     </label>
+     <label id="pwa-verify-only-row" class="pwa-auto-toggle" hidden>
+      <input id="pwa-verify-only" type="checkbox">
+      <span>仅校验 Demo 可下载（测试模式）</span>
+     </label>
+     <div id="pwa-auth-box" class="pwa-auth-box" hidden>
+      <div class="pwa-component">
+       <span id="pwa-auth-status">完美账号未登录</span>
+       <button id="pwa-auth-action" type="button">扫码登录</button>
+      </div>
+      <div id="pwa-auth-qr" class="pwa-auth-qr" hidden>
+       <img id="pwa-auth-qr-img" alt="完美电竞 App 登录二维码">
+       <div class="pwa-auth-qr-actions">
+        <span id="pwa-auth-qr-hint">请用完美电竞 App 扫码</span>
+        <button id="pwa-auth-cancel" type="button">取消</button>
+       </div>
+      </div>
+     </div>
      <div id="fivee-component" class="pwa-component" hidden>
       <span id="fivee-component-status">未找到 5E 客户端</span>
       <button id="fivee-select-executable" type="button">选择 5E</button>
      </div>
+     <label id="fivee-auto-analyze-row" class="pwa-auto-toggle" hidden>
+      <input id="fivee-auto-analyze" type="checkbox">
+      <span>匹配成功自动下载分析</span>
+     </label>
      {% endif %}
     </div>
     <div class="form-section">
@@ -959,6 +1067,7 @@
       <div id="pistol-legend" class="legend pistol-legend" aria-label="玩家颜色图例"></div>
       <canvas id="pistol-canvas" class="replay-canvas" aria-label="合并手枪局回放"></canvas>
      </section>
+     <section id="pwa-verify-panel" class="card pwa-verify-panel" aria-label="Demo 可下载校验结果" hidden></section>
      <div id="cards"></div>
     </section>
    </div>

@@ -162,3 +162,34 @@ def test_locate_extra_info_finds_nested_game_info_shape():
     located = locate_extra_info(payload)
 
     assert set(located) == {STEAM_A, STEAM_B}
+
+
+def test_parse_extra_info_extracts_combat_submetrics_and_normalizes_avatar():
+    raw = _raw_payload()
+    raw["data"][STEAM_A]["radar_chart"]["marksmanship"] = {
+        "score": "72",
+        "level": "A",
+        "detail": {"headshot_rate_raw": "0.53"},
+    }
+    raw["data"][STEAM_A]["radar_chart"]["first"] = {
+        "score": "68",
+        "level": "B",
+        "detail": {"first_success_rate_raw": 0.61},
+    }
+    raw["data"][STEAM_B]["avatarBorder"] = {"image": r"\/border\/frame.png"}
+    raw["data"][STEAM_B]["recent_10_stats"] = {}
+    raw["data"][STEAM_B]["latest_10_win_num"] = 6
+    raw["data"][STEAM_B]["latest_10_total_num"] = 10
+
+    stats = parse_extra_info({"playerlist_extrainfo": raw})
+
+    a = stats[STEAM_A]
+    assert a.avatar == "https://img.wmpvp.com/avatar/a.jpg"
+    assert a.kills_per_round == 0.81
+    assert a.headshot_rate == 0.53
+    assert a.first_kill_rate == 0.61
+    assert a.we_avg == 8.9
+
+    b = stats[STEAM_B]
+    assert b.avatar == "https://img.wmpvp.com/border/frame.png"
+    assert b.recent_win_rate == 0.6

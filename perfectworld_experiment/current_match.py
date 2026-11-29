@@ -21,6 +21,41 @@ from .player_stats import PlayerStats, parse_extra_info
 
 DEFAULT_LOG_DIR = Path(os.getenv("APPDATA", "")) / "Wmpvp" / "Log"
 _ENCODED_PAYLOAD_RE = re.compile(r"\^([0-9a-fA-F]+)\$\s*$")
+_ENCODED_TILDE_RE = re.compile(r"~([0-9a-fA-F]+)\|\s*$")
+_V2_WRAP_RE = re.compile(r"(?:^|\s-\s)W1~\d+\.")
+_V2_LINE_RE = re.compile(r"(?:^|\s-\s)L1~[A-Za-z0-9+/=]{12,}\.")
+_CREATE_GAME_MARKER_RE = re.compile(
+    r"mt_create_game_not(?:ify|f)|create\s+game(?:\([^)]*\))?\s+notify",
+    re.IGNORECASE,
+)
+_MATCH_SUCCESS_RE = re.compile(
+    r"create\s+game\(match\s+sucess\)\s+notify",
+    re.IGNORECASE,
+)
+_LOBBY_PARTY_RE = re.compile(
+    r"CSGO_LADDER:.*(?:update team info|join team|leave team|create team|dismiss team|dissolve team)",
+    re.IGNORECASE,
+)
+_SESSION_ENDED_RE = re.compile(
+    r"CSGO_LADDER:.*(?:\brematch\s+notify\b|\bgame\s+(?:over|end)\b.*\bnotify\b)"
+    r"|CSGO_LADDER:\s*(?:cancel match\b|recv a cancel match notify\b|begin match\b)",
+    re.IGNORECASE,
+)
+_GAME_ENTERED_MATCH_RE = re.compile(
+    r"\bgameproxy\s*-\s*gameInfo:\s*matchId=(\d+)\b",
+    re.IGNORECASE,
+)
+_CS2_INGAME_RE = re.compile(
+    r"\bcs2 state change from \w+\(\d+\) to ingame\(2\)",
+    re.IGNORECASE,
+)
+_SET_MATCH_ID_RE = re.compile(
+    r"(?:setMatchId\s*:\s*(\d+)|\bmatch[_ ]id\b\s*[:=]\s*[\"']?(\d+))",
+    re.IGNORECASE,
+)
+_ROSTER_REQ_RE = re.compile(r"\bCOMMON_GET_MAP_STATUS_REQ\b")
+_READY_NOTIFY_RE = re.compile(r"\bready\s+notify\b", re.IGNORECASE)
+_GAME_START_NOTIFY_RE = re.compile(r"\bgame\s+start\s+notify\b", re.IGNORECASE)
 _LOGIN_STEAMID_RE = re.compile(r"\buser_id=(765\d{14})\b")
 _MATCH_ID_RE = re.compile(r'"matchId"\s*:\s*"?([A-Za-z0-9_-]*)"?')
 _TOKEN_RE = re.compile(r"queryUserDetailsByToken:\s*([^\s]+)", re.IGNORECASE)
@@ -38,6 +73,7 @@ class RawMatchPlayer:
     # Premade-party id reported by the platform.  Left untouched so the prep
     # panel can tell a duo/trio apart from solo players on the same side.
     troop_team_id: int | None = None
+    score: int | None = None
 
 
 @dataclass(frozen=True)
@@ -50,6 +86,11 @@ class CurrentMatch:
     # Platform-computed pre-match statistics, keyed by SteamID.  The client
     # ships these with the create-game payload, so no extra request is needed.
     extras: Mapping[str, "PlayerStats"] = field(default_factory=dict)
+    ready_left_time_ms: int | None = None
+    session_phase: str = "assigned"
+    ready_players: tuple[str, ...] = ()
+    lobby_members: tuple[str, ...] = ()
+    team_source: str | None = None
 
 
 @dataclass(frozen=True)
@@ -66,20 +107,44 @@ class LocalPerfectWorldState:
     session: SessionCredentials | None
 
 
+def _decode_tilde_hex(hex_payload: str) -> str | None:
+    if not hex_payload or len(hex_payload) % 2 != 0:
+        return None
+    try:
+        encoded = bytes.fromhex(hex_payload)
+    except ValueError:
+        return None
+    raw = bytes(
+        value ^ ((((((index * 17 + 91) & 255) ^ (index >> 3)) + 41) & 255) ^ 195)
+        for index, value in enumerate(encoded)
+    )
+    try:
+        return raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return None
+
+
 def decode_log_line(line: str) -> str:
     """Decode the XOR/hex message section used by the desktop logger."""
-    match = _ENCODED_PAYLOAD_RE.search(line.rstrip("\r\n"))
-    if not match:
-        return line.rstrip("\r\n")
-    try:
-        encoded = bytes.fromhex(match.group(1))
-    except ValueError:
-        return line.rstrip("\r\n")
-    decoded = bytes(
-        value ^ ((42 + 3 * index) % 255)
-        for index, value in enumerate(encoded)
-    ).decode("utf-8", errors="replace")
-    return line[: match.start()] + decoded
+    stripped = line.rstrip("\r\n")
+    match = _ENCODED_PAYLOAD_RE.search(stripped)
+    if match:
+        try:
+            encoded = bytes.fromhex(match.group(1))
+        except ValueError:
+            return stripped
+        decoded = bytes(
+            value ^ ((42 + 3 * index) % 255)
+            for index, value in enumerate(encoded)
+        ).decode("utf-8", errors="replace")
+        return stripped[: match.start()] + decoded
+
+    tilde_match = _ENCODED_TILDE_RE.search(stripped)
+    if tilde_match:
+        decoded = _decode_tilde_hex(tilde_match.group(1))
+        if decoded is not None:
+            return stripped[: tilde_match.start()] + decoded
+    return stripped
 
 
 def _json_objects(text: str) -> Iterable[Mapping[str, object]]:
@@ -113,6 +178,14 @@ def _integer(value: object) -> int | None:
         return None
 
 
+def _player_rows(mapping: Mapping[str, object]) -> list | None:
+    for key in ("players", "players_list", "player_list"):
+        rows = mapping.get(key)
+        if isinstance(rows, list) and rows:
+            return rows
+    return None
+
+
 def _extract_game_info(payload: Mapping[str, object]) -> Mapping[str, object] | None:
     candidate = payload.get("game_info") or payload.get("gameInfo")
     if isinstance(candidate, Mapping):
@@ -122,15 +195,40 @@ def _extract_game_info(payload: Mapping[str, object]) -> Mapping[str, object] | 
         candidate = data.get("game_info") or data.get("gameInfo")
         if isinstance(candidate, Mapping):
             return candidate
+        if _player_rows(data) is not None:
+            return data
+    if _player_rows(payload) is not None:
+        return payload
     return None
+
+
+def _is_likely_match_payload(payload: Mapping[str, object]) -> bool:
+    """Structural fallback when the client rewords the create-game log line."""
+    candidate = _extract_game_info(payload) or payload
+    game_id = _text_id(
+        candidate.get("platform_game_id")
+        or candidate.get("platformGameId")
+        or payload.get("platform_game_id")
+        or payload.get("platformGameId")
+    )
+    if not game_id:
+        return False
+    map_value = (
+        candidate.get("map_name")
+        or candidate.get("mapName")
+        or candidate.get("map")
+    )
+    has_map = isinstance(map_value, str) and bool(map_value.strip())
+    has_players = _player_rows(candidate) is not None
+    return has_map or has_players
 
 
 def _parse_match(payload: Mapping[str, object], fallback_match_id: str | None) -> CurrentMatch | None:
     game_info = _extract_game_info(payload)
     if not game_info:
         return None
-    rows = game_info.get("players")
-    if not isinstance(rows, list) or not rows:
+    rows = _player_rows(game_info)
+    if not rows:
         return None
 
     players: list[RawMatchPlayer] = []
@@ -149,16 +247,27 @@ def _parse_match(payload: Mapping[str, object], fallback_match_id: str | None) -
             steam_id = None
         nickname_value = row.get("nick_name") or row.get("nickname") or row.get("nickName")
         nickname = str(nickname_value).strip() if nickname_value is not None else None
-        # roll_team_id is the actual side assignment (1/2). troop_team_id is
-        # the premade-party id and can differ for every player.
+        # roll_team_id is the authoritative side assignment (1/2); slot_type
+        # mirrors it when roll_team_id is omitted.  troop_team_id is only the
+        # premade-party id and is kept as a last-resort legacy fallback.
         troop_value = row.get("troop_team_id")
         if troop_value is None:
             troop_value = row.get("troopTeamId")
         troop_team_id = _integer(troop_value)
-        team_id = _integer(
+        roll_team = (
             row.get("roll_team_id")
             if row.get("roll_team_id") is not None
-            else troop_value
+            else row.get("rollTeamId")
+        )
+        slot_type = (
+            row.get("slot_type")
+            if row.get("slot_type") is not None
+            else row.get("slotType")
+        )
+        team_id = _integer(
+            roll_team
+            if roll_team is not None
+            else (slot_type if slot_type is not None else troop_value)
         )
         slot_value = (
             row.get("slot_id")
@@ -173,6 +282,7 @@ def _parse_match(payload: Mapping[str, object], fallback_match_id: str | None) -
                 slot_id=_integer(slot_value),
                 team_id=team_id,
                 troop_team_id=troop_team_id,
+                score=_integer(row.get("score")),
             )
         )
 
@@ -181,11 +291,25 @@ def _parse_match(payload: Mapping[str, object], fallback_match_id: str | None) -
     match_id = fallback_match_id or _text_id(
         game_info.get("platform_game_id")
         or game_info.get("platformGameId")
+        or payload.get("platform_game_id")
+        or payload.get("platformGameId")
         or payload.get("match_id")
         or payload.get("matchId")
     )
     if not players or not map_name:
         return None
+    ready_left_raw = (
+        game_info.get("ready_left_time_ms")
+        if game_info.get("ready_left_time_ms") is not None
+        else game_info.get("readyLeftTimeMs")
+    )
+    if ready_left_raw is None:
+        ready_left_raw = (
+            payload.get("ready_left_time_ms")
+            if payload.get("ready_left_time_ms") is not None
+            else payload.get("readyLeftTimeMs")
+        )
+    has_teams = any(player.team_id is not None for player in players)
     return CurrentMatch(
         match_id=match_id or "",
         map_name=map_name,
@@ -193,6 +317,9 @@ def _parse_match(payload: Mapping[str, object], fallback_match_id: str | None) -
         host_info=_text_id(game_info.get("host_info") or game_info.get("hostInfo")),
         zone_name=_text_id(game_info.get("zone_name") or game_info.get("zoneName")),
         extras=parse_extra_info(payload),
+        ready_left_time_ms=_integer(ready_left_raw),
+        session_phase="assigned" if has_teams else "accepting",
+        team_source="game-info" if has_teams else None,
     )
 
 
@@ -204,8 +331,22 @@ class PerfectWorldLogState:
         self.session: SessionCredentials | None = None
         self.current_match: CurrentMatch | None = None
         self._synced_match_id: str | None = None
+        self._pending_match_success: bool = False
+        self.lobby_members: tuple[str, ...] = ()
+        self.legacy_decoded_lines: int = 0
+        self.encrypted_v2_lines: int = 0
 
     def consume(self, raw_line: str) -> None:
+        stripped = raw_line.rstrip("\r\n")
+        if _ENCODED_PAYLOAD_RE.search(stripped):
+            self.legacy_decoded_lines += 1
+        elif _ENCODED_TILDE_RE.search(stripped):
+            tilde_match = _ENCODED_TILDE_RE.search(stripped)
+            if tilde_match and _decode_tilde_hex(tilde_match.group(1)) is not None:
+                self.legacy_decoded_lines += 1
+        elif _V2_WRAP_RE.search(stripped) or _V2_LINE_RE.search(stripped):
+            self.encrypted_v2_lines += 1
+
         message = decode_log_line(raw_line)
         lowered = message.casefold()
 
@@ -232,10 +373,38 @@ class PerfectWorldLogState:
                     )
                     break
 
-        is_game_over = "game over notify" in lowered or "mt_game_over_notify" in lowered
+        if _LOBBY_PARTY_RE.search(message):
+            members: list[str] = []
+            for payload in objects:
+                team_info = payload.get("team_info")
+                if not isinstance(team_info, Mapping):
+                    continue
+                rows = team_info.get("players")
+                if not isinstance(rows, list):
+                    continue
+                left_id = _text_id(payload.get("leaved_player_id"))
+                extracted: list[str] = []
+                valid = True
+                for row in rows:
+                    pid = _text_id(row.get("player_id")) if isinstance(row, Mapping) else None
+                    if not pid or not _STEAMID_RE.fullmatch(pid):
+                        valid = False
+                        break
+                    extracted.append(pid)
+                if valid and len(extracted) <= 5 and len(set(extracted)) == len(extracted):
+                    members = [pid for pid in extracted if pid != left_id]
+                break
+            self.lobby_members = tuple(members)
+
+        is_game_over = (
+            "game over notify" in lowered
+            or "mt_game_over_notify" in lowered
+            or bool(_SESSION_ENDED_RE.search(message))
+        )
         if is_game_over:
             self.current_match = None
             self._synced_match_id = None
+            self._pending_match_success = False
 
         match_updates = _MATCH_ID_RE.findall(message)
         if match_updates:
@@ -249,11 +418,131 @@ class PerfectWorldLogState:
                 candidate = None
                 self._synced_match_id = None
                 self.current_match = None
+                self._pending_match_success = False
             else:
                 candidate = raw_match_id
                 self._synced_match_id = candidate
                 if self.current_match is not None:
                     self.current_match = replace(self.current_match, match_id=candidate)
+        else:
+            set_match = _SET_MATCH_ID_RE.search(message)
+            if set_match:
+                raw_mid = (set_match.group(1) or set_match.group(2) or "").strip()
+                if raw_mid and raw_mid not in {"0", "-1"}:
+                    self._synced_match_id = raw_mid
+                    if self.current_match is not None and not self.current_match.match_id:
+                        self.current_match = replace(self.current_match, match_id=raw_mid)
+
+        entered_match = _GAME_ENTERED_MATCH_RE.search(message)
+        if entered_match:
+            mid = entered_match.group(1).strip()
+            if mid and mid not in {"0", "-1"}:
+                self._synced_match_id = mid
+                if self.current_match is not None:
+                    updated_mid = self.current_match.match_id or mid
+                    updated_phase = (
+                        self.current_match.session_phase
+                        if self.current_match.session_phase == "assigned"
+                        else "started"
+                    )
+                    self.current_match = replace(
+                        self.current_match,
+                        match_id=updated_mid,
+                        session_phase=updated_phase,
+                        ready_left_time_ms=0,
+                    )
+        elif _CS2_INGAME_RE.search(message):
+            if self.current_match is not None and self.current_match.session_phase != "assigned":
+                self.current_match = replace(
+                    self.current_match,
+                    session_phase="started",
+                    ready_left_time_ms=0,
+                )
+
+        if _ROSTER_REQ_RE.search(message):
+            for payload in objects:
+                map_value = payload.get("map")
+                uid_list = payload.get("uid_list")
+                if (
+                    isinstance(map_value, str)
+                    and map_value.strip()
+                    and isinstance(uid_list, list)
+                    and len(uid_list) == 10
+                ):
+                    uids = [
+                        item.strip()
+                        for item in uid_list
+                        if isinstance(item, str) and item.strip()
+                    ]
+                    if (
+                        len(uids) == 10
+                        and len(set(uids)) == 10
+                        and all(_STEAMID_RE.fullmatch(uid) for uid in uids)
+                    ):
+                        map_name = map_value.strip()
+                        existing = self.current_match
+                        existing_ids = (
+                            {p.steam_id or p.player_id for p in existing.players}
+                            if existing is not None
+                            else set()
+                        )
+                        if (
+                            existing is not None
+                            and not self._pending_match_success
+                            and existing.map_name == map_name
+                            and existing_ids == set(uids)
+                        ):
+                            if not existing.match_id and self._synced_match_id:
+                                self.current_match = replace(
+                                    existing, match_id=self._synced_match_id
+                                )
+                        else:
+                            self.current_match = CurrentMatch(
+                                match_id=self._synced_match_id or "",
+                                map_name=map_name,
+                                players=tuple(
+                                    RawMatchPlayer(player_id=uid, steam_id=uid)
+                                    for uid in uids
+                                ),
+                                ready_left_time_ms=30000,
+                                session_phase="accepting",
+                                ready_players=(),
+                                lobby_members=self.lobby_members,
+                                team_source=None,
+                            )
+                            self._pending_match_success = False
+                        break
+            return
+
+        if _READY_NOTIFY_RE.search(message):
+            for payload in objects:
+                ready_pid = _text_id(payload.get("ready_player_id"))
+                if (
+                    ready_pid
+                    and _STEAMID_RE.fullmatch(ready_pid)
+                    and self.current_match is not None
+                ):
+                    match_ids = {
+                        p.steam_id or p.player_id for p in self.current_match.players
+                    }
+                    if len(match_ids) >= 10 and ready_pid not in match_ids:
+                        break
+                    ready = list(self.current_match.ready_players)
+                    if ready_pid not in ready:
+                        ready.append(ready_pid)
+                    phase = self.current_match.session_phase
+                    ready_left = self.current_match.ready_left_time_ms
+                    if len(ready) >= 10 and phase in {"accepting", "all-ready"}:
+                        phase = "all-ready"
+                        ready_left = 0
+                    self.current_match = replace(
+                        self.current_match,
+                        ready_players=tuple(ready),
+                        session_phase=phase,
+                        ready_left_time_ms=ready_left,
+                    )
+                    break
+            return
 
         is_game_info = any(
             marker in lowered
@@ -263,13 +552,42 @@ class PerfectWorldLogState:
                 "restore match",
                 "game info notify",
             )
-        )
+        ) or bool(_CREATE_GAME_MARKER_RE.search(message))
         if is_game_info:
+            parsed_match = None
             for payload in objects:
                 match = _parse_match(payload, self._synced_match_id)
                 if match is not None:
-                    self.current_match = match
+                    parsed_match = match
                     break
+            if parsed_match is not None:
+                if self.lobby_members and not parsed_match.lobby_members:
+                    parsed_match = replace(parsed_match, lobby_members=self.lobby_members)
+                self.current_match = parsed_match
+                self._pending_match_success = False
+            elif _MATCH_SUCCESS_RE.search(message):
+                self.current_match = None
+                self._pending_match_success = True
+            elif (
+                _GAME_START_NOTIFY_RE.search(message)
+                and self.current_match is not None
+                and self.current_match.session_phase != "assigned"
+            ):
+                self.current_match = replace(
+                    self.current_match,
+                    session_phase="started",
+                    ready_left_time_ms=0,
+                )
+        elif objects:
+            for payload in objects:
+                if _is_likely_match_payload(payload):
+                    match = _parse_match(payload, self._synced_match_id)
+                    if match is not None:
+                        if self.lobby_members and not match.lobby_members:
+                            match = replace(match, lobby_members=self.lobby_members)
+                        self.current_match = match
+                        self._pending_match_success = False
+                        break
 
     def invalidate_match(self) -> None:
         """Drop the active match after the log was rewritten.
@@ -279,6 +597,7 @@ class PerfectWorldLogState:
         """
         self.current_match = None
         self._synced_match_id = None
+        self._pending_match_success = False
 
     def snapshot(self) -> LocalPerfectWorldState:
         session = self.session
@@ -391,6 +710,13 @@ class LogFollower:
             "partial_pending": bool(self._partial),
             "last_error": self._last_error,
             "log_source_lost": self._source_lost,
+            "legacy_decoded_lines": self.state.legacy_decoded_lines,
+            "encrypted_v2_lines": self.state.encrypted_v2_lines,
+            "unsupported_log_encryption": bool(
+                self.state.encrypted_v2_lines > 0
+                and self.state.legacy_decoded_lines == 0
+                and self.state.current_match is None
+            ),
         }
 
     def _prime(self, files: list[Path]) -> bool:
@@ -405,6 +731,24 @@ class LogFollower:
         self._reset_buffer()
         consumed |= self._consume_range(recent[-1], 0)
         self._prefix = self._head_bytes(recent[-1])
+        if self.state.session is None and len(files) > self.max_initial_files:
+            # A client can stay signed in across daily log rotations; recover
+            # credentials from older files without restoring stale matches.
+            for path in reversed(files[:-self.max_initial_files]):
+                older = PerfectWorldLogState()
+                try:
+                    with path.open("r", encoding="utf-8", errors="replace") as source:
+                        for line in source:
+                            older.consume(line)
+                except OSError:
+                    continue
+                if older.session is not None:
+                    self.state.session = older.session
+                    if not self.state.account_steamid:
+                        self.state.account_steamid = older.account_steamid
+                    break
+                if not self.state.account_steamid and older.account_steamid:
+                    self.state.account_steamid = older.account_steamid
         return consumed
 
     @staticmethod
@@ -522,8 +866,10 @@ def wait_for_current_match(
     poll_interval: float = 1.0,
     max_log_idle: float = 120.0,
     follower: LogFollower | None = None,
+    require_session: bool = True,
+    require_match_id: bool = True,
 ) -> LocalPerfectWorldState:
-    """Wait until a fresh active match and an in-memory session are available."""
+    """Wait until a fresh active match (and optionally session) is available."""
     started = time.monotonic()
     if follower is None:
         follower = LogFollower(log_dir)
@@ -534,12 +880,14 @@ def wait_for_current_match(
         mtime = diagnostics.get("file_mtime")
         fresh = mtime is not None and time.time() - float(mtime) <= max_log_idle
         match = state.current_match
+        session_ok = (not require_session) or (state.session is not None)
+        id_ok = (not require_match_id) or bool(match and match.match_id)
         if (
             fresh
             and match is not None
-            and match.match_id
+            and id_ok
             and match.players
-            and state.session is not None
+            and session_ok
         ):
             return state
         if timeout is not None and time.monotonic() - started >= timeout:

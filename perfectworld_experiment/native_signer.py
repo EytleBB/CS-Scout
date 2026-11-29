@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,8 @@ CSC = Path(os.environ.get(
 ))
 OFFICIAL_PUBLISHER_MARKERS = ("完美世界", "perfect world", "perfectworld")
 X86_PE_MACHINE = 0x014C
+WEB_API_APP_ID = "20000"
+SIGN_TAIL64 = "969c1bcfdc527c319157cc48f83b1d106ebdeca3e8d9763f1ae6b88dde9b3ea9"
 _BUILD_LOCK = threading.Lock()
 _STATUS_LOCK = threading.Lock()
 _STATUS_CACHE: dict[str, object] | None = None
@@ -373,6 +376,20 @@ def invalidate_status_cache() -> None:
         _STATUS_CACHE_FINGERPRINT = None
 
 
+def _sign_backend() -> str:
+    return os.environ.get("CS_SCOUT_PWA_SIGN_BACKEND", "").strip().casefold()
+
+
+def generate_builtin_signature(
+    randnum: str | int,
+    timestamp: str | int,
+    data: str,
+) -> str:
+    """Compute the Perfect World WebAPI `s` parameter in pure Python."""
+    prefix = hashlib.md5(f"{randnum}{timestamp}{data}".encode("utf-8")).hexdigest()
+    return hashlib.sha1(f"{WEB_API_APP_ID}{prefix}{SIGN_TAIL64}".encode("utf-8")).hexdigest()
+
+
 def get_dll_status(*, force: bool = False) -> dict[str, object]:
     """Locate and validate the current official signing DLL."""
     global _STATUS_CACHE, _STATUS_CACHE_AT, _STATUS_CACHE_FINGERPRINT
@@ -388,13 +405,19 @@ def get_dll_status(*, force: bool = False) -> dict[str, object]:
                 return dict(_STATUS_CACHE)
 
         override = os.environ.get("CS_SCOUT_PWA_DLL", "").strip()
+        dll_only = _sign_backend() == "dll"
         if override:
             result = _validate_dll(_candidate_dll(override), "environment")
         elif os.name != "nt":
-            result = _status(
-                False, "unsupported_platform",
-                "完美平台组件目前只能在 Windows 使用",
-            )
+            if dll_only:
+                result = _status(
+                    False, "unsupported_platform",
+                    "完美平台组件目前只能在 Windows 使用",
+                )
+            else:
+                result = _status(
+                    True, "ready", "完美平台内置签名已就绪", path=None, source="builtin"
+                )
         else:
             first_error = None
             result = None
@@ -406,9 +429,14 @@ def get_dll_status(*, force: bool = False) -> dict[str, object]:
                 if candidate.is_file() and first_error is None:
                     first_error = checked
             if result is None:
-                result = first_error or _status(
-                    False, "not_found", "未找到完美平台组件"
-                )
+                if dll_only:
+                    result = first_error or _status(
+                        False, "not_found", "未找到完美平台组件"
+                    )
+                else:
+                    result = _status(
+                        True, "ready", "完美平台内置签名已就绪", path=None, source="builtin"
+                    )
 
         _STATUS_CACHE = dict(result)
         _STATUS_CACHE_AT = now
@@ -485,14 +513,14 @@ def _dll_path() -> Path:
     return Path(str(result["path"]))
 
 
-def generate_signature(
+def _generate_dll_signature(
     randnum: str | int,
     timestamp: str | int,
     data: str,
     *,
     version: int = 1,
 ) -> str:
-    """Generate the `s` parameter used by signed Perfect World web requests."""
+    """Invoke PvpAlive.dll swapData through the 32-bit bridge."""
     dll = _dll_path()
     payload = json.dumps(
         {
@@ -533,6 +561,19 @@ def generate_signature(
             "完美平台签名格式异常", code="signing_failed"
         )
     return signature
+
+
+def generate_signature(
+    randnum: str | int,
+    timestamp: str | int,
+    data: str,
+    *,
+    version: int = 1,
+) -> str:
+    """Generate the `s` parameter used by signed Perfect World web requests."""
+    if _sign_backend() == "dll":
+        return _generate_dll_signature(randnum, timestamp, data, version=version)
+    return generate_builtin_signature(randnum, timestamp, data)
 
 
 def query_current_ingame_parameters() -> int | None:

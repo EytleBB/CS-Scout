@@ -10,6 +10,7 @@ payloads are published.
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from copy import deepcopy
 import json
@@ -29,6 +30,7 @@ import requests
 
 import api_client
 import fivee_capture
+import fivee_prep
 import maps
 
 
@@ -46,8 +48,14 @@ MAX_SEEN_MATCHES = 100
 MATCH_CANDIDATE_TTL = 10 * 60
 FIVEE_CONFIG_FILENAME = "fivee-install.json"
 PLATFORM_USER_INFO_URL = "https://platform-api.5eplay.com/api/user/info"
+GATE_ELO_BATCH_URL = "https://gate.5eplay.com/cranenew/http/api/data/player/elo/info/batch"
+GATE_MAP_EXT_BATCH_URL = "https://gate.5eplay.com/cranenew/http/api/data/player/map-ext/batch"
+GATE_MATCH_LIST_URL = "https://gate.5eplay.com/crane/http/api/data/match/list"
+GATE_REFERER = "https://view-arena.5eplay.com/"
 CAPTURE_ENV_VAR = "CS_SCOUT_5E_CAPTURE"
+AUTO_ANALYZE_ENV_VAR = "CS_SCOUT_5E_AUTO_ANALYZE"
 MAX_CAPTURED_PAYLOADS = 20
+WATCHDOG_IGNORED_THRESHOLD = 20
 
 _UUID_RE = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
@@ -98,6 +106,12 @@ def _port_from_environment() -> int:
 def _capture_enabled_from_environment() -> bool:
     return os.getenv(CAPTURE_ENV_VAR, "1").strip().casefold() not in {
         "0", "false", "no", "off",
+    }
+
+
+def _auto_analyze_from_environment() -> bool:
+    return os.getenv(AUTO_ANALYZE_ENV_VAR, "0").strip().casefold() in {
+        "1", "true", "yes", "on",
     }
 
 
@@ -312,25 +326,72 @@ def _game_contexts_in(value: object) -> Iterable[dict]:
             )
 
 
+def _team_rooms(team: object) -> list[list[str]]:
+    if not isinstance(team, dict):
+        return []
+    groups: list[list[str]] = []
+    rooms = team.get("rooms", [])
+    if isinstance(rooms, list):
+        for room in rooms:
+            if not isinstance(room, dict):
+                continue
+            members = room.get("members", [])
+            if isinstance(members, list):
+                uuids = _unique_strings(_member_uuid(member) for member in members)
+                if uuids:
+                    groups.append(uuids)
+    return groups
+
+
+def _decode_websocket_frame_text(opcode: object, payload: object) -> str:
+    if not isinstance(payload, str) or not payload:
+        return ""
+    if str(opcode) == "2":
+        if len(payload) > MAX_ENCODED_FRAME:
+            return ""
+        try:
+            raw = base64.b64decode(payload, validate=False)
+        except (ValueError, TypeError):
+            return ""
+        text = raw.decode("utf-8", errors="ignore")
+    else:
+        text = payload
+    return text[:MAX_FRAME_TEXT]
+
+
+def parse_websocket_frame_rooms(
+    opcode: object,
+    payload: object,
+) -> dict[str, dict[str, list[list[str]]]]:
+    """Extract per-team premade room UUID groups keyed by match_id."""
+    text = _decode_websocket_frame_text(opcode, payload)
+    if not text:
+        return {}
+    result: dict[str, dict[str, list[list[str]]]] = {}
+    for root in _json_roots(text):
+        for game_ctx in _game_contexts_in(root):
+            parsed = parse_game_context(game_ctx)
+            if not parsed:
+                continue
+            gmi = game_ctx.get("gmi")
+            if not isinstance(gmi, dict):
+                continue
+            result[parsed["match_id"]] = {
+                "t1": _team_rooms(gmi.get("t1")),
+                "t2": _team_rooms(gmi.get("t2")),
+            }
+    return result
+
+
 def parse_websocket_frame(
     opcode: object,
     payload: object,
     allowed_maps: Iterable[str] = (),
 ) -> list[dict]:
     """Extract every valid 5v5 match from one CDP WebSocket frame."""
-    if not isinstance(payload, str) or not payload:
+    text = _decode_websocket_frame_text(opcode, payload)
+    if not text:
         return []
-    if str(opcode) == "2":
-        if len(payload) > MAX_ENCODED_FRAME:
-            return []
-        try:
-            raw = base64.b64decode(payload, validate=False)
-        except (ValueError, TypeError):
-            return []
-        text = raw.decode("utf-8", errors="ignore")
-    else:
-        text = payload
-    text = text[:MAX_FRAME_TEXT]
     found: list[dict] = []
     seen_ids: set[str] = set()
     for root in _json_roots(text):
@@ -469,13 +530,15 @@ def _fetch_user_info_in_page(
     ws_url: str,
     roster: list[str],
     websocket_module,
+    *,
+    raw_out: dict | None = None,
 ) -> dict[str, dict]:
     """Resolve public player data inside the logged-in 5E renderer.
 
     Newer 5E API versions require the client's login authorization.  The token
     is deliberately consumed by Node's HTTPS client *inside* the renderer.  It
-    is never returned to Python; only four allow-listed player fields leave the
-    page.
+    is never returned to Python; only allow-listed public player fields leave
+    the page.
     """
     if not ws_url or len(roster) != 10 or any(not _UUID_RE.fullmatch(x) for x in roster):
         return {}
@@ -529,6 +592,13 @@ def _fetch_user_info_in_page(
                 username: String(raw.username || "").slice(0, 128),
                 domain: String(raw.domain || "").slice(0, 256),
                 steam_id: String(raw.steam_id || raw.steamid || "").slice(0, 32),
+                avatar_url: String(raw.avatar_url || "").slice(0, 256),
+                csgo_elo_9: raw.csgo_elo_9 ?? null,
+                csgo_elo: raw.csgo_elo ?? null,
+                csgo_rating: raw.csgo_rating ?? null,
+                csgo_match_count_9: raw.csgo_match_count_9 ?? null,
+                special_data: typeof raw.special_data === "string"
+                  ? raw.special_data.slice(0, 4096) : "",
               };
             }
             resolve(safe);
@@ -553,6 +623,8 @@ def _fetch_user_info_in_page(
         await_promise=True,
         timeout=10,
     )
+    if raw_out is not None and isinstance(value, dict):
+        raw_out.update(value)
     return _players_from_user_info(
         {"data": value} if isinstance(value, dict) else {}, roster
     )
@@ -570,24 +642,42 @@ def _matching_map_in_page(
 (() => {
   const matchId = %s;
   try {
-    const recent = JSON.parse(globalThis.localStorage.getItem("Recentcompetitioninformation") || "null");
+    const raw = globalThis.localStorage.getItem("Recentcompetitioninformation") || "";
+    if (!raw) return "";
+    const recent = JSON.parse(raw);
     if (!recent || typeof recent !== "object") return "";
-    let matched = false;
-    const pending = [[recent, 0]];
-    let visited = 0;
-    while (pending.length && visited < 256) {
-      const [current, depth] = pending.shift();
-      visited += 1;
-      if (!current || typeof current !== "object" || depth > 8) continue;
-      if (String(current.id || current.match_id || current.gid || "") === matchId) {
-        matched = true;
-        break;
-      }
-      for (const child of Object.values(current)) {
-        if (child && typeof child === "object") pending.push([child, depth + 1]);
+    const gs = recent.gameSettings && typeof recent.gameSettings === "object"
+      ? recent.gameSettings : null;
+    let matched = Boolean(
+      (gs && String(gs.id || gs.match_id || gs.gid || "") === matchId) ||
+      String(recent.id || recent.match_id || recent.gid || "") === matchId ||
+      raw.includes(matchId)
+    );
+    if (!matched) {
+      const pending = [[recent, 0]];
+      let visited = 0;
+      while (pending.length && visited < 256) {
+        const [current, depth] = pending.shift();
+        visited += 1;
+        if (!current || typeof current !== "object" || depth > 8) continue;
+        if (String(current.id || current.match_id || current.gid || "") === matchId) {
+          matched = true;
+          break;
+        }
+        for (const child of Object.values(current)) {
+          if (child && typeof child === "object") pending.push([child, depth + 1]);
+        }
       }
     }
-    return matched ? String(recent.map_id || recent.mapId || "").slice(0, 64) : "";
+    if (!matched) return "";
+    const candidate = (
+      recent.map_id ||
+      recent.mapId ||
+      (gs && (gs.map_id || gs.mapId || gs.map)) ||
+      recent.map ||
+      ""
+    );
+    return typeof candidate === "string" ? candidate.slice(0, 64) : "";
   } catch (_) {
     return "";
   }
@@ -1300,6 +1390,9 @@ class FiveEAutoScoutService:
         mode: str = "normal",
         cdp_port: int | None = None,
         auto_launch: bool | None = None,
+        auto_analyze: bool | None = None,
+        on_auto_analyze=None,
+        enrich_stats: bool = True,
         http_session=None,
         websocket_module=None,
         capture_responses: bool | None = None,
@@ -1312,6 +1405,12 @@ class FiveEAutoScoutService:
                 "0", "false", "no", "off",
             }
         self.auto_launch = bool(auto_launch)
+        if auto_analyze is None:
+            auto_analyze = _auto_analyze_from_environment()
+        self.auto_analyze = bool(auto_analyze)
+        self._on_auto_analyze = on_auto_analyze
+        self.enrich_stats = bool(enrich_stats)
+        self._http_injected = http_session is not None
         self._http = http_session or requests.Session()
         self._http_lock = threading.Lock()
         self._websocket_module = websocket_module
@@ -1323,6 +1422,8 @@ class FiveEAutoScoutService:
         )
         self._capture_lock = threading.Lock()
         self._capture_stats: dict[str, int] = {}
+        self._capture_ingested_count = 0
+        self._aggregator = fivee_prep.FiveEMatchAggregator()
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -1331,8 +1432,10 @@ class FiveEAutoScoutService:
         self._connected_target_ids: set[str] = set()
         self._processing_ids: set[str] = set()
         self._seen_ids: list[str] = []
+        self._auto_triggered_ids: list[str] = []
         self._active_match_id = ""
         self._active_match_started = 0.0
+        self._active_target_ws_url = ""
         self._pending_match: dict | None = None
         self._next_match_retry = 0.0
         self._targets_first_seen = 0.0
@@ -1345,6 +1448,9 @@ class FiveEAutoScoutService:
         self._exit_relaunches = 0
         self._last_cdp_owned = False
         self._candidate_teams: dict[str, list[dict]] = {}
+        self._resolved_teams: dict[str, list[dict]] = {}
+        self._resolved_rooms: dict[str, list[list[str]]] = {}
+        self._resolved_own_team: str | None = None
         self._state = {
             "platform": "fivee",
             "phase": "connecting",
@@ -1362,6 +1468,7 @@ class FiveEAutoScoutService:
             "cdp_port": self.cdp_port,
             "max_demos": self.max_demos,
             "mode": self.mode,
+            "auto_analyze": self.auto_analyze,
             "map": None,
             "needs_map": False,
             "current_match_id": None,
@@ -1371,6 +1478,7 @@ class FiveEAutoScoutService:
             "identity_source": None,
             "targets": [],
             "team_options": [],
+            "prep": None,
             "analysis_active": False,
             "analysis_id": None,
             "updated_at": time.time(),
@@ -1415,7 +1523,13 @@ class FiveEAutoScoutService:
             except Exception:
                 pass
 
-    def configure(self, *, max_demos: int, mode: str) -> dict[str, object]:
+    def configure(
+        self,
+        *,
+        max_demos: int,
+        mode: str,
+        auto_analyze: bool | None = None,
+    ) -> dict[str, object]:
         max_demos = max(1, min(10, int(max_demos)))
         if mode not in {"normal", "fast"}:
             raise ValueError("mode must be 'normal' or 'fast'")
@@ -1426,6 +1540,9 @@ class FiveEAutoScoutService:
                 self.mode = mode
                 self._state["max_demos"] = max_demos
                 self._state["mode"] = mode
+                if auto_analyze is not None:
+                    self.auto_analyze = bool(auto_analyze)
+                    self._state["auto_analyze"] = self.auto_analyze
                 self._state["updated_at"] = time.time()
                 if self._state.get("phase") in {"manual", "connecting"}:
                     self._last_launch_failed = False
@@ -1435,7 +1552,14 @@ class FiveEAutoScoutService:
                     if not self._state.get("client_running"):
                         self._launched_by_scout = False
                         self._launch_started_at = 0.0
-            return {"max_demos": self.max_demos, "mode": self.mode, "busy": busy}
+            result: dict[str, object] = {
+                "max_demos": self.max_demos,
+                "mode": self.mode,
+                "busy": busy,
+            }
+            if auto_analyze is not None:
+                result["auto_analyze"] = self.auto_analyze
+            return result
 
     def choose_executable(self) -> dict[str, object]:
         selected = choose_5e_executable()
@@ -1472,6 +1596,8 @@ class FiveEAutoScoutService:
         return selected
 
     def select_own_team(self, team_id: str) -> dict[str, object]:
+        trigger_match_id = ""
+        trigger_map = ""
         with self._lock:
             accepted = (
                 self._state.get("phase") == "awaiting_team_selection"
@@ -1480,6 +1606,10 @@ class FiveEAutoScoutService:
             if accepted:
                 opponent_id = "t2" if team_id == "t1" else "t1"
                 targets = deepcopy(self._candidate_teams[opponent_id])
+                self._resolved_teams = deepcopy(self._candidate_teams)
+                self._resolved_own_team = team_id
+                trigger_match_id = str(self._state.get("current_match_id") or "")
+                trigger_map = str(self._state.get("map") or "")
                 self._state.update({
                     "phase": "awaiting_confirmation",
                     "message": f"已识别 {len(targets)} 名对手，请确认后开始分析",
@@ -1490,10 +1620,14 @@ class FiveEAutoScoutService:
                     "team_options": [],
                     "updated_at": time.time(),
                 })
-            return {
+            result = {
                 "accepted": accepted,
                 "phase": str(self._state.get("phase", "connecting")),
             }
+        if accepted:
+            self._refresh_prep_panel()
+            self._maybe_trigger_auto_analyze(trigger_match_id, trigger_map)
+        return result
 
     def analysis_payload(self, *, map_override: str = "") -> dict[str, object] | None:
         with self._lock:
@@ -1514,6 +1648,63 @@ class FiveEAutoScoutService:
                 "max_demos": self.max_demos,
                 "mode": self.mode,
             }
+
+    def apply_selected_map(self, map_name: str) -> bool:
+        """Apply a user-selected or newly detected map to the active match."""
+        normalized = normalize_map_name(map_name, maps.available_maps())
+        if not normalized:
+            return False
+        with self._lock:
+            match_id = str(self._state.get("current_match_id") or "")
+            if not match_id:
+                return False
+            if self._state.get("map") == normalized and not self._state.get("needs_map"):
+                return False
+            self._state["map"] = normalized
+            self._state["needs_map"] = False
+            if self._state.get("phase") == "awaiting_confirmation":
+                self._state["message"] = "已识别 5 名 5E 对手，请确认后开始分析"
+            self._state["updated_at"] = time.time()
+        self._refresh_prep_panel()
+        return True
+
+    def _apply_detected_map(self, match_id: str, map_name: str) -> bool:
+        """Update the active match once BP completes and reveals the map."""
+        normalized = normalize_map_name(map_name, maps.available_maps())
+        if not normalized or not match_id:
+            return False
+        with self._lock:
+            if str(self._state.get("current_match_id") or "") != match_id:
+                return False
+            if self._state.get("map") == normalized and not self._state.get("needs_map"):
+                return False
+            self._state["map"] = normalized
+            self._state["needs_map"] = False
+            if self._state.get("phase") == "awaiting_confirmation":
+                self._state["message"] = "已识别 5 名 5E 对手，请确认后开始分析"
+            self._state["updated_at"] = time.time()
+        log.info("5E match %s map detected after BP: %s", match_id, normalized)
+        self._refresh_prep_panel()
+        self._maybe_trigger_auto_analyze(match_id, normalized)
+        return True
+
+    def _poll_pending_map(self) -> None:
+        with self._lock:
+            phase = self._state.get("phase")
+            needs_map = bool(self._state.get("needs_map"))
+            match_id = str(self._state.get("current_match_id") or "")
+            ws_url = self._active_target_ws_url
+        if (
+            not needs_map
+            or not match_id
+            or not ws_url
+            or match_id.startswith("cdp_")
+            or phase not in {"awaiting_confirmation", "awaiting_team_selection"}
+        ):
+            return
+        detected = _matching_map_in_page(ws_url, match_id, self._websocket())
+        if detected:
+            self._apply_detected_map(match_id, detected)
 
     def mark_analysis_started(self, analysis_id=None) -> None:
         self._update(
@@ -1571,6 +1762,7 @@ class FiveEAutoScoutService:
             response = self._http.get(
                 f"http://127.0.0.1:{self.cdp_port}/json/list",
                 timeout=2,
+                proxies={"http": None, "https": None},
             )
         response.raise_for_status()
         if not cdp_listener_is_5e(self.cdp_port):
@@ -1580,7 +1772,8 @@ class FiveEAutoScoutService:
         targets = response.json()
         if not isinstance(targets, list):
             raise RuntimeError("CDP target list is not an array")
-        result = []
+        primary = []
+        fallback = []
         for target in targets:
             if not isinstance(target, dict) or target.get("type") not in {None, "page", "webview"}:
                 continue
@@ -1589,10 +1782,14 @@ class FiveEAutoScoutService:
             if not isinstance(ws_url, str) or not ws_url or not isinstance(page_url, str):
                 continue
             parsed = urlparse(page_url)
-            if parsed.scheme != "https" or parsed.hostname != "view-arena.5eplay.com":
+            host = (parsed.hostname or "").casefold()
+            if parsed.scheme != "https" or not host:
                 continue
-            result.append(target)
-        return result
+            if host == "view-arena.5eplay.com":
+                primary.append(target)
+            elif host == "5eplay.com" or host.endswith(".5eplay.com"):
+                fallback.append(target)
+        return primary if primary else fallback
 
     def _connection_state(self, *, phase: str, message: str, **changes) -> None:
         with self._lock:
@@ -1634,6 +1831,7 @@ class FiveEAutoScoutService:
                 self._prune_target_workers()
                 self._expire_stale_candidate()
                 self._retry_pending_match()
+                self._poll_pending_map()
             except Exception as exc:
                 log.exception("5E automatic scout supervisor failed")
                 self._connection_state(
@@ -1942,20 +2140,116 @@ class FiveEAutoScoutService:
                 if thread.is_alive()
             }
 
-    def _handle_capture_message(self, message: dict, connection) -> None:
+    def _active_roster_uuids(self) -> list[str]:
+        with self._lock:
+            teams = self._resolved_teams or self._candidate_teams
+            uuids = [
+                str(player.get("uuid") or "")
+                for team_key in ("t1", "t2")
+                for player in teams.get(team_key, [])
+                if isinstance(player, dict) and player.get("uuid")
+            ]
+            if len(uuids) == 10:
+                return uuids
+            pending = self._pending_match
+            if isinstance(pending, dict):
+                return list(pending.get("team_1") or []) + list(pending.get("team_2") or [])
+            return []
+
+    def _refresh_prep_panel(self) -> None:
+        with self._lock:
+            teams = deepcopy(self._resolved_teams)
+            rooms = deepcopy(self._resolved_rooms)
+            own_team = self._resolved_own_team
+            match_id = str(self._state.get("current_match_id") or "")
+            map_name = str(self._state.get("map") or "")
+            cdp_listening = bool(self._state.get("cdp_listening"))
+        if not teams.get("t1") and not teams.get("t2"):
+            return
+        with self._capture_lock:
+            panel = self._aggregator.build_prep_panel(
+                match_id=match_id or None,
+                map_name=map_name or None,
+                team_1=teams.get("t1", []),
+                team_2=teams.get("t2", []),
+                own_team=own_team,
+                team_1_rooms=rooms.get("t1"),
+                team_2_rooms=rooms.get("t2"),
+                fresh=cdp_listening or True,
+                allowed_maps=maps.available_maps(),
+            )
+        with self._lock:
+            if (self._state.get("current_match_id") or "") != match_id:
+                return
+            self._state["prep"] = panel
+            if not self._state.get("map") and panel.get("map"):
+                self._state["map"] = panel["map"]
+                self._state["needs_map"] = False
+            self._state["updated_at"] = time.time()
+
+    def _maybe_trigger_auto_analyze(self, match_id: str, map_name: str) -> None:
+        if not match_id or not map_name or self._on_auto_analyze is None:
+            return
+        with self._lock:
+            if (
+                not self.auto_analyze
+                or self._state.get("phase") != "awaiting_confirmation"
+                or match_id in self._auto_triggered_ids
+            ):
+                return
+            self._auto_triggered_ids.append(match_id)
+            self._auto_triggered_ids = self._auto_triggered_ids[-MAX_SEEN_MATCHES:]
+        callback = self._on_auto_analyze
+
+        def runner() -> None:
+            try:
+                callback(self)
+            except Exception:
+                log.exception("5E automatic analysis trigger failed for %s", match_id)
+
+        threading.Thread(
+            target=runner,
+            name=f"fivee-auto-{match_id[:16]}",
+            daemon=True,
+        ).start()
+
+    def _handle_capture_message(
+        self, message: dict, connection, *, ws_url: str = ""
+    ) -> None:
         capture = self._capture
         if capture is None:
             return
+        fallback_matches: list[dict] = []
+        captured_new = False
+        active_roster = self._active_roster_uuids()
         with self._capture_lock:
             methods = capture.on_message(message)
             commands = capture.take_commands()
             stats = capture.stats()
+            if (
+                stats.get("ignored", 0) >= WATCHDOG_IGNORED_THRESHOLD
+                and stats.get("captured", 0) == 0
+            ):
+                stats["watchdog_warning"] = True
             changed = bool(methods or commands or stats != self._capture_stats)
             if not changed:
                 return
             payloads = None
             if stats["captured"] != self._capture_stats.get("captured", 0):
-                payloads = capture.results()["payloads"][-MAX_CAPTURED_PAYLOADS:]
+                all_payloads = capture.results()["payloads"]
+                new_payloads = all_payloads[self._capture_ingested_count:]
+                self._capture_ingested_count = len(all_payloads)
+                payloads = all_payloads[-MAX_CAPTURED_PAYLOADS:]
+                captured_new = bool(new_payloads)
+                allowed = maps.available_maps()
+                for item in new_payloads:
+                    candidate = self._aggregator.ingest_capture(
+                        item,
+                        allowed_maps=allowed,
+                        active_roster=active_roster,
+                    )
+                    if candidate is not None:
+                        fallback_matches.append(candidate)
             self._capture_stats = stats
             if payloads is None:
                 self._update(capture=stats)
@@ -1963,6 +2257,11 @@ class FiveEAutoScoutService:
                 self._update(capture=stats, captured_payloads=payloads)
         for command in commands:
             connection.send(json.dumps(command))
+        if captured_new:
+            self._refresh_prep_panel()
+        for candidate in fallback_matches:
+            candidate["target_ws_url"] = ws_url
+            self._queue_match(candidate)
 
     def _target_loop(self, target_id: str, ws_url: str) -> None:
         websocket_module = self._websocket()
@@ -1971,16 +2270,23 @@ class FiveEAutoScoutService:
         def handle_message(message: object) -> None:
             if not isinstance(message, dict):
                 return
-            self._handle_capture_message(message, connection)
+            self._handle_capture_message(message, connection, ws_url=ws_url)
             if message.get("method") != "Network.webSocketFrameReceived":
                 return
             response = message.get("params", {}).get("response", {})
+            opcode = response.get("opcode")
+            payload_data = response.get("payloadData")
+            rooms_by_id = parse_websocket_frame_rooms(opcode, payload_data)
             for match in parse_websocket_frame(
-                response.get("opcode"),
-                response.get("payloadData"),
+                opcode,
+                payload_data,
                 maps.available_maps(),
             ):
                 match["target_ws_url"] = ws_url
+                rooms = rooms_by_id.get(match["match_id"])
+                if rooms:
+                    match["team_1_rooms"] = rooms.get("t1", [])
+                    match["team_2_rooms"] = rooms.get("t2", [])
                 self._queue_match(match)
 
         try:
@@ -2009,6 +2315,7 @@ class FiveEAutoScoutService:
                 raise RuntimeError("5E CDP did not confirm Network.enable")
             with self._lock:
                 self._connected_target_ids.add(target_id)
+                self._active_target_ws_url = ws_url
             self._connection_state(
                 phase="waiting",
                 message="已连接 5E，等待匹配到对局…",
@@ -2049,7 +2356,10 @@ class FiveEAutoScoutService:
     def _queue_match(self, match: dict) -> None:
         match_id = match["match_id"]
         now = time.monotonic()
+        late_map = ""
         with self._lock:
+            if match.get("target_ws_url"):
+                self._active_target_ws_url = str(match["target_ws_url"])
             if match_id in self._seen_ids or match_id in self._processing_ids:
                 return
             if self._state.get("phase") in self._BUSY_PHASES:
@@ -2062,12 +2372,19 @@ class FiveEAutoScoutService:
                     "detected", "awaiting_team_selection", "awaiting_confirmation",
                 }
             ):
-                return
-            if not self._active_match_id:
-                self._active_match_id = match_id
-                self._active_match_started = now
-            self._pending_match = deepcopy(match)
-            self._processing_ids.add(match_id)
+                if match.get("map") and not self._state.get("map"):
+                    late_map = str(match["map"])
+                else:
+                    return
+            if not late_map:
+                if not self._active_match_id:
+                    self._active_match_id = match_id
+                    self._active_match_started = now
+                self._pending_match = deepcopy(match)
+                self._processing_ids.add(match_id)
+        if late_map:
+            self._apply_detected_map(match_id, late_map)
+            return
         threading.Thread(
             target=self._resolve_match,
             args=(match,),
@@ -2097,6 +2414,9 @@ class FiveEAutoScoutService:
             self._pending_match = None
             self._next_match_retry = 0.0
             self._candidate_teams = {}
+            self._resolved_teams = {}
+            self._resolved_rooms = {}
+            self._resolved_own_team = None
             self._state.update({
                 "phase": "waiting",
                 "message": "上一场候选对局已过期，正在等待新的 5E 匹配…",
@@ -2109,12 +2429,13 @@ class FiveEAutoScoutService:
                 "identity_source": None,
                 "targets": [],
                 "team_options": [],
+                "prep": None,
                 "analysis_active": False,
                 "analysis_id": None,
                 "updated_at": time.time(),
             })
 
-    def _fetch_user_info(self, roster: list[str]) -> dict[str, dict]:
+    def _fetch_user_info(self, roster: list[str]) -> tuple[dict[str, dict], dict]:
         with self._http_lock:
             response = self._http.post(
                 PLATFORM_USER_INFO_URL,
@@ -2126,11 +2447,137 @@ class FiveEAutoScoutService:
                 timeout=15,
             )
         response.raise_for_status()
-        return _players_from_user_info(response.json(), roster)
+        payload = response.json()
+        raw_data = payload.get("data") if isinstance(payload, dict) else None
+        return (
+            _players_from_user_info(payload, roster),
+            raw_data if isinstance(raw_data, dict) else {},
+        )
+
+    def _fetch_gate_batch(self, url: str, body: dict) -> dict:
+        headers = {
+            "User-Agent": api_client.HEADERS["User-Agent"],
+            "Content-Type": "application/json",
+            "Referer": GATE_REFERER,
+        }
+        try:
+            with self._http_lock:
+                post = getattr(self._http, "post", None)
+                if not callable(post):
+                    return {}
+                response = post(url, json=body, headers=headers, timeout=6)
+            response.raise_for_status()
+            payload = response.json()
+        except Exception:
+            return {}
+        if not isinstance(payload, dict) or payload.get("code") != 0:
+            return {}
+        data = payload.get("data")
+        return data if isinstance(data, dict) else {}
+
+    def _fetch_gate_recent_matches(self, uuid: str) -> list[dict]:
+        quoted = requests.utils.quote(uuid, safe="")
+        url = f"{GATE_MATCH_LIST_URL}?uuid={quoted}&page=1&limit=10&match_type=-1&cs_type=0"
+        headers = {
+            "User-Agent": api_client.HEADERS["User-Agent"],
+            "Referer": GATE_REFERER,
+        }
+        try:
+            if self._http_injected:
+                with self._http_lock:
+                    get = getattr(self._http, "get", None)
+                    if not callable(get):
+                        return []
+                    response = get(url, headers=headers, timeout=5)
+            else:
+                response = requests.get(url, headers=headers, timeout=5)
+            response.raise_for_status()
+            payload = response.json()
+        except Exception:
+            return []
+        if not isinstance(payload, dict) or payload.get("code") != 0:
+            return []
+        data = payload.get("data")
+        return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+
+    def _enrich_prep_stats(self, match_id: str, roster: list[str]) -> None:
+        """Best-effort background fetch of 5E ELO, map-ext, and recent-match K/D."""
+        if not self.enrich_stats or self._stop.is_set():
+            return
+        try:
+            with self._capture_lock:
+                has_elo, has_map_ext = self._aggregator.has_batch_stats_for(roster)
+            updated = False
+            if not has_elo and not self._stop.is_set():
+                elo_data = self._fetch_gate_batch(
+                    GATE_ELO_BATCH_URL, {"user": roster, "match_mode": [9]}
+                )
+                if elo_data:
+                    with self._capture_lock:
+                        self._aggregator.ingest_elo_info(elo_data, mode_key="9")
+                    updated = True
+            if not has_map_ext and not self._stop.is_set():
+                map_data = self._fetch_gate_batch(
+                    GATE_MAP_EXT_BATCH_URL, {"uuids": roster}
+                )
+                if map_data:
+                    with self._capture_lock:
+                        self._aggregator.ingest_map_ext(map_data)
+                    updated = True
+            if updated:
+                self._refresh_prep_panel()
+
+            recent_updated = False
+            if not self._stop.is_set():
+                if self._http_injected:
+                    for uid in roster:
+                        if self._stop.is_set():
+                            break
+                        rows = self._fetch_gate_recent_matches(uid)
+                        if rows:
+                            with self._capture_lock:
+                                if self._aggregator.ingest_recent_matches(uid, rows):
+                                    recent_updated = True
+                else:
+                    with ThreadPoolExecutor(
+                        max_workers=min(5, max(1, len(roster))),
+                        thread_name_prefix="fivee-prep-stats",
+                    ) as pool:
+                        futures = {
+                            pool.submit(self._fetch_gate_recent_matches, uid): uid
+                            for uid in roster
+                        }
+                        for future in as_completed(futures):
+                            if self._stop.is_set():
+                                break
+                            uid = futures[future]
+                            try:
+                                rows = future.result()
+                            except Exception:
+                                continue
+                            if rows:
+                                with self._capture_lock:
+                                    if self._aggregator.ingest_recent_matches(uid, rows):
+                                        recent_updated = True
+            if recent_updated:
+                self._refresh_prep_panel()
+        except Exception:
+            log.debug("5E prep stats enrichment skipped for %s", match_id, exc_info=True)
+
+    def _start_prep_enrichment(self, match_id: str, roster: list[str]) -> None:
+        if not self.enrich_stats:
+            return
+        threading.Thread(
+            target=self._enrich_prep_stats,
+            args=(match_id, list(roster)),
+            name=f"fivee-enrich-{match_id[:16]}",
+            daemon=True,
+        ).start()
 
     def _resolve_match(self, match: dict) -> None:
         match_id = match["match_id"]
         roster = match["team_1"] + match["team_2"]
+        is_capture_candidate = match.get("source") == "cdp_capture" or match_id.startswith("cdp_")
         self._update(
             phase="detected",
             message="已匹配到 5E 对局，正在识别地图和对手…",
@@ -2148,21 +2595,53 @@ class FiveEAutoScoutService:
             for attempt in range(MATCH_RESOLVE_ATTEMPTS):
                 if self._stop.is_set():
                     return
-                try:
-                    detail = api_client.get_match_detail(match_id)
-                except Exception:
-                    detail = {}
-                detail_players, detail_map = players_from_match_detail(detail)
-                user_players = _fetch_user_info_in_page(
-                    str(match.get("target_ws_url") or ""),
-                    roster,
-                    self._websocket(),
-                )
-                if not user_players:
+                detail = {}
+                if not is_capture_candidate:
                     try:
-                        user_players = self._fetch_user_info(roster)
+                        detail = api_client.get_match_detail(match_id)
                     except Exception:
-                        user_players = {}
+                        detail = {}
+                    if isinstance(detail, dict) and detail:
+                        with self._capture_lock:
+                            self._aggregator.ingest_match_detail(match_id, detail)
+                detail_players, detail_map = players_from_match_detail(detail)
+
+                with self._capture_lock:
+                    cached_users = self._aggregator.cached_user_players(roster)
+
+                need_user_fetch = not all(
+                    _player_has_exact_identity(
+                        _merge_player_records(
+                            detail_players.get(uuid, {}),
+                            cached_users.get(uuid, {}),
+                        )
+                    )
+                    for uuid in roster
+                )
+                user_players = dict(cached_users)
+                if need_user_fetch:
+                    raw_in_page: dict = {}
+                    fetched = _fetch_user_info_in_page(
+                        str(match.get("target_ws_url") or ""),
+                        roster,
+                        self._websocket(),
+                        raw_out=raw_in_page,
+                    )
+                    if raw_in_page:
+                        with self._capture_lock:
+                            self._aggregator.ingest_user_info(raw_in_page)
+                    if not fetched:
+                        try:
+                            fetched, raw_http = self._fetch_user_info(roster)
+                        except Exception:
+                            fetched, raw_http = {}, {}
+                        if raw_http:
+                            with self._capture_lock:
+                                self._aggregator.ingest_user_info(raw_http)
+                    for uuid, record in fetched.items():
+                        user_players[uuid] = _merge_player_records(
+                            record, user_players.get(uuid, {})
+                        )
 
                 players_by_uuid: dict[str, dict] = {}
                 for uuid in roster:
@@ -2202,10 +2681,14 @@ class FiveEAutoScoutService:
                 map_name = (
                     match.get("map")
                     or detail_map
-                    or _matching_map_in_page(
-                        str(match.get("target_ws_url") or ""),
-                        match_id,
-                        self._websocket(),
+                    or (
+                        ""
+                        if is_capture_candidate
+                        else _matching_map_in_page(
+                            str(match.get("target_ws_url") or ""),
+                            match_id,
+                            self._websocket(),
+                        )
                     )
                     or ""
                 )
@@ -2215,6 +2698,11 @@ class FiveEAutoScoutService:
                     player["team"] = "t1"
                 for player in team_2:
                     player["team"] = "t2"
+
+                rooms = {
+                    "t1": deepcopy(match.get("team_1_rooms") or []),
+                    "t2": deepcopy(match.get("team_2_rooms") or []),
+                }
 
                 if self_uuid:
                     own_team_id = "t1" if self_uuid in match["team_1"] else "t2"
@@ -2226,7 +2714,11 @@ class FiveEAutoScoutService:
                             continue
                         raise RuntimeError(final_error)
                     self_player = deepcopy(players_by_uuid[self_uuid])
-                    self._candidate_teams = {}
+                    with self._lock:
+                        self._candidate_teams = {}
+                        self._resolved_teams = {"t1": deepcopy(team_1), "t2": deepcopy(team_2)}
+                        self._resolved_rooms = rooms
+                        self._resolved_own_team = own_team_id
                     self._publish_resolved_match(
                         match_id=match_id,
                         map_name=map_name,
@@ -2241,7 +2733,11 @@ class FiveEAutoScoutService:
                             self._stop.wait(min(8.0, 1.5 * (attempt + 1)))
                             continue
                         raise RuntimeError(final_error)
-                    self._candidate_teams = {"t1": team_1, "t2": team_2}
+                    with self._lock:
+                        self._candidate_teams = {"t1": team_1, "t2": team_2}
+                        self._resolved_teams = {"t1": deepcopy(team_1), "t2": deepcopy(team_2)}
+                        self._resolved_rooms = rooms
+                        self._resolved_own_team = None
                     self._update(
                         phase="awaiting_team_selection",
                         message="已识别十名玩家，但无法唯一确认本人；请选择你的队伍",
@@ -2256,6 +2752,8 @@ class FiveEAutoScoutService:
                             {"id": "t2", "players": deepcopy(team_2)},
                         ],
                     )
+                    self._refresh_prep_panel()
+                self._start_prep_enrichment(match_id, roster)
                 with self._lock:
                     self._pending_match = None
                     self._next_match_retry = 0.0
@@ -2304,3 +2802,5 @@ class FiveEAutoScoutService:
             analysis_active=False,
             analysis_id=None,
         )
+        self._refresh_prep_panel()
+        self._maybe_trigger_auto_analyze(match_id, map_name)

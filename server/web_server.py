@@ -51,9 +51,12 @@ SAFE_DOMAIN_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 MAX_USERNAME_LENGTH = 64
 CACHE_CONTROL_PATHS = frozenset({
     "/api/analyze", "/api/cancel", "/api/status", "/api/results",
+    "/api/prep/current",
     "/api/pwa/status", "/api/pwa/config", "/api/pwa/analyze",
     "/api/pwa/manual/analyze",
     "/api/pwa/dll/select",
+    "/api/pwa/auth/status", "/api/pwa/auth/qr/start",
+    "/api/pwa/auth/cancel", "/api/pwa/auth/clear",
     "/api/5e/status", "/api/5e/config", "/api/5e/exe/select",
     "/api/5e/team", "/api/5e/analyze",
 })
@@ -96,6 +99,37 @@ _fivee_service = None
 _fivee_service_lock = threading.Lock()
 
 
+def _claim_pwa_analysis_for_auto(service):
+    """Reserve the shared analysis slot for a service-initiated Perfect World run."""
+    token = _claim_pwa_analysis()
+    if token is None:
+        return False
+    with state_lock:
+        state.update({
+            "status": "idle",
+            "platform": "perfectworld",
+            "message": "",
+            "progress": [],
+            "results": [],
+            "failed": [],
+            "total_players": 0,
+            "map": "",
+            "mode": "normal",
+            "analysis_id": None,
+        })
+    try:
+        threading.Thread(
+            target=_watch_pwa_analysis,
+            args=(service, token),
+            daemon=True,
+        ).start()
+    except Exception:
+        log.exception("Could not start Perfect World auto-analysis ownership monitor")
+        _release_pwa_analysis(token)
+        return False
+    return True
+
+
 def _get_pwa_service(*, start=True):
     """Create the local Perfect World watcher only when that platform is used."""
     global _pwa_service, _pwa_output_dir
@@ -112,12 +146,37 @@ def _get_pwa_service(*, start=True):
                 max_demos = max(1, min(10, int(default_depth)))
             except ValueError:
                 max_demos = 6
-            _pwa_service = AutoScoutService(max_demos=max_demos)
+            auto_analyze = config._boolean_env("CS_SCOUT_PWA_AUTO_ANALYZE", False)
+            verify_only = config._boolean_env(
+                "CS_SCOUT_PWA_VERIFY_DOWNLOAD_ONLY", False
+            )
+            service_ref = []
+            service_instance = AutoScoutService(
+                max_demos=max_demos,
+                auto_analyze=auto_analyze,
+                verify_only=verify_only,
+                claim_analysis_slot=lambda: _claim_pwa_analysis_for_auto(service_ref[0]),
+            )
+            service_ref.append(service_instance)
+            _pwa_service = service_instance
             _pwa_output_dir = str(DEFAULT_OUTPUT_DIR)
         service = _pwa_service
     if start:
         service.start()
     return service
+
+
+def _trigger_fivee_auto_analysis(service):
+    """Start the shared 5E pipeline when automatic analysis triggers on match-found."""
+    body, status_code = _start_fivee_analysis_job(service)
+    if status_code != 200:
+        log.info(
+            "5E auto-analyze skipped (%s): %s",
+            status_code,
+            body.get("error") if isinstance(body, dict) else body,
+        )
+        return False
+    return True
 
 
 def _get_fivee_service(*, start=True):
@@ -132,7 +191,12 @@ def _get_fivee_service(*, start=True):
                 max_demos = max(1, min(10, int(default_depth)))
             except ValueError:
                 max_demos = 6
-            _fivee_service = FiveEAutoScoutService(max_demos=max_demos)
+            auto_analyze = config._boolean_env("CS_SCOUT_5E_AUTO_ANALYZE", False)
+            _fivee_service = FiveEAutoScoutService(
+                max_demos=max_demos,
+                auto_analyze=auto_analyze,
+                on_auto_analyze=_trigger_fivee_auto_analysis,
+            )
         service = _fivee_service
     if start:
         service.start()
@@ -482,8 +546,13 @@ def api_fivee_config():
     mode = data.get("mode", "normal")
     if not isinstance(mode, str) or mode not in {"normal", "fast"}:
         return jsonify({"error": "mode must be 'normal' or 'fast'"}), 400
+    config_kwargs = {"max_demos": max_demos, "mode": mode}
+    if "auto_analyze" in data:
+        if not isinstance(data["auto_analyze"], bool):
+            return jsonify({"error": "auto_analyze must be a boolean"}), 400
+        config_kwargs["auto_analyze"] = data["auto_analyze"]
     service = _get_fivee_service(start=False)
-    configured = service.configure(max_demos=max_demos, mode=mode)
+    configured = service.configure(**config_kwargs)
     service.start()
     return jsonify(configured), 409 if configured["busy"] else 200
 
@@ -494,6 +563,20 @@ def api_fivee_status():
         abort(404)
     service = _get_fivee_service(start=False)
     snapshot = service.snapshot()
+    prep = snapshot.get("prep")
+    if isinstance(prep, dict):
+        updated_at = snapshot.get("updated_at")
+        recent_update = (
+            isinstance(updated_at, (int, float))
+            and (time.time() - float(updated_at)) <= 600.0
+        )
+        snapshot["prep"] = {
+            **prep,
+            "fresh": bool(
+                snapshot.get("cdp_listening")
+                or (prep.get("available") and recent_update)
+            ),
+        }
     with state_lock:
         busy, owner_platform = _analysis_activity_locked()
         snapshot["analysis_busy"] = busy
@@ -543,25 +626,13 @@ def api_fivee_team():
     return jsonify(selected), 200 if selected["accepted"] else 409
 
 
-@app.route("/api/5e/analyze", methods=["POST"])
-def api_fivee_analyze():
-    if not _pwa_request_is_local():
-        abort(404)
-    data = request.get_json(silent=True)
-    if data is None:
-        data = {}
-    if not isinstance(data, dict):
-        return jsonify({"error": "Request body must be a JSON object"}), 400
-    map_override = data.get("map", "")
-    if not isinstance(map_override, str):
-        return jsonify({"error": "map must be a string"}), 400
-
-    service = _get_fivee_service(start=False)
+def _start_fivee_analysis_job(service, *, map_override=""):
+    """Start the shared 5E pipeline for a confirmed automatic roster."""
     payload = service.analysis_payload(map_override=map_override.strip())
     if payload is None:
-        return jsonify({"error": "Detected 5E roster is not ready"}), 409
+        return {"error": "Detected 5E roster is not ready"}, 409
     if payload["map"] not in maps.available_maps():
-        return jsonify({"error": f"Unknown map: {payload['map']}"}), 400
+        return {"error": f"Unknown map: {payload['map']}"}, 400
 
     usernames = payload["usernames"]
     player_hints = payload["player_hints"]
@@ -569,7 +640,7 @@ def api_fivee_analyze():
     max_demos = payload["max_demos"]
     with state_lock:
         if state["status"] in {"running", "cancelling"} or _pwa_analysis_token is not None:
-            return jsonify({"error": "Analysis already running"}), 409
+            return {"error": "Analysis already running"}, 409
         mode_label = "快速" if mode == "fast" else "普通"
         analysis_id = _next_analysis_id_locked()
         cancel_event = _begin_analysis_cancel_locked(analysis_id)
@@ -587,6 +658,8 @@ def api_fivee_analyze():
             "analysis_id": analysis_id,
         })
         try:
+            if hasattr(service, "apply_selected_map"):
+                service.apply_selected_map(payload["map"])
             service.mark_analysis_started(analysis_id)
             worker = threading.Thread(
                 target=_run_fivee_analysis,
@@ -608,8 +681,26 @@ def api_fivee_analyze():
             })
             service.mark_analysis_start_failed()
             _release_analysis_cancel(analysis_id)
-            return jsonify({"error": "Unable to start analysis worker"}), 503
-    return jsonify({"status": "started", "count": len(usernames), "mode": mode})
+            return {"error": "Unable to start analysis worker"}, 503
+    return {"status": "started", "count": len(usernames), "mode": mode}, 200
+
+
+@app.route("/api/5e/analyze", methods=["POST"])
+def api_fivee_analyze():
+    if not _pwa_request_is_local():
+        abort(404)
+    data = request.get_json(silent=True)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        return jsonify({"error": "Request body must be a JSON object"}), 400
+    map_override = data.get("map", "")
+    if not isinstance(map_override, str):
+        return jsonify({"error": "map must be a string"}), 400
+
+    service = _get_fivee_service(start=False)
+    body, status_code = _start_fivee_analysis_job(service, map_override=map_override)
+    return jsonify(body), status_code
 
 
 @app.route("/api/pwa/config", methods=["POST"])
@@ -627,10 +718,51 @@ def api_pwa_config():
     except (TypeError, ValueError, OverflowError):
         return jsonify({"error": "max_demos must be an integer"}), 400
     max_demos = max(1, min(10, max_demos))
+    config_kwargs = {"max_demos": max_demos}
+    if "auto_analyze" in data:
+        if not isinstance(data["auto_analyze"], bool):
+            return jsonify({"error": "auto_analyze must be a boolean"}), 400
+        config_kwargs["auto_analyze"] = data["auto_analyze"]
+    if "verify_only" in data:
+        if not isinstance(data["verify_only"], bool):
+            return jsonify({"error": "verify_only must be a boolean"}), 400
+        config_kwargs["verify_only"] = data["verify_only"]
     service = _get_pwa_service(start=False)
-    configured = service.configure(max_demos=max_demos)
+    configured = service.configure(**config_kwargs)
     service.start()
     return jsonify(configured), 409 if configured["busy"] else 200
+
+
+@app.route("/api/pwa/auth/status")
+def api_pwa_auth_status():
+    if not _pwa_request_is_local():
+        abort(404)
+    return jsonify(_get_pwa_service(start=False).auth_status())
+
+
+@app.route("/api/pwa/auth/qr/start", methods=["POST"])
+def api_pwa_auth_qr_start():
+    if not _pwa_request_is_local():
+        abort(404)
+    service = _get_pwa_service(start=False)
+    try:
+        return jsonify(service.start_qr_login())
+    except Exception as exc:
+        return jsonify({"error": str(exc), "auth": service.auth_status()}), 502
+
+
+@app.route("/api/pwa/auth/cancel", methods=["POST"])
+def api_pwa_auth_cancel():
+    if not _pwa_request_is_local():
+        abort(404)
+    return jsonify(_get_pwa_service(start=False).cancel_qr_login())
+
+
+@app.route("/api/pwa/auth/clear", methods=["POST"])
+def api_pwa_auth_clear():
+    if not _pwa_request_is_local():
+        abort(404)
+    return jsonify(_get_pwa_service(start=False).clear_auth())
 
 
 @app.route("/api/pwa/status")
@@ -814,11 +946,7 @@ def api_pwa_analyze():
     return jsonify(queued), 200
 
 
-@app.route("/api/prep/current")
-def api_prep_current():
-    """Return the pre-match panel payload for the detected client match."""
-    if not _pwa_request_is_local():
-        abort(404)
+def _pwa_prep_panel():
     service = _get_pwa_service(start=False)
     snapshot = service.snapshot()
     if not isinstance(snapshot, dict):
@@ -831,9 +959,59 @@ def api_prep_current():
 
     log_state = snapshot.get("log")
     mtime = log_state.get("file_mtime") if isinstance(log_state, dict) else None
-    fresh = bool(mtime) and (time.time() - float(mtime)) <= 120.0
-    panel = {**panel, "fresh": fresh}
-    return jsonify(panel)
+    updated_at = snapshot.get("updated_at")
+    ws_fresh = (
+        panel.get("available")
+        and panel.get("team_source") in {"spectator", "ipc_pregame"}
+        and isinstance(updated_at, (int, float))
+        and (time.time() - float(updated_at)) <= 120.0
+    )
+    fresh = bool(ws_fresh or (mtime and (time.time() - float(mtime)) <= 120.0))
+    return {**panel, "fresh": fresh}
+
+
+def _fivee_prep_panel():
+    import fivee_prep
+
+    service = _get_fivee_service(start=False)
+    snapshot = service.snapshot()
+    if not isinstance(snapshot, dict):
+        snapshot = {}
+    panel = snapshot.get("prep")
+    if not isinstance(panel, dict):
+        panel = fivee_prep.empty_prep_panel()
+
+    updated_at = snapshot.get("updated_at")
+    recent_update = (
+        isinstance(updated_at, (int, float))
+        and (time.time() - float(updated_at)) <= 600.0
+    )
+    fresh = bool(
+        snapshot.get("cdp_listening")
+        or (panel.get("available") and recent_update)
+    )
+    return {**panel, "fresh": fresh}
+
+
+@app.route("/api/prep/current")
+def api_prep_current():
+    """Return the pre-match panel payload for the detected client match."""
+    if not _pwa_request_is_local():
+        abort(404)
+    platform = (request.args.get("platform") or "").strip().casefold()
+    if platform in {"5e", "fivee"}:
+        return jsonify(_fivee_prep_panel())
+    if platform in {"perfectworld", "pwa"}:
+        return jsonify(_pwa_prep_panel())
+
+    pwa_panel = _pwa_prep_panel()
+    if pwa_panel.get("available"):
+        return jsonify(pwa_panel)
+    if _fivee_service is not None:
+        fivee_panel = _fivee_prep_panel()
+        if fivee_panel.get("available"):
+            return jsonify(fivee_panel)
+    return jsonify(pwa_panel)
 
 
 @app.route("/api/pwa/player/<domain>")
@@ -1037,27 +1215,43 @@ def _resolve_pwa_manual_players(usernames, local_state):
 def _execute_pwa_manual_analysis(
     usernames, map_name, max_demos, *, progress, cancel_event
 ):
-    from perfectworld_experiment.current_match import read_local_state
+    from perfectworld_experiment.current_match import (
+        LocalPerfectWorldState,
+        read_local_state,
+    )
     from perfectworld_experiment.pipeline import run_roster
 
     local_state = read_local_state()
     session = local_state.session
+    verify_only = config._boolean_env("CS_SCOUT_PWA_VERIFY_DOWNLOAD_ONLY", False)
+    if _pwa_service is not None:
+        if session is None and hasattr(_pwa_service, "effective_session"):
+            session = _pwa_service.effective_session(session)
+        snap = _pwa_service.snapshot()
+        if isinstance(snap, dict) and isinstance(snap.get("verify_only"), bool):
+            verify_only = snap["verify_only"]
     if session is None:
-        raise RuntimeError("尚未检测到完美平台登录会话，请先登录完美平台")
-    players, identity_failures = _resolve_pwa_manual_players(usernames, local_state)
+        raise RuntimeError("尚未检测到完美平台登录会话，请先登录完美平台或扫码登录")
+    effective_state = LocalPerfectWorldState(local_state.current_match, session)
+    players, identity_failures = _resolve_pwa_manual_players(usernames, effective_state)
     if not players:
-        return {"results": [], "failed": identity_failures}
+        return {"results": [], "failed": identity_failures, "verify_only": verify_only}
+    run_kwargs = {
+        "current_match_id": None,
+        "target_scope": "manual_usernames",
+        "source": "manual_usernames",
+        "progress": progress,
+        "cancel_event": cancel_event,
+    }
+    if verify_only:
+        run_kwargs["verify_only"] = True
     summary = run_roster(
         players,
         session.account_steamid,
         session.access_token,
         map_name,
         max_demos,
-        current_match_id=None,
-        target_scope="manual_usernames",
-        source="manual_usernames",
-        progress=progress,
-        cancel_event=cancel_event,
+        **run_kwargs,
     )
     summary["failed"] = identity_failures + list(summary.get("failed", []))
     return summary
@@ -1085,13 +1279,23 @@ def _run_pwa_manual_analysis(
             raise AnalysisCancelled("分析已取消")
         results = list(summary.get("results", []))
         failed = list(summary.get("failed", []))
+        is_verify_only = bool(summary.get("verify_only"))
+        done_msg = (
+            f"Demo 校验完成（未下载）：{len(results)}/{len(usernames)} 位玩家可用"
+            if is_verify_only
+            else f"完美平台分析完成：{len(results)}/{len(usernames)} 位玩家"
+        )
         with state_lock:
             state.update({
                 "status": "done",
-                "message": f"完美平台分析完成：{len(results)}/{len(usernames)} 位玩家",
+                "message": done_msg,
                 "results": results,
                 "failed": failed,
             })
+            if is_verify_only:
+                state["verify_only"] = True
+            else:
+                state.pop("verify_only", None)
         return True
     except Exception as exc:
         from perfectworld_experiment.pipeline import AnalysisCancelled

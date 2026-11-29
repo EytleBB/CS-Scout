@@ -144,3 +144,42 @@ def test_choose_install_directory_can_be_cancelled(monkeypatch):
     assert result["selected"] is False
     assert result["cancelled"] is True
     assert result["signer"]["code"] == "not_found"
+
+
+def test_builtin_signature_matches_sha1_vector_and_is_default(monkeypatch):
+    import hashlib
+
+    monkeypatch.delenv("CS_SCOUT_PWA_SIGN_BACKEND", raising=False)
+    monkeypatch.setattr(
+        native_signer,
+        "_generate_dll_signature",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("builtin default must not invoke PvpAlive.dll")
+        ),
+    )
+
+    sig = native_signer.generate_signature("123456", "1785500000", '{"match_id":"99"}')
+    expected_prefix = hashlib.md5(b'1234561785500000{"match_id":"99"}').hexdigest()
+    expected = hashlib.sha1(
+        f"20000{expected_prefix}{native_signer.SIGN_TAIL64}".encode("utf-8")
+    ).hexdigest()
+    assert sig == expected
+    assert len(sig) == 40
+
+
+def test_get_dll_status_falls_back_to_builtin_when_no_dll_and_not_forced(monkeypatch):
+    monkeypatch.delenv("CS_SCOUT_PWA_DLL", raising=False)
+    monkeypatch.delenv("CS_SCOUT_PWA_SIGN_BACKEND", raising=False)
+    monkeypatch.setattr(native_signer, "_candidate_paths", lambda: [])
+    native_signer.invalidate_status_cache()
+
+    builtin_status = native_signer.get_dll_status(force=True)
+    assert builtin_status["ready"] is True
+    assert builtin_status["source"] == "builtin"
+
+    monkeypatch.setenv("CS_SCOUT_PWA_SIGN_BACKEND", "dll")
+    native_signer.invalidate_status_cache()
+    dll_only_status = native_signer.get_dll_status(force=True)
+    if native_signer.os.name == "nt":
+        assert dll_only_status["ready"] is False
+        assert dll_only_status["code"] == "not_found"

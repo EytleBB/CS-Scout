@@ -18,8 +18,12 @@ const PREP_RADAR_ORDER = [
 const PREP_COMPARE_METRICS = [
   ["avg_score", "均分", 0, false],
   ["avg_adpr", "ADR", 0, false],
+  ["avg_recent_rating", "近期 Rating", 2, false],
   ["avg_season_rating", "赛季 Rating", 2, false],
+  ["avg_kd", "K/D", 2, false],
+  ["avg_rws", "RWS", 2, false],
   ["avg_perfect_power", "完美战力", 0, false],
+  ["avg_recent_win_rate", "近期胜率", 0, true],
   ["map_win_rate", "地图胜率", 0, true]
 ];
 
@@ -94,7 +98,7 @@ function buildPrepPartyBadge(player) {
   return badge;
 }
 
-function buildPrepRow(player) {
+function buildPrepRow(player, source = "") {
   const row = document.createElement("article");
   row.className = "prep-row";
   row.dataset.hasStats = String(Boolean(player.has_stats));
@@ -113,12 +117,35 @@ function buildPrepRow(player) {
   name.textContent = player.nickname || (player.steam_id ? `…${String(player.steam_id).slice(-6)}` : "未知玩家");
   name.title = name.textContent;
   nameLine.append(name, buildPrepPartyBadge(player));
+  if (player.steam_id) {
+    const steamId = document.createElement("span");
+    steamId.className = "prep-steamid";
+    steamId.textContent = String(player.steam_id);
+    steamId.title = `SteamID ${player.steam_id}`;
+    nameLine.append(steamId);
+  }
   const facts = document.createElement("span");
   const parts = [];
   if (player.score !== null && player.score !== undefined) parts.push(`分 ${player.score}`);
-  if (player.adpr !== null && player.adpr !== undefined) parts.push(`ADR ${prepNumber(player.adpr)}`);
+  if (player.recent_rating !== null && player.recent_rating !== undefined) {
+    parts.push(`近R ${prepNumber(player.recent_rating, 2)}`);
+  }
   if (player.season_rating !== null && player.season_rating !== undefined) {
-    parts.push(`R ${prepNumber(player.season_rating, 2)}`);
+    const ratingLabel = player.recent_rating !== null && player.recent_rating !== undefined ? "赛R" : "R";
+    parts.push(`${ratingLabel} ${prepNumber(player.season_rating, 2)}`);
+  }
+  if (player.kd !== null && player.kd !== undefined) {
+    parts.push(`K/D ${prepNumber(player.kd, 2)}`);
+  }
+  if (player.adpr !== null && player.adpr !== undefined) parts.push(`ADR ${prepNumber(player.adpr)}`);
+  if (player.we_avg !== null && player.we_avg !== undefined && source === "fivee") {
+    parts.push(`RWS ${prepNumber(player.we_avg, 2)}`);
+  }
+  if (player.kills_per_round !== null && player.kills_per_round !== undefined) {
+    parts.push(`KPR ${prepNumber(player.kills_per_round, 2)}`);
+  }
+  if (player.headshot_rate !== null && player.headshot_rate !== undefined) {
+    parts.push(`爆头 ${prepRate(player.headshot_rate)}`);
   }
   facts.textContent = parts.length ? parts.join(" · ") : "无平台数据";
   who.append(nameLine, facts);
@@ -136,9 +163,15 @@ function buildPrepRow(player) {
   }
   const recentLine = document.createElement("span");
   const results = Array.isArray(player.recent_results) ? player.recent_results.slice(-5) : [];
-  recentLine.textContent = results.length
-    ? `近 5 场 ${results.map((item) => (item === "win" ? "胜" : item === "lose" ? "负" : "平")).join("")}`
-    : "近况 —";
+  const recentRate = prepNumberOrNull(player.recent_win_rate);
+  if (results.length) {
+    const form = `近 5 场 ${results.map((item) => (item === "win" ? "胜" : item === "lose" ? "负" : "平")).join("")}`;
+    recentLine.textContent = recentRate !== null ? `${form} · ${prepRate(recentRate)}` : form;
+  } else if (recentRate !== null) {
+    recentLine.textContent = `近期胜率 ${prepRate(recentRate)}`;
+  } else {
+    recentLine.textContent = "近况 —";
+  }
   rates.append(mapLine, recentLine);
 
   row.append(canvas, who, rates);
@@ -146,7 +179,7 @@ function buildPrepRow(player) {
   return row;
 }
 
-function buildPrepTeam(team) {
+function buildPrepTeam(team, source = "") {
   const wrapper = document.createElement("div");
   wrapper.className = "prep-team";
   wrapper.dataset.label = team.label || "unknown";
@@ -157,6 +190,12 @@ function buildPrepTeam(team) {
   label.className = "prep-team-label";
   if (team.label === "ours") label.textContent = "我方";
   else if (team.label === "theirs") label.textContent = "对方";
+  else if (team.label === "unassigned") {
+    const total = Array.isArray(team.players) ? team.players.length : 0;
+    label.textContent = team.pending_connect
+      ? `连接中 / 待进服（${total} 人）`
+      : `本局 ${total} 人（等待分队）`;
+  }
   else label.textContent = team.side === 1 ? "A 队" : "B 队";
   const average = document.createElement("span");
   const scores = (team.players || [])
@@ -169,7 +208,7 @@ function buildPrepTeam(team) {
 
   const rows = document.createElement("div");
   rows.className = "prep-rows";
-  rows.append(...(team.players || []).map(buildPrepRow));
+  rows.append(...(team.players || []).map((player) => buildPrepRow(player, source)));
   if (!rows.childElementCount) {
     const empty = document.createElement("div");
     empty.className = "prep-empty";
@@ -291,14 +330,16 @@ function buildPrepInsights(data) {
   });
 }
 
-function renderPrepPanel(data) {
+function renderPrepPanel(data, options = {}) {
   const doc = document;
   const panel = doc.querySelector("#prep-panel");
   const teams = doc.querySelector("#prep-teams");
-  if (!panel || !teams) return;
+  if (!panel || !teams) return false;
   const compare = doc.querySelector("#prep-compare");
   const insights = doc.querySelector("#prep-insights");
-  const usable = Boolean(data && data.available && Array.isArray(data.teams) && data.teams.length);
+  const hasTeams = Boolean(data && Array.isArray(data.teams) && data.teams.length);
+  const unassignedPlayers = data && Array.isArray(data.unassigned) ? data.unassigned : [];
+  const usable = Boolean(data && data.available && (hasTeams || unassignedPlayers.length > 0));
   if (!usable) {
     panel.hidden = true;
     teams.replaceChildren();
@@ -310,14 +351,35 @@ function renderPrepPanel(data) {
       insights.replaceChildren();
       insights.hidden = true;
     }
-    return;
+    return false;
   }
-  panel.hidden = false;
+  const keepHidden = Boolean(options && options.keepHidden);
+  panel.hidden = keepHidden;
   const mapEl = doc.querySelector("#prep-map");
-  if (mapEl) mapEl.textContent = data.map || "未知地图";
+  if (mapEl) {
+    mapEl.textContent = data.map
+      || (data.team_source === "ipc_pregame" ? "匹配成功 · 等待地图" : "未知地图");
+  }
+  const source = String(data.source || "");
   const metaEl = doc.querySelector("#prep-meta");
   if (metaEl) {
-    metaEl.textContent = data.fresh === true ? "日志实时" : (data.fresh === false ? "日志已停更" : "");
+    if (source === "fivee") {
+      metaEl.textContent = data.fresh === true ? "5E 实时" : (data.fresh === false ? "5E 已停更" : "5E 赛前");
+    } else if (data.team_source === "ipc_pregame") {
+      metaEl.textContent = "匹配成功 · 已分队 5v5（等待进入对局获取地图）";
+    } else if (data.team_source === "spectator") {
+      if (data.session_phase && data.session_phase !== "assigned") {
+        metaEl.textContent = hasTeams
+          ? "观战通道 · 热身中（已分队，等待其余玩家进入）"
+          : "观战通道 · 热身中（等待全员连接）";
+      } else {
+        metaEl.textContent = "观战通道实时";
+      }
+    } else if (!hasTeams && unassignedPlayers.length > 0) {
+      metaEl.textContent = data.fresh === true ? "已识别 10 人 · 等待分队" : "等待分队";
+    } else {
+      metaEl.textContent = data.fresh === true ? "日志实时" : (data.fresh === false ? "日志已停更" : "");
+    }
   }
   const coverageEl = doc.querySelector("#prep-coverage");
   const coverage = data.stats_coverage || {};
@@ -326,19 +388,35 @@ function renderPrepPanel(data) {
       ? `平台数据 ${coverage.with_stats}/${coverage.total} 人`
       : "";
   }
-  teams.replaceChildren(...data.teams.map(buildPrepTeam));
+  if (hasTeams) {
+    const teamNodes = data.teams.map((team) => buildPrepTeam(team, source));
+    if (unassignedPlayers.length > 0) {
+      teamNodes.push(
+        buildPrepTeam(
+          { side: 0, label: "unassigned", pending_connect: true, players: unassignedPlayers },
+          source
+        )
+      );
+    }
+    teams.replaceChildren(...teamNodes);
+  } else {
+    teams.replaceChildren(
+      buildPrepTeam({ side: 0, label: "unassigned", players: unassignedPlayers }, source)
+    );
+  }
   if (compare) {
-    const rows = buildPrepCompare(data.teams);
+    const rows = hasTeams ? buildPrepCompare(data.teams) : [];
     compare.replaceChildren(...rows);
     compare.hidden = rows.length === 0;
   }
   if (insights) {
-    const rows = buildPrepInsights(data);
+    const rows = hasTeams ? buildPrepInsights(data) : [];
     insights.replaceChildren(...rows);
     insights.hidden = rows.length === 0;
   }
   const empty = doc.querySelector("#empty-state");
-  if (empty) empty.hidden = true;
+  if (empty && !keepHidden) empty.hidden = true;
+  return true;
 }
 
 if (typeof module !== "undefined") {

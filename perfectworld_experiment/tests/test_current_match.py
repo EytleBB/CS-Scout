@@ -6,6 +6,7 @@ from perfectworld_experiment.current_match import (
     SessionCredentials,
     decode_log_line,
     read_local_state,
+    wait_for_current_match,
 )
 
 
@@ -330,3 +331,206 @@ def test_current_match_carries_platform_statistics(tmp_path):
     assert match.extras[steam_a].adpr == 83.0
     assert match.extras[steam_a].radar["sniper"].level == "D"
     assert match.extras[steam_b].map_sample_low is True
+
+
+def test_flat_create_game_payload_and_slot_type_fallback():
+    """Modern MT_CREATE_GAME_NOTIFY payloads can be flat without game_info."""
+    steam_a = "76561198348200662"
+    steam_b = "76561198123456789"
+    extra = {
+        "success": True,
+        "code": 0,
+        "data": {
+            steam_a: {"uid": steam_a, "nickname": "FlatA", "score": 2101},
+            steam_b: {"uid": steam_b, "nickname": "FlatB", "score": 1950},
+        },
+    }
+    payload = {
+        "platform_game_id": "9222775918321036300",
+        "map_name": "de_dust2",
+        "ready_left_time_ms": 30000,
+        "players": [
+            {
+                "player_id": steam_a,
+                "slot_type": 1,
+                "score": 2101,
+                "troop_team_id": 946149772,
+            },
+            {
+                "player_id": steam_b,
+                "slot_type": 2,
+                "score": 1950,
+                "troop_team_id": 946149773,
+            },
+        ],
+        "playerlist_extrainfo": json.dumps(extra, ensure_ascii=False),
+    }
+    state = PerfectWorldLogState()
+    state.consume(
+        _encoded_line(
+            "MT_CREATE_GAME_NOTIFY recv: " + json.dumps(payload, ensure_ascii=False)
+        )
+    )
+    match = state.snapshot().current_match
+    assert match is not None
+    assert match.match_id == "9222775918321036300"
+    assert match.map_name == "de_dust2"
+    assert match.ready_left_time_ms == 30000
+    # slot_type (1/2) must take precedence over troop_team_id (party id).
+    assert [player.team_id for player in match.players] == [1, 2]
+    assert [player.troop_team_id for player in match.players] == [946149772, 946149773]
+    assert [player.score for player in match.players] == [2101, 1950]
+    assert match.extras[steam_a].nickname == "FlatA"
+
+
+def test_structural_fallback_detects_create_game_without_known_keyword():
+    payload = {
+        "platform_game_id": "99887766",
+        "map_name": "de_inferno",
+        "players_list": [
+            {"player_id": "76561198348200662", "roll_team_id": 1},
+            {"player_id": "76561198123456789", "roll_team_id": 2},
+        ],
+    }
+    state = PerfectWorldLogState()
+    state.consume(
+        _encoded_line("reworded_unknown_event: " + json.dumps(payload))
+    )
+    match = state.snapshot().current_match
+    assert match is not None
+    assert match.match_id == "99887766"
+    assert match.map_name == "de_inferno"
+    assert len(match.players) == 2
+
+
+def test_log_follower_detects_v2_encrypted_logs(tmp_path):
+    log = tmp_path / "pvpClient.2026-11-24.log"
+    log.write_text(
+        "[2026-11-24T03:10:00.000] [TRACE] main - W1~1.2026/11/24 03:10:00." + "A" * 344 + "\n"
+        "[2026-11-24T03:10:01.000] [TRACE] matchMgr - L1~Bsy3u3+aRl3X4+Rl." + "B" * 120 + "\n",
+        encoding="utf-8",
+    )
+
+    follower = LogFollower(tmp_path)
+    follower.poll()
+    diag = follower.diagnostics()
+
+    assert diag["encrypted_v2_lines"] == 2
+    assert diag["legacy_decoded_lines"] == 0
+    assert diag["unsupported_log_encryption"] is True
+
+
+def test_log_follower_recovers_session_from_older_rotated_logs(tmp_path):
+    login_payload = {
+        "code": 0,
+        "data": {"user": {"steam_id": "76561198123456789", "jt": "old-jt"}},
+    }
+    (tmp_path / "pvpClient.2026-11-01.log").write_text(
+        _encoded_line("queryUserDetailsByToken: old-tok " + json.dumps(login_payload)),
+        encoding="utf-8",
+    )
+    for day in range(2, 6):
+        path = tmp_path / f"pvpClient.2026-11-0{day}.log"
+        path.write_text(_encoded_line(f"trace {day}"), encoding="utf-8")
+        path.touch()
+
+    follower = LogFollower(tmp_path, max_initial_files=3)
+    follower.poll()
+    session = follower.snapshot().session
+
+    assert session is not None
+    assert session.access_token == "old-tok"
+    assert session.jt == "old-jt"
+
+
+def test_wait_for_current_match_can_return_without_session(tmp_path):
+    log = tmp_path / "pvpClient.2026-11-24.log"
+    log.write_text(_encoded_line(_start_message("match-nosess")), encoding="utf-8")
+
+    local = wait_for_current_match(
+        tmp_path, timeout=1.0, poll_interval=0.1, require_session=False
+    )
+    assert local.current_match is not None
+    assert local.current_match.match_id == "match-nosess"
+    assert local.session is None
+
+
+def _tilde_encoded_line(message: str, prefix: str = "[TRACE] game - ") -> str:
+    raw = message.encode("utf-8")
+    body = bytes(
+        value ^ ((((((idx * 17 + 91) & 255) ^ (idx >> 3)) + 41) & 255) ^ 195)
+        for idx, value in enumerate(raw)
+    ).hex()
+    return f"{prefix}~{body}|\n"
+
+
+def test_tilde_xor_codec_decodes_v1b_lines_and_counts_as_decoded():
+    message = 'COMMON_GET_MAP_STATUS_REQ {"map":"de_nuke","uid_list":[]}'
+    encoded = _tilde_encoded_line(message)
+    assert decode_log_line(encoded) == "[TRACE] game - " + message
+
+    state = PerfectWorldLogState()
+    state.consume(encoded)
+    assert state.legacy_decoded_lines == 1
+    assert state.encrypted_v2_lines == 0
+
+
+def test_fragmented_2026_10_match_lifecycle_and_rematch_clear():
+    pids = [f"7656119810000000{i}" for i in range(10)]
+    state = PerfectWorldLogState()
+
+    state.consume(
+        '[2026-10-30T22:33:51.589+08:00] [DEBUG] replay - CSGO_LADDER: recv a '
+        'update team info notify msg, notify: '
+        + json.dumps({
+            "team_info": {
+                "team_id": "219555724",
+                "players": [{"player_id": pids[0]}, {"player_id": pids[1]}],
+            }
+        })
+    )
+    state.consume(
+        "[2026-10-30T22:35:17.015+08:00] [DEBUG] replay - setMatchId: 9212362930912028428"
+    )
+    state.consume(
+        "[2026-10-30T22:35:17.016+08:00] [DEBUG] replay - CSGO_LADDER: recv a "
+        "create game(match sucess) notify msg"
+    )
+    state.consume(
+        _tilde_encoded_line(
+            "COMMON_GET_MAP_STATUS_REQ "
+            + json.dumps({"map": "de_nuke", "uid_list": pids})
+        )
+    )
+
+    match = state.snapshot().current_match
+    assert match is not None
+    assert match.match_id == "9212362930912028428"
+    assert match.map_name == "de_nuke"
+    assert len(match.players) == 10
+    assert [p.steam_id for p in match.players] == pids
+    assert all(p.team_id is None for p in match.players)
+    assert match.session_phase == "accepting"
+    assert match.lobby_members == (pids[0], pids[1])
+
+    # Duplicate COMMON_GET_MAP_STATUS_REQ must not clear ready progress.
+    state.consume(
+        f'CSGO_LADDER: recv a ready notify msg, notify: {{"ready_player_id":"{pids[0]}"}}'
+    )
+    state.consume(
+        "COMMON_GET_MAP_STATUS_REQ " + json.dumps({"map": "de_nuke", "uid_list": pids})
+    )
+    assert state.snapshot().current_match.ready_players == (pids[0],)
+
+    for pid in pids[1:]:
+        state.consume(
+            f'CSGO_LADDER: recv a ready notify msg, notify: {{"ready_player_id":"{pid}"}}'
+        )
+    assert state.snapshot().current_match.session_phase == "all-ready"
+    assert len(state.snapshot().current_match.ready_players) == 10
+
+    state.consume("CSGO_LADDER: recv a game start notify msg")
+    assert state.snapshot().current_match.session_phase == "started"
+
+    state.consume("CSGO_LADDER: recv a rematch notify msg")
+    assert state.snapshot().current_match is None

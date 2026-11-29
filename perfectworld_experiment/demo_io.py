@@ -27,7 +27,7 @@ PROXY_FAKE_IP_NETWORKS = (
     ipaddress.ip_network("fdfe:dcba:9876::/48"),
 )
 TRUSTED_DEMO_HOSTS = {"pwaweblogin.wmpvp.com"}
-TRUSTED_DEMO_HOST_SUFFIXES = (".aliyuncs.com",)
+TRUSTED_DEMO_HOST_SUFFIXES = (".aliyuncs.com", ".wmpvp.com", ".myqcloud.com")
 
 
 class UnsafePerfectWorldUrl(ValueError):
@@ -168,6 +168,171 @@ def _store_raw_demo(archive_path: Path, destination: Path, match_id: str) -> lis
     target = destination / f"{match_id}.dem"
     os.replace(archive_path, target)
     return [target]
+
+
+def _parse_total_size(headers: dict[str, str] | object) -> int | None:
+    content_range = headers.get("Content-Range") if hasattr(headers, "get") else None
+    if isinstance(content_range, str) and "/" in content_range:
+        total_part = content_range.rsplit("/", 1)[-1].strip()
+        if total_part.isdigit():
+            return int(total_part)
+    content_length = headers.get("Content-Length") if hasattr(headers, "get") else None
+    if isinstance(content_length, str) and content_length.strip().isdigit():
+        return int(content_length.strip())
+    return None
+
+
+def _probe_with_method(
+    client: requests.Session,
+    method: str,
+    demo_url: str,
+    *,
+    headers: dict[str, str],
+    require_public_dns: bool,
+) -> tuple[int, dict[str, str]]:
+    current_url = normalize_download_url(
+        demo_url, require_public_dns=require_public_dns
+    )
+    response = None
+    try:
+        for _ in range(MAX_REDIRECTS + 1):
+            if method == "HEAD":
+                response = client.head(
+                    current_url,
+                    headers=headers,
+                    timeout=(10, 20),
+                    allow_redirects=False,
+                )
+            else:
+                range_headers = dict(headers)
+                range_headers["Range"] = "bytes=0-0"
+                response = client.get(
+                    current_url,
+                    headers=range_headers,
+                    stream=True,
+                    timeout=(10, 20),
+                    allow_redirects=False,
+                )
+            if response.status_code not in REDIRECT_STATUSES:
+                return int(response.status_code), dict(response.headers)
+            location = response.headers.get("Location")
+            response.close()
+            response = None
+            if not location:
+                raise PerfectWorldDownloadError("Demo 重定向缺少 Location")
+            current_url = normalize_download_url(
+                location,
+                base_url=current_url,
+                require_public_dns=require_public_dns,
+            )
+        raise PerfectWorldDownloadError("Demo 重定向次数过多")
+    finally:
+        if response is not None:
+            response.close()
+
+
+def verify_downloadable(
+    match_id: str,
+    demo_url: str,
+    *,
+    headers: dict[str, str],
+    session: requests.Session | None = None,
+    require_public_dns: bool = True,
+) -> dict[str, object]:
+    """Confirm a signed Demo URL is downloadable without transferring its body.
+
+    Tries ``HEAD`` first and falls back to a streaming ``GET`` with
+    ``Range: bytes=0-0`` (closing immediately without reading the body) so
+    GET-only OSS presigned redirects are also verified accurately.
+    """
+    safe_match_id = validate_match_id(match_id)
+    client = session or requests.Session()
+    method_used = "HEAD"
+    try:
+        status_code, resp_headers = _probe_with_method(
+            client,
+            "HEAD",
+            demo_url,
+            headers=headers,
+            require_public_dns=require_public_dns,
+        )
+        head_ct = str(resp_headers.get("Content-Type") or "").casefold()
+        if (
+            status_code not in (200, 206)
+            or "text/html" in head_ct
+            or "application/json" in head_ct
+        ):
+            method_used = "GET_RANGE"
+            status_code, resp_headers = _probe_with_method(
+                client,
+                "GET_RANGE",
+                demo_url,
+                headers=headers,
+                require_public_dns=require_public_dns,
+            )
+    except (UnsafePerfectWorldUrl, PerfectWorldDownloadError) as exc:
+        return {
+            "match_id": safe_match_id,
+            "downloadable": False,
+            "status_code": None,
+            "content_length": None,
+            "content_type": None,
+            "method": method_used,
+            "reason": str(exc),
+        }
+    except requests.RequestException:
+        return {
+            "match_id": safe_match_id,
+            "downloadable": False,
+            "status_code": None,
+            "content_length": None,
+            "content_type": None,
+            "method": method_used,
+            "reason": "Demo HTTPS 校验请求失败",
+        }
+
+    content_type = resp_headers.get("Content-Type")
+    content_type_low = str(content_type or "").casefold()
+    total_size = _parse_total_size(resp_headers)
+    if status_code not in (200, 206):
+        return {
+            "match_id": safe_match_id,
+            "downloadable": False,
+            "status_code": status_code,
+            "content_length": total_size,
+            "content_type": content_type,
+            "method": method_used,
+            "reason": f"Demo 服务器返回 HTTP {status_code}",
+        }
+    if "text/html" in content_type_low or "application/json" in content_type_low:
+        return {
+            "match_id": safe_match_id,
+            "downloadable": False,
+            "status_code": status_code,
+            "content_length": total_size,
+            "content_type": content_type,
+            "method": method_used,
+            "reason": "Demo 地址返回的不是二进制文件",
+        }
+    if total_size is not None and (total_size <= 0 or total_size > MAX_DOWNLOAD_BYTES):
+        return {
+            "match_id": safe_match_id,
+            "downloadable": False,
+            "status_code": status_code,
+            "content_length": total_size,
+            "content_type": content_type,
+            "method": method_used,
+            "reason": "Demo 文件大小异常",
+        }
+    return {
+        "match_id": safe_match_id,
+        "downloadable": True,
+        "status_code": status_code,
+        "content_length": total_size,
+        "content_type": content_type,
+        "method": method_used,
+        "reason": None,
+    }
 
 
 def download_and_extract(

@@ -96,6 +96,8 @@ if (!calls.fillText.some(call => call[0] === "雷达图加载失败")) throw new
     assert result.returncode == 0, result.stderr or result.stdout
 
 
+
+
 def test_playback_speed_math_preserves_default_two_x():
     script = f"""
 const {{ playbackElapsedDelta }} = require({json.dumps(os.path.abspath(APP_JS))});
@@ -115,6 +117,8 @@ if (playbackElapsedDelta(1, 3) !== 0 || playbackElapsedDelta(-1, 2) !== 0) {{
         check=False,
     )
     assert result.returncode == 0, result.stderr or result.stdout
+
+
 
 
 def test_speed_buttons_wire_to_clock_rate():
@@ -169,6 +173,8 @@ if (playbackElapsedDelta(1) !== 2 || !buttons[2].classList.contains("active")) {
         check=False,
     )
     assert result.returncode == 0, result.stderr or result.stdout
+
+
 
 
 def test_analysis_mode_buttons_default_switch_and_lock_while_running():
@@ -237,6 +243,8 @@ if (run.disabled || modes.some(button => button.disabled) ||
         check=False,
     )
     assert result.returncode == 0, result.stderr or result.stdout
+
+
 
 
 def test_local_scout_mode_switches_between_readonly_auto_and_saved_manual_names():
@@ -412,6 +420,8 @@ global.fetch = async (url) => {{
     assert result.returncode == 0, result.stderr or result.stdout
 
 
+
+
 def test_local_fivee_mode_click_is_saved_and_not_reverted_by_stale_status():
     script = f"""
 const {{ wireControls }} = require({json.dumps(os.path.abspath(APP_JS))});
@@ -488,6 +498,8 @@ global.fetch = async (url, options) => {{
     assert result.returncode == 0, result.stderr or result.stdout
 
 
+
+
 def test_progress_card_calculates_parallel_progress_and_collapses_failures():
     script = f"""
 const {{ renderAnalysisProgress }} = require({json.dumps(os.path.abspath(APP_JS))});
@@ -559,6 +571,8 @@ if (!elements["#progress-count"].textContent.startsWith("1/2 ·")) {{
         check=False,
     )
     assert result.returncode == 0, result.stderr or result.stdout
+
+
 
 
 def test_409_recovery_clears_stale_results_before_polling_other_tab():
@@ -659,6 +673,8 @@ global.fetch = async (url, options) => {{
     assert result.returncode == 0, result.stderr or result.stdout
 
 
+
+
 def test_frontend_does_not_start_analysis_without_key():
     script = f"""
 const {{ runAnalysis }} = require({json.dumps(os.path.abspath(APP_JS))});
@@ -704,6 +720,8 @@ global.fetch = async () => {{ fetchCount += 1; throw new Error("fetch must not r
         check=False,
     )
     assert result.returncode == 0, result.stderr or result.stdout
+
+
 
 
 def test_local_frontend_confirms_detected_fivee_match_without_access_key():
@@ -776,6 +794,8 @@ global.fetch = async (url, options) => {{
     assert result.returncode == 0, result.stderr or result.stdout
 
 
+
+
 def test_entered_key_refreshes_public_analysis_without_sending_key():
     script = f"""
 const {{ connectWithEnteredKey }} = require({json.dumps(os.path.abspath(APP_JS))});
@@ -827,6 +847,8 @@ global.fetch = async (url, options) => {{
         check=False,
     )
     assert result.returncode == 0, result.stderr or result.stdout
+
+
 
 
 def test_app_button_views_reset_and_replay_when_switching_players():
@@ -935,6 +957,8 @@ if (!empty.hidden || switcher.hidden || toolbar.hidden) throw new Error("result 
         check=False,
     )
     assert result.returncode == 0, result.stderr or result.stdout
+
+
 
 
 def test_prep_panel_renders_both_teams_and_degrades_without_data():
@@ -1093,6 +1117,611 @@ if (!compare.hidden) throw new Error("compare did not hide without a match");
 if (!insights.hidden) throw new Error("insights did not hide without a match");
 """
     script = script.replace("__PREP_JS__", json.dumps(os.path.abspath(PREP_JS)))
+    result = subprocess.run(
+        [NODE, "-e", script],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+
+
+def test_prep_panel_renders_extended_metrics_and_integrates_with_view_switcher():
+    script = """
+const prepModule = require(__PREP_JS__);
+Object.assign(global, prepModule);
+const { applyPrepPanel, registerReplayView, activateReplayView } = require(__APP_JS__);
+
+function element(id = "") {
+  const classes = new Set();
+  const node = {
+    id, hidden: false, textContent: "", title: "", className: "", children: [],
+    dataset: {}, width: 0, height: 0, attributes: {}, style: {
+      setProperty(name, value) { this[name] = value; }
+    },
+    listeners: {},
+    classList: {
+      toggle(name, enabled) { if (enabled) classes.add(name); else classes.delete(name); },
+      contains(name) { return classes.has(name); }
+    },
+    setAttribute(name, value) { this.attributes[name] = String(value); },
+    addEventListener(name, handler) { this.listeners[name] = handler; },
+    append(...nodes) { for (const item of nodes) this.children.push(item); },
+    appendChild(child) { this.children.push(child); },
+    prepend(child) { this.children.unshift(child); },
+    remove() { this.removed = true; },
+    replaceChildren(...nodes) { this.children = nodes; },
+    getContext() {
+      return {
+        clearRect() {}, beginPath() {}, arc() {}, stroke() {},
+        moveTo() {}, lineTo() {}, closePath() {}, fill() {}
+      };
+    },
+    get childElementCount() { return this.children.length; }
+  };
+  return node;
+}
+
+const elements = {
+  "#prep-panel": element("prep-panel"),
+  "#prep-teams": element("prep-teams"),
+  "#prep-compare": element("prep-compare"),
+  "#prep-insights": element("prep-insights"),
+  "#prep-map": element("prep-map"),
+  "#prep-meta": element("prep-meta"),
+  "#prep-coverage": element("prep-coverage"),
+  "#view-switcher": element("view-switcher"),
+  "#view-toolbar": element("view-toolbar"),
+  "#empty-state": element("empty-state"),
+  ".view-side-controls": element("side-controls"),
+  "#scrub": element("scrub"),
+  "#timelbl": element("timelbl"),
+  "#playpause": element("playpause"),
+};
+elements["#prep-panel"].hidden = true;
+elements["#view-toolbar"].hidden = true;
+elements["#view-switcher"].hidden = true;
+
+global.document = {
+  activeElement: null,
+  body: { dataset: { localAnalysis: "true" } },
+  querySelector(selector) { return elements[selector] || null; },
+  querySelectorAll() { return []; },
+  createElement() { return element(); },
+  addEventListener() {}
+};
+
+const radar = { fire_power: { score: 72 }, marksmanship: { score: 66 }, first: { score: 70 } };
+applyPrepPanel({
+  available: true, map: "de_mirage", fresh: true, own_side: 1,
+  stats_coverage: { with_stats: 2, total: 2 },
+  teams: [
+    {
+      side: 1, label: "ours",
+      aggregates: {
+        avg_score: 2100, avg_adpr: 85, avg_recent_rating: 1.15, avg_season_rating: 1.09,
+        avg_perfect_power: 3900, avg_recent_win_rate: 0.67, map_win_rate: 0.55,
+        with_stats: 1, map_sample_low: 0
+      },
+      players: [{
+        steam_id: "76561198348200662", nickname: "Alpha", has_stats: true,
+        score: 2100, adpr: 85, recent_rating: 1.15, season_rating: 1.09,
+        kills_per_round: 0.81, headshot_rate: 0.53,
+        map_win_rate: 0.55, map_total: 11, map_sample_low: false,
+        recent_win_rate: 0.67, recent_results: ["win", "lose", "win"],
+        radar, party: null, party_size: 1
+      }]
+    },
+    {
+      side: 2, label: "theirs",
+      aggregates: {
+        avg_score: 1950, avg_adpr: 74, avg_recent_rating: 0.98, avg_season_rating: 0.96,
+        avg_perfect_power: 3200, avg_recent_win_rate: 0.4, map_win_rate: 0.45,
+        with_stats: 1, map_sample_low: 0
+      },
+      players: [{
+        steam_id: "76561198123456789", nickname: "Bravo", has_stats: true,
+        score: 1950, adpr: 74, recent_rating: 0.98, season_rating: 0.96,
+        kills_per_round: 0.69, headshot_rate: 0.44,
+        map_win_rate: 0.45, map_total: 10, map_sample_low: false,
+        recent_win_rate: 0.4, recent_results: ["lose", "win"],
+        radar, party: null, party_size: 1
+      }]
+    }
+  ]
+});
+
+if (elements["#prep-panel"].hidden) throw new Error("prep panel must show before replays");
+if (elements["#prep-compare"].children.length !== 7) {
+  throw new Error(`expected 7 compare bars, got ${elements["#prep-compare"].children.length}`);
+}
+const row = elements["#prep-teams"].children[0].children[1].children[0];
+const steamText = row.children[1].children[0].children[2].textContent;
+if (steamText !== "76561198348200662") throw new Error(`steam id missing: ${steamText}`);
+const facts = row.children[1].children[1].textContent;
+if (!facts.includes("近R 1.15") || !facts.includes("赛R 1.09") ||
+    !facts.includes("KPR 0.81") || !facts.includes("爆头 53%")) {
+  throw new Error(`extended facts missing: ${facts}`);
+}
+const recentLine = row.children[2].children[1].textContent;
+if (recentLine !== "近 5 场 胜负胜 · 67%") throw new Error(`recent rate missing: ${recentLine}`);
+
+// Now replay views arrive: "赛前情报" must appear first in #view-switcher and stay active.
+const pistolPanel = element("pistol");
+const draws = [];
+registerReplayView("pistol", "手枪局（全员）", pistolPanel, { drawAt(t) { draws.push(t); } });
+if (elements["#view-switcher"].children.length !== 2 ||
+    elements["#view-switcher"].children[0].textContent !== "赛前情报") {
+  throw new Error("prep tab was not prepended to #view-switcher");
+}
+if (elements["#prep-panel"].hidden || !pistolPanel.hidden) {
+  throw new Error("prep tab did not stay visible when first replay arrived");
+}
+if (!elements[".view-side-controls"].hidden) {
+  throw new Error("CT/T side controls should hide while prep tab is active");
+}
+
+// Switch to replay view -> prep hides, pistol shows, side controls show.
+activateReplayView("pistol");
+if (!elements["#prep-panel"].hidden || pistolPanel.hidden ||
+    elements[".view-side-controls"].hidden) {
+  throw new Error("switching to pistol tab did not toggle panel visibility");
+}
+
+// Match ends -> prep tab removed cleanly while replay remains visible.
+applyPrepPanel(null);
+if (elements["#view-switcher"].children[0].removed !== true || pistolPanel.hidden) {
+  throw new Error("ending match did not cleanly remove prep tab");
+}
+"""
+    script = (
+        script
+        .replace("__PREP_JS__", json.dumps(os.path.abspath(PREP_JS)))
+        .replace("__APP_JS__", json.dumps(os.path.abspath(APP_JS)))
+    )
+    result = subprocess.run(
+        [NODE, "-e", script],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+
+
+def test_pwa_auto_analyze_toggle_and_v2_encrypted_log_status():
+    script = f"""
+global.setTimeout = () => 0;
+global.clearTimeout = () => {{}};
+const {{ wireControls, setPlatform }} = require({json.dumps(os.path.abspath(APP_JS))});
+
+function el(overrides = {{}}) {{
+  const classes = new Set();
+  return Object.assign({{
+    value: "", checked: false, disabled: false, hidden: false, textContent: "",
+    dataset: {{}}, attributes: {{}}, listeners: {{}}, children: [], style: {{}},
+    classList: {{
+      toggle(name, enabled) {{ if (enabled) classes.add(name); else classes.delete(name); }},
+      contains(name) {{ return classes.has(name); }}
+    }},
+    setAttribute(name, value) {{ this.attributes[name] = String(value); }},
+    addEventListener(name, handler) {{ this.listeners[name] = handler; }},
+    replaceChildren(...nodes) {{ this.children = nodes; }},
+  }}, overrides);
+}}
+
+const elements = {{
+  "#depth": el({{ value: "4" }}),
+  "#run": el(),
+  "#status": el(),
+  "#failed": el(),
+  "#pwa-auto-analyze-row": el({{ hidden: true }}),
+  "#pwa-auto-analyze": el({{ checked: false }}),
+}};
+global.document = {{
+  activeElement: null,
+  body: {{ dataset: {{ localAnalysis: "true" }} }},
+  querySelector(selector) {{ return elements[selector] || null; }},
+  querySelectorAll() {{ return []; }},
+  createElement() {{ return el(); }},
+  addEventListener() {{}}
+}};
+
+const configBodies = [];
+global.fetch = async (url, options = {{}}) => {{
+  if (url === "/api/pwa/config") {{
+    const body = JSON.parse(options.body);
+    configBodies.push(body);
+    return {{ ok: true, status: 200, async json() {{ return {{ ...body, busy: false }}; }} }};
+  }}
+  if (url === "/api/prep/current") {{
+    return {{ ok: true, status: 200, async json() {{ return {{ available: false, teams: [] }}; }} }};
+  }}
+  if (url === "/api/pwa/status") {{
+    return {{
+      ok: true, status: 200,
+      async json() {{ return {{
+        platform: "perfectworld", phase: "waiting",
+        message: "检测到新版完美加密日志（W1/L1），当前无法离线读取对局",
+        auto_analyze: true,
+        log: {{ unsupported_log_encryption: true }},
+        signer: {{ ready: true, message: "完美平台组件已就绪" }},
+        targets: [], results: [], failed: [], analysis_busy: false
+      }}; }}
+    }};
+  }}
+  throw new Error(`unexpected URL: ${{url}}`);
+}};
+
+(async () => {{
+  wireControls();
+  await setPlatform("perfectworld");
+  if (elements["#pwa-auto-analyze-row"].hidden) {{
+    throw new Error("auto-analyze toggle stayed hidden in Perfect World auto mode");
+  }}
+  if (!elements["#pwa-auto-analyze"].checked) {{
+    throw new Error("auto-analyze checkbox did not sync from server status");
+  }}
+  if (!elements["#status"].textContent.includes("W1/L1")) {{
+    throw new Error(`encrypted log diagnostic was swallowed: ${{elements["#status"].textContent}}`);
+  }}
+  elements["#pwa-auto-analyze"].checked = false;
+  elements["#pwa-auto-analyze"].listeners.change();
+  await new Promise(resolve => setImmediate(resolve));
+  const lastBody = configBodies[configBodies.length - 1];
+  if (!lastBody || lastBody.auto_analyze !== false || lastBody.max_demos !== 4) {{
+    throw new Error(`checkbox change did not persist auto_analyze: ${{JSON.stringify(configBodies)}}`);
+  }}
+}})().catch(error => {{ console.error(error); process.exitCode = 1; }});
+"""
+    result = subprocess.run(
+        [NODE, "-e", script],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_fivee_prep_panel_and_auto_analyze_toggle():
+    script = """
+global.setTimeout = () => 0;
+global.clearTimeout = () => {};
+const prepModule = require(__PREP_JS__);
+Object.assign(global, prepModule);
+const { wireControls, applyPrepPanel, registerReplayView, activateReplayView } = require(__APP_JS__);
+
+function el(id = "", overrides = {}) {
+  const classes = new Set();
+  return Object.assign({
+    id, value: "", checked: false, disabled: false, hidden: false, textContent: "",
+    title: "", className: "", dataset: {}, attributes: {}, listeners: {}, children: [],
+    width: 0, height: 0,
+    style: { setProperty(name, value) { this[name] = value; } },
+    classList: {
+      toggle(name, enabled) { if (enabled) classes.add(name); else classes.delete(name); },
+      contains(name) { return classes.has(name); }
+    },
+    setAttribute(name, value) { this.attributes[name] = String(value); },
+    addEventListener(name, handler) { this.listeners[name] = handler; },
+    append(...nodes) { for (const item of nodes) this.children.push(item); },
+    appendChild(child) { this.children.push(child); },
+    prepend(child) { this.children.unshift(child); },
+    remove() { this.removed = true; },
+    replaceChildren(...nodes) { this.children = nodes; },
+    getContext() {
+      return {
+        clearRect() {}, beginPath() {}, arc() {}, stroke() {},
+        moveTo() {}, lineTo() {}, closePath() {}, fill() {}
+      };
+    },
+    get childElementCount() { return this.children.length; }
+  }, overrides);
+}
+
+const elements = {
+  "#depth": el("depth", { value: "5" }),
+  "#run": el("run"),
+  "#status": el("status"),
+  "#failed": el("failed"),
+  "#fivee-auto-analyze-row": el("fivee-auto-analyze-row", { hidden: true }),
+  "#fivee-auto-analyze": el("fivee-auto-analyze", { checked: false }),
+  "#prep-panel": el("prep-panel", { hidden: true }),
+  "#prep-teams": el("prep-teams"),
+  "#prep-compare": el("prep-compare", { hidden: true }),
+  "#prep-insights": el("prep-insights", { hidden: true }),
+  "#prep-map": el("prep-map"),
+  "#prep-meta": el("prep-meta"),
+  "#prep-coverage": el("prep-coverage"),
+  "#view-switcher": el("view-switcher", { hidden: true }),
+  "#view-toolbar": el("view-toolbar", { hidden: true }),
+  "#empty-state": el("empty-state", { hidden: false }),
+  ".view-side-controls": el("side-controls", { hidden: false }),
+};
+global.document = {
+  activeElement: null,
+  body: { dataset: { localAnalysis: "true" } },
+  querySelector(selector) { return elements[selector] || null; },
+  querySelectorAll() { return []; },
+  createElement() { return el(); },
+  addEventListener() {}
+};
+
+const configBodies = [];
+global.fetch = async (url, options = {}) => {
+  if (url === "/api/5e/config") {
+    const body = JSON.parse(options.body);
+    configBodies.push(body);
+    return { ok: true, status: 200, async json() { return { ...body, busy: false }; } };
+  }
+  throw new Error(`unexpected URL: ${url}`);
+};
+
+(async () => {
+  wireControls();
+  if (elements["#fivee-auto-analyze-row"].hidden) {
+    throw new Error("5E auto-analyze toggle stayed hidden in local 5E auto mode");
+  }
+  elements["#fivee-auto-analyze"].checked = true;
+  elements["#fivee-auto-analyze"].listeners.change();
+  await new Promise(resolve => setImmediate(resolve));
+  if (configBodies.length !== 1 || configBodies[0].auto_analyze !== true || configBodies[0].max_demos !== 5) {
+    throw new Error(`5E auto_analyze toggle did not POST config: ${JSON.stringify(configBodies)}`);
+  }
+
+  applyPrepPanel({
+    available: true, source: "fivee", map: "de_mirage", fresh: true, own_side: 1,
+    stats_coverage: { with_stats: 2, total: 2 },
+    teams: [
+      {
+        side: 1, label: "ours",
+        aggregates: { avg_score: 1850, avg_adpr: 82, avg_recent_rating: 1.12, avg_season_rating: 1.15, avg_kd: 1.28, avg_rws: 10.9, avg_recent_win_rate: 0.6, map_win_rate: 0.55 },
+        players: [{
+          nickname: "Me5E", steam_id: "76561198000000001", has_stats: true,
+          score: 1850, adpr: 82, recent_rating: 1.12, season_rating: 1.15, kd: 1.28, we_avg: 10.9,
+          map_win_rate: 0.55, map_total: 10, map_sample_low: false,
+          recent_win_rate: 0.6, recent_results: ["win", "lose", "win"], party: 1, party_size: 2, radar: {}
+        }]
+      },
+      {
+        side: 2, label: "theirs",
+        aggregates: { avg_score: 1790, avg_adpr: 75, avg_recent_rating: 1.01, avg_season_rating: 1.02, avg_kd: 1.05, avg_rws: 9.6, avg_recent_win_rate: 0.4, map_win_rate: 0.45 },
+        players: [{
+          nickname: "Enemy5E", steam_id: "76561198000000006", has_stats: true,
+          score: 1790, adpr: 75, recent_rating: 1.01, season_rating: 1.02, kd: 1.05, we_avg: 9.6,
+          map_win_rate: 0.45, map_total: 12, map_sample_low: false,
+          recent_win_rate: 0.4, recent_results: ["lose", "win"], party: null, party_size: 1, radar: {}
+        }]
+      }
+    ]
+  });
+
+  if (elements["#prep-meta"].textContent !== "5E 实时") {
+    throw new Error(`wrong 5E meta label: ${elements["#prep-meta"].textContent}`);
+  }
+  const facts = elements["#prep-teams"].children[0].children[1].children[0].children[1].children[1].textContent;
+  if (!facts.includes("K/D 1.28") || !facts.includes("RWS 10.90") || !facts.includes("近R 1.12")) {
+    throw new Error(`missing 5E stats in facts: ${facts}`);
+  }
+  const compareLabels = elements["#prep-compare"].children.map(item => item.children[0].textContent);
+  if (!compareLabels.includes("K/D") || !compareLabels.includes("RWS")) {
+    throw new Error(`missing K/D or RWS compare bars: ${compareLabels.join(",")}`);
+  }
+
+  const pistolPanel = el("pistol", { hidden: true });
+  registerReplayView("pistol", "手枪局（全员）", pistolPanel, { drawAt() {} }, "#5d86ff");
+  if (elements["#view-switcher"].children[0].textContent !== "赛前情报") {
+    throw new Error("5E prep tab was not inserted first in switcher");
+  }
+  activateReplayView("pistol");
+  if (pistolPanel.hidden || !elements["#prep-panel"].hidden) {
+    throw new Error("could not switch from 5E prep tab to pistol replay");
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    script = (
+        script
+        .replace("__PREP_JS__", json.dumps(os.path.abspath(PREP_JS)))
+        .replace("__APP_JS__", json.dumps(os.path.abspath(APP_JS)))
+    )
+    result = subprocess.run(
+        [NODE, "-e", script],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+
+def test_prep_panel_renders_unassigned_ten_players_before_team_split():
+    script = """
+const prepModule = require(__PREP_JS__);
+Object.assign(global, prepModule);
+
+function el(id = "", overrides = {}) {
+  return Object.assign({
+    id, hidden: false, textContent: "", title: "", className: "",
+    dataset: {}, attributes: {}, children: [], width: 0, height: 0,
+    style: {},
+    setAttribute(name, value) { this.attributes[name] = String(value); },
+    append(...nodes) { for (const item of nodes) this.children.push(item); },
+    replaceChildren(...nodes) { this.children = nodes; },
+    getContext() { return null; }
+  }, overrides);
+}
+
+const elements = {
+  "#prep-panel": el("prep-panel", { hidden: true }),
+  "#prep-map": el("prep-map"),
+  "#prep-meta": el("prep-meta"),
+  "#prep-coverage": el("prep-coverage"),
+  "#prep-teams": el("prep-teams"),
+  "#prep-compare": el("prep-compare"),
+  "#prep-insights": el("prep-insights"),
+  "#empty-state": el("empty-state"),
+};
+global.document = {
+  querySelector(selector) { return elements[selector] || null; },
+  createElement(tag) { return el(tag); },
+};
+
+const ok = renderPrepPanel({
+  available: true,
+  source: "perfectworld",
+  fresh: true,
+  map: "de_nuke",
+  teams: [],
+  stats_coverage: { with_stats: 10, total: 10 },
+  unassigned: Array.from({ length: 10 }, (_, idx) => ({
+    steam_id: `7656119810000000${idx}`,
+    nickname: `Player${idx}`,
+    has_stats: true,
+    score: 2100 + idx,
+    recent_rating: 1.15,
+    kd: 1.32,
+    recent_win_rate: 0.6,
+    map_win_rate: 0.55,
+    map_total: 10,
+    map_sample_low: false,
+    recent_results: ["win", "lose", "win"],
+    radar: {},
+    party: idx < 2 ? 1 : null,
+    party_size: idx < 2 ? 2 : 1,
+  })),
+});
+
+if (!ok) throw new Error("unassigned 10-player panel should render");
+if (elements["#prep-panel"].hidden) throw new Error("prep panel stayed hidden");
+if (elements["#prep-teams"].children.length !== 1) {
+  throw new Error(`expected 1 unassigned group, got ${elements["#prep-teams"].children.length}`);
+}
+const group = elements["#prep-teams"].children[0];
+if (group.dataset.label !== "unassigned") throw new Error("wrong unassigned label");
+if (!group.children[0].children[0].textContent.includes("10 人")) {
+  throw new Error(`unexpected header: ${group.children[0].children[0].textContent}`);
+}
+const firstRowFacts = group.children[1].children[0].children[1].children[1].textContent;
+if (!firstRowFacts.includes("K/D 1.32") || !firstRowFacts.includes("近R 1.15")) {
+  throw new Error(`missing stats on unassigned row: ${firstRowFacts}`);
+}
+if (!elements["#prep-compare"].hidden) throw new Error("compare should stay hidden before team split");
+"""
+    script = script.replace("__PREP_JS__", json.dumps(os.path.abspath(PREP_JS)))
+    result = subprocess.run(
+        [NODE, "-e", script],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_pwa_verify_only_results_render_without_fetching_player_replays():
+    script = f"""
+global.setTimeout = () => 0;
+global.clearTimeout = () => {{}};
+const {{ wireControls, setPlatform }} = require({json.dumps(os.path.abspath(APP_JS))});
+
+function el(overrides = {{}}) {{
+  const classes = new Set();
+  return Object.assign({{
+    value: "", checked: false, disabled: false, hidden: false, textContent: "",
+    src: "", dataset: {{}}, attributes: {{}}, listeners: {{}}, children: [], style: {{}},
+    classList: {{
+      toggle(name, enabled) {{ if (enabled) classes.add(name); else classes.delete(name); }},
+      contains(name) {{ return classes.has(name); }}
+    }},
+    setAttribute(name, value) {{ this.attributes[name] = String(value); }},
+    addEventListener(name, handler) {{ this.listeners[name] = handler; }},
+    append(...nodes) {{ for (const item of nodes) this.children.push(item); }},
+    appendChild(child) {{ this.children.push(child); }},
+    replaceChildren(...nodes) {{ this.children = nodes; }},
+  }}, overrides);
+}}
+
+const elements = {{
+  "#depth": el({{ value: "3" }}),
+  "#run": el(),
+  "#status": el(),
+  "#failed": el(),
+  "#empty-state": el(),
+  "#pwa-verify-only-row": el({{ hidden: true }}),
+  "#pwa-verify-only": el({{ checked: false }}),
+  "#pwa-verify-panel": el({{ hidden: true }}),
+  "#pwa-auth-box": el({{ hidden: true }}),
+  "#pwa-auth-status": el(),
+  "#pwa-auth-action": el(),
+  "#pwa-auth-qr": el({{ hidden: true }}),
+}};
+global.document = {{
+  activeElement: null,
+  body: {{ dataset: {{ localAnalysis: "true" }} }},
+  querySelector(selector) {{ return elements[selector] || null; }},
+  querySelectorAll() {{ return []; }},
+  createElement() {{ return el(); }},
+  addEventListener() {{}}
+}};
+
+global.fetch = async (url, options = {{}}) => {{
+  if (url === "/api/pwa/config") {{
+    return {{ ok: true, status: 200, async json() {{ return {{ max_demos: 3, busy: false }}; }} }};
+  }}
+  if (url === "/api/prep/current") {{
+    return {{ ok: true, status: 200, async json() {{ return {{ available: false, teams: [] }}; }} }};
+  }}
+  if (url === "/api/pwa/status") {{
+    return {{
+      ok: true, status: 200,
+      async json() {{ return {{
+        platform: "perfectworld",
+        phase: "ready",
+        map: "de_mirage",
+        message: "Demo 校验完成（未下载）：1 人可用（2/2 个 Demo 可下载）",
+        verify_only: true,
+        verify_only_result: true,
+        auth: {{ phase: "authenticated", authenticated: true, nickname: "Me", steam_id: "76561198100000000" }},
+        signer: {{ ready: true, message: "完美平台组件已就绪" }},
+        targets: [{{ username: "EnemyA" }}],
+        results: [{{
+          username: "EnemyA",
+          steamid: "76561198100000005",
+          domain: "pwa_76561198100000005",
+          verify_only: true,
+          demos_found: 2,
+          demos_downloadable: 2,
+          verified_demos: [{{ match_id: "9001", downloadable: true, content_length: 104857600, status_code: 206 }}],
+        }}],
+        failed: [],
+        analysis_busy: false
+      }}; }}
+    }};
+  }}
+  throw new Error(`unexpected URL: ${{url}}`);
+}};
+
+(async () => {{
+  wireControls();
+  await setPlatform("perfectworld");
+  if (!elements["#pwa-verify-only"].checked) {{
+    throw new Error("verify_only checkbox did not sync from status");
+  }}
+  if (!elements["#pwa-auth-status"].textContent.includes("Me")) {{
+    throw new Error(`auth box did not sync nickname: ${{elements["#pwa-auth-status"].textContent}}`);
+  }}
+  if (elements["#pwa-verify-panel"].hidden || elements["#pwa-verify-panel"].children.length < 2) {{
+    throw new Error("verify-only report panel did not render");
+  }}
+}})().catch(error => {{ console.error(error); process.exitCode = 1; }});
+"""
     result = subprocess.run(
         [NODE, "-e", script],
         capture_output=True,

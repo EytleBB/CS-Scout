@@ -365,6 +365,17 @@ function Assert-StagedRuntimeIntegrity([string]$PackageRoot, [string]$ArchiveNam
             throw "PowerShell syntax error in staged file $($scriptFile.Name): $($parseErrors -join '; ')"
         }
     }
+
+    $pythonCmd = Get-Command python -ErrorAction SilentlyContinue
+    if ($null -ne $pythonCmd) {
+        $probeScript = "import importlib.util; raise SystemExit(0 if all(importlib.util.find_spec(m) for m in ('flask','cryptography','requests','pandas','numpy','demoparser2')) else 2)"
+        & $pythonCmd.Source -c $probeScript 2>$null
+        if ($LASTEXITCODE -eq 0) {
+            $smokeScript = "import os, sys; root = os.path.abspath(sys.argv[1]); srv = os.path.join(root, 'server'); cwd = os.path.abspath(os.getcwd()); sys.path = [root, srv] + [p for p in sys.path if p and os.path.abspath(p) not in (cwd, root, srv)]; import web_server, fivee_monitor, fivee_prep, perfectworld_experiment.web_server, perfectworld_experiment.ipc_cache, perfectworld_experiment.pwa_auth, perfectworld_experiment.pwa_web_api, perfectworld_experiment.watch_stage; print('Staged package imports: OK')"
+            & $pythonCmd.Source -c $smokeScript $PackageRoot
+            Assert-True ($LASTEXITCODE -eq 0) "Staged package import smoke check failed."
+        }
+    }
 }
 
 function Assert-ZipArchive(
@@ -638,7 +649,9 @@ try {
         "server\api_client.py",
         "server\combat.py",
         "server\config.py",
+        "server\fivee_capture.py",
         "server\fivee_monitor.py",
+        "server\fivee_prep.py",
         "server\maps.py",
         "server\parse.py",
         "server\pipeline.py",
@@ -654,13 +667,17 @@ try {
         "perfectworld_experiment\auto_scout.py",
         "perfectworld_experiment\current_match.py",
         "perfectworld_experiment\demo_io.py",
+        "perfectworld_experiment\ipc_cache.py",
         "perfectworld_experiment\native_signer.py",
         "perfectworld_experiment\pipeline.py",
         "perfectworld_experiment\player_stats.py",
         "perfectworld_experiment\prep_panel.py",
+        "perfectworld_experiment\pwa_auth.py",
         "perfectworld_experiment\pwa_client.py",
         "perfectworld_experiment\pwa_protocol.py",
+        "perfectworld_experiment\pwa_web_api.py",
         "perfectworld_experiment\requirements.txt",
+        "perfectworld_experiment\watch_stage.py",
         "perfectworld_experiment\web_server.py",
         "perfectworld_experiment\native\PwaSwapBridge.cs"
     )

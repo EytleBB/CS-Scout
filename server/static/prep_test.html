@@ -138,6 +138,14 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .prep-steamid {
+    flex: none;
+    font-size: 10px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: var(--muted);
+    opacity: .75;
+    white-space: nowrap;
+  }
   .prep-party {
     flex: none;
     padding: 2px 6px;
@@ -245,6 +253,10 @@
 
     function player(nickname, score, adpr, seasonRating, mapWin, mapTotal, results, dims, hasStats) {
       const has = hasStats !== false;
+      const decided = results.filter((item) => item === "win" || item === "lose");
+      const recentWinRate = decided.length
+        ? decided.filter((item) => item === "win").length / decided.length
+        : null;
       return {
         player_id: nickname,
         steam_id: has ? "7656119834820" + String(1000 + score % 1000) : null,
@@ -252,11 +264,12 @@
         has_stats: has,
         score: has ? score : null,
         adpr: has ? adpr : null,
+        recent_rating: has ? Number((seasonRating + 0.04).toFixed(2)) : null,
         season_rating: has ? seasonRating : null,
         map_win_rate: has ? mapWin : null,
         map_total: has ? mapTotal : null,
         map_sample_low: has ? mapTotal < 3 : false,
-        recent_win_rate: has ? 0.5 : null,
+        recent_win_rate: has ? recentWinRate : null,
         recent_results: has ? results : [],
         recent_ratings: [],
         season_win_rate: null,
@@ -264,6 +277,10 @@
         perfect_power: has ? 3000 + score % 900 : null,
         rank_desc: null,
         description: null,
+        headshot_rate: has ? 0.42 + (score % 15) / 100 : null,
+        kills_per_round: has ? Number((0.65 + (adpr - 68) / 120).toFixed(2)) : null,
+        first_kill_rate: null,
+        we_avg: null,
         radar: has ? dims : {}
       };
     }
@@ -290,8 +307,10 @@
       return {
         avg_score: average("score"),
         avg_adpr: average("adpr"),
+        avg_recent_rating: average("recent_rating"),
         avg_season_rating: average("season_rating"),
         avg_perfect_power: average("perfect_power"),
+        avg_recent_win_rate: average("recent_win_rate"),
         map_win_rate: total ? wins / total : null,
         with_stats: counted.length,
         map_sample_low: counted.filter((item) => item.map_sample_low).length

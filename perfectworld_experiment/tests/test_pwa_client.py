@@ -321,3 +321,211 @@ def test_real_history_shape_is_enriched_by_match_detail(monkeypatch):
     ]
     assert len(session.posts) == 2
     assert all(url.endswith("/match-api/detail") for url, _ in session.posts)
+
+
+def test_discover_supplements_from_paginated_match_list_when_recent_is_short(monkeypatch):
+    monkeypatch.setattr(
+        "perfectworld_experiment.pwa_client.build_signed_params",
+        lambda params: {key: str(value) for key, value in params.items()},
+    )
+    monkeypatch.setattr(
+        "perfectworld_experiment.pwa_client.build_signature_params",
+        lambda body: {"signed": "yes"},
+    )
+    monkeypatch.setattr(
+        "perfectworld_experiment.pwa_client.build_demo_url",
+        lambda match_id, cup_id, token: f"https://example.test/{match_id}/{cup_id}",
+    )
+
+    class PaginatedSession:
+        def __init__(self):
+            self.gets = []
+            self.posts = []
+
+        def get(self, url, **kwargs):
+            self.gets.append((url, kwargs))
+            if url.endswith("/recent-ladder-score-list"):
+                return FakeResponse({
+                    "code": 0,
+                    "data": [{"match": "m-recent-1"}],
+                })
+            if url.endswith("/user-info/match-list"):
+                page = int(kwargs["params"]["page"])
+                if page == 1:
+                    return FakeResponse({
+                        "code": 0,
+                        "data": {
+                            "list": [
+                                {"match": "m-recent-1", "map": "de_mirage"},
+                                {"match": "m-other-map", "map": "de_nuke"},
+                                {"match": "m-page1-2", "map": "de_mirage"},
+                                {"match": "m-page1-3", "map": "de_mirage"},
+                            ]
+                        },
+                    })
+                return FakeResponse({"code": 0, "data": {"list": []}})
+            raise AssertionError(f"unexpected GET {url}")
+
+        def post(self, url, **kwargs):
+            self.posts.append((url, kwargs))
+            mid = __import__("json").loads(kwargs["data"])["match_id"]
+            return FakeResponse({
+                "code": 0,
+                "data": {
+                    "baseInfo": {
+                        "match": mid,
+                        "cup_id": 7,
+                        "map_info": {"name_en": "de_mirage"},
+                    },
+                    "demo_info": {"demo_is_available": True, "expired": False},
+                },
+            })
+
+    session = PaginatedSession()
+    client = PerfectWorldClient(
+        "76561198000000000",
+        "access-secret",
+        header_builder=lambda steamid: {},
+        session=session,
+    )
+    demos = client.discover(map_name="de_mirage", limit=3)
+    assert [demo.match_id for demo in demos] == [
+        "m-recent-1",
+        "m-page1-2",
+        "m-page1-3",
+    ]
+    # m-other-map (de_nuke) must be filtered before calling /match-api/detail.
+    detail_ids = [__import__("json").loads(kw["data"])["match_id"] for _, kw in session.posts]
+    assert "m-other-map" not in detail_ids
+
+
+def test_discover_falls_back_to_unsigned_match_list_when_signer_incompatible(monkeypatch):
+    from perfectworld_experiment.native_signer import PerfectWorldSigningError
+    from perfectworld_experiment.pwa_client import PerfectWorldSigningBlockedError
+
+    def broken_signer(_params):
+        raise PerfectWorldSigningError("完美平台组件版本不兼容", code="incompatible_version")
+
+    monkeypatch.setattr("perfectworld_experiment.pwa_client.build_signed_params", broken_signer)
+    monkeypatch.setattr("perfectworld_experiment.pwa_client.build_signature_params", broken_signer)
+
+    class UnsignedOnlySession:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def get(self, url, **kwargs):
+            assert url.endswith("/user-info/match-list")
+            page = int(kwargs["params"]["page"])
+            return FakeResponse({
+                "code": 0,
+                "data": {"list": self.rows if page == 1 else []},
+            })
+
+    rows = [
+        {"match": "m-mirage-1", "map": {"name_en": "de_mirage", "name_cn": "荒漠迷城"}},
+        {"match": "m-dust2-1", "map": {"name_en": "de_dust2"}},
+        {"match": "m-mirage-2", "match_result": {"map": "de_mirage"}},
+    ]
+    client = PerfectWorldClient(
+        "76561198000000000",
+        "access-secret",
+        header_builder=lambda steamid: {},
+        session=UnsignedOnlySession(rows),
+    )
+    with pytest.raises(PerfectWorldSigningBlockedError) as exc_info:
+        client.discover(map_name="de_mirage", limit=6)
+    assert exc_info.value.discovered_match_ids == ("m-mirage-1", "m-mirage-2")
+    assert exc_info.value.map_name == "de_mirage"
+
+    # Player with zero matches on requested map returns [] cleanly instead of raising.
+    empty_client = PerfectWorldClient(
+        "76561198000000000",
+        "access-secret",
+        header_builder=lambda steamid: {},
+        session=UnsignedOnlySession([{"match": "m-dust2-1", "map": {"name_en": "de_dust2"}}]),
+    )
+    assert empty_client.discover(map_name="de_mirage", limit=6) == []
+
+
+def test_fetch_match_detail_uses_direct_demo_url_and_shares_cache(monkeypatch):
+    import threading
+
+    monkeypatch.setattr(
+        "perfectworld_experiment.pwa_client.build_signature_params",
+        lambda body: {"signed": "yes"},
+    )
+    post_calls = []
+
+    class DirectUrlSession:
+        def get(self, url, **kwargs):
+            if url.endswith("/user-info/match-list"):
+                page = int(kwargs["params"]["page"])
+                if page == 1:
+                    return FakeResponse({
+                        "code": 0,
+                        "data": {
+                            "list": [
+                                {"match": "m-dust2-ok", "map": {"name_en": "de_dust2"}},
+                                {"match": "m-dust2-disabled", "map": {"name_en": "de_dust2"}},
+                                {"match": "m-nuke-skip", "map": {"name_en": "de_nuke"}},
+                            ]
+                        },
+                    })
+                return FakeResponse({"code": 0, "data": {"list": []}})
+            return FakeResponse({"code": 0, "data": []})
+
+        def post(self, url, **kwargs):
+            mid = __import__("json").loads(kwargs["data"])["match_id"]
+            post_calls.append(mid)
+            if mid == "m-dust2-disabled":
+                return FakeResponse({
+                    "code": 0,
+                    "data": {
+                        "baseInfo": {"cup_id": 0, "map_info": {"name_en": "de_dust2"}},
+                        "demo_info": {
+                            "demo_is_available": True,
+                            "is_disabled": True,
+                            "demo_url": "https://pvp-demo-sh-1301671788.wmpvp.com/demo/disabled.dem",
+                        },
+                    },
+                })
+            return FakeResponse({
+                "code": 0,
+                "data": {
+                    "baseInfo": {"cup_id": 0, "map_info": {"name_en": "de_dust2"}},
+                    "demo_info": {
+                        "demo_is_available": True,
+                        "is_disabled": False,
+                        "demo_url": "https://pvp-demo-sh-1301671788.wmpvp.com/demo/ok.dem?Signature=abc",
+                    },
+                },
+            })
+
+    shared_cache = {}
+    shared_lock = threading.Lock()
+    client_a = PerfectWorldClient(
+        "76561198000000000",
+        "access-secret",
+        header_builder=lambda steamid: {},
+        session=DirectUrlSession(),
+        detail_cache=shared_cache,
+        detail_cache_lock=shared_lock,
+    )
+    client_b = PerfectWorldClient(
+        "76561198000000000",
+        "access-secret",
+        header_builder=lambda steamid: {},
+        session=DirectUrlSession(),
+        detail_cache=shared_cache,
+        detail_cache_lock=shared_lock,
+    )
+
+    demos_a = client_a.discover(map_name="de_dust2", limit=6, target_steamid="76561198111111111")
+    demos_b = client_b.discover(map_name="de_dust2", limit=6, target_steamid="76561198222222222")
+
+    assert len(demos_a) == 1
+    assert demos_a[0].match_id == "m-dust2-ok"
+    assert demos_a[0].demo_url.startswith("https://pvp-demo-sh-1301671788.wmpvp.com/")
+    assert demos_b == demos_a
+    # Non-target map skipped cleanly, and second player reused shared detail cache.
+    assert post_calls == ["m-dust2-ok", "m-dust2-disabled"]

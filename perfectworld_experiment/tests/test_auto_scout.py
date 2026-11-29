@@ -69,3 +69,38 @@ def test_select_targets_can_keep_everyone():
     targets = select_targets(_match(), roster, ACCOUNT, all_players=True)
     assert targets.scope == "all_players"
     assert len(targets.players) == 4
+
+
+def test_resolve_roster_falls_back_to_extrainfo_when_remote_lookup_fails(monkeypatch):
+    from perfectworld_experiment.player_stats import PlayerStats
+
+    def fail_resolve(*_args, **_kwargs):
+        raise RuntimeError("signer unavailable")
+
+    monkeypatch.setattr(
+        "perfectworld_experiment.auto_scout.PerfectWorldClient.resolve_players",
+        fail_resolve,
+    )
+    match = CurrentMatch(
+        "match-live",
+        "de_mirage",
+        (
+            RawMatchPlayer(ACCOUNT, slot_id=0, team_id=1),
+            RawMatchPlayer("76561198222222222", slot_id=5, team_id=2),
+        ),
+        extras={
+            "76561198222222222": PlayerStats(
+                steam_id="76561198222222222", nickname="ExtraEnemy"
+            )
+        },
+    )
+    state = LocalPerfectWorldState(
+        match,
+        SessionCredentials(ACCOUNT, "token-secret", "jt-secret"),
+    )
+
+    roster = resolve_roster(state)
+    assert [(p.steamid, p.nickname) for p in roster] == [
+        (ACCOUNT, ACCOUNT),
+        ("76561198222222222", "ExtraEnemy"),
+    ]

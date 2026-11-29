@@ -255,8 +255,10 @@ def test_team_aggregates_weight_map_rate_and_count_the_low_samples():
     assert ours["aggregates"] == {
         "avg_score": 2150.0,
         "avg_adpr": 85.0,
+        "avg_recent_rating": pytest.approx(1.1),
         "avg_season_rating": pytest.approx(1.1),
         "avg_perfect_power": 3500.0,
+        "avg_recent_win_rate": pytest.approx(2 / 3),
         # Weighted by map sample: (4 + 1) / (10 + 2), not the mean of ratios.
         "map_win_rate": pytest.approx(5 / 12),
         "with_stats": 2,
@@ -275,9 +277,51 @@ def test_team_aggregates_degrade_to_none_without_stats():
     assert panel["teams"][0]["aggregates"] == {
         "avg_score": None,
         "avg_adpr": None,
+        "avg_recent_rating": None,
         "avg_season_rating": None,
         "avg_perfect_power": None,
+        "avg_recent_win_rate": None,
         "map_win_rate": None,
         "with_stats": 0,
         "map_sample_low": 0,
     }
+
+
+def test_nickname_and_score_fall_back_between_raw_roster_and_extrainfo():
+    players = (
+        RawMatchPlayer(OWN, steam_id=OWN, nickname=None, slot_id=0, team_id=1, score=2050),
+        RawMatchPlayer(ENEMY, steam_id=ENEMY, nickname=None, slot_id=5, team_id=2, score=1880),
+    )
+    match = CurrentMatch(
+        match_id="m-fallback",
+        map_name="de_dust2",
+        players=players,
+        extras={
+            OWN: _stats(
+                OWN,
+                nickname="FromExtra",
+                score=None,
+                headshot_rate=0.51,
+                kills_per_round=0.82,
+                first_kill_rate=0.6,
+                we_avg=9.1,
+            ),
+        },
+        ready_left_time_ms=25000,
+    )
+
+    panel = build_prep_panel(match, own_steamid=OWN)
+
+    assert panel["ready_left_time_ms"] == 25000
+    ours_player = panel["teams"][0]["players"][0]
+    assert ours_player["nickname"] == "FromExtra"
+    assert ours_player["score"] == 2050
+    assert ours_player["headshot_rate"] == 0.51
+    assert ours_player["kills_per_round"] == 0.82
+    assert ours_player["first_kill_rate"] == 0.6
+    assert ours_player["we_avg"] == 9.1
+
+    # Even without extrainfo, the base rank score from players[] is preserved.
+    enemy_player = panel["teams"][1]["players"][0]
+    assert enemy_player["has_stats"] is False
+    assert enemy_player["score"] == 1880

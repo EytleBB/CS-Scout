@@ -26,7 +26,15 @@ let availableMapNames = [];
 let pwaCanAnalyze = false;
 let pwaSignerReady = false;
 let pwaSignerMessage = "正在检测组件…";
+let pwaAutoAnalyze = false;
+let pwaAutoAnalyzeSynced = false;
+let pwaVerifyOnly = false;
+let pwaVerifyOnlySynced = false;
+let pwaAuthState = null;
+let prepAvailable = false;
 let fiveECanAnalyze = false;
+let fiveEAutoAnalyze = false;
+let fiveEAutoAnalyzeSynced = false;
 let fiveEManualFallback = false;
 let fiveENeedsMap = false;
 let fiveENeedsExecutable = false;
@@ -148,8 +156,14 @@ function setAnalysisBusy(busy, options = {}) {
   }
   const pwaDirectoryButton = $("#pwa-select-directory");
   if (pwaDirectoryButton) pwaDirectoryButton.disabled = disabled;
+  const pwaAutoCheckbox = $("#pwa-auto-analyze");
+  if (pwaAutoCheckbox) pwaAutoCheckbox.disabled = disabled;
+  const pwaVerifyCheckbox = $("#pwa-verify-only");
+  if (pwaVerifyCheckbox) pwaVerifyCheckbox.disabled = disabled;
   const fiveEExecutableButton = $("#fivee-select-executable");
   if (fiveEExecutableButton) fiveEExecutableButton.disabled = disabled;
+  const fiveEAutoCheckbox = $("#fivee-auto-analyze");
+  if (fiveEAutoCheckbox) fiveEAutoCheckbox.disabled = disabled;
   const depth = $("#depth");
   if (depth) depth.disabled = disabled;
 }
@@ -181,6 +195,25 @@ function updatePlatformControls() {
     pwaDirectoryButton.hidden = pwaSignerReady;
     pwaDirectoryButton.disabled = analysisBusy;
   }
+  const pwaAutoRow = $("#pwa-auto-analyze-row");
+  const pwaAutoCheckbox = $("#pwa-auto-analyze");
+  if (pwaAutoRow) pwaAutoRow.hidden = !(perfectWorld && automaticPlatform);
+  if (pwaAutoCheckbox) {
+    pwaAutoCheckbox.checked = pwaAutoAnalyze;
+    pwaAutoCheckbox.disabled = analysisBusy;
+  }
+  const pwaVerifyRow = $("#pwa-verify-only-row");
+  const pwaVerifyCheckbox = $("#pwa-verify-only");
+  if (pwaVerifyRow) pwaVerifyRow.hidden = !(perfectWorld && localAnalysisEnabled());
+  if (pwaVerifyCheckbox) {
+    pwaVerifyCheckbox.checked = pwaVerifyOnly;
+    pwaVerifyCheckbox.disabled = analysisBusy;
+  }
+  const pwaAuthBox = $("#pwa-auth-box");
+  if (pwaAuthBox) {
+    pwaAuthBox.hidden = !(perfectWorld && localAnalysisEnabled());
+    renderPwaAuthBox();
+  }
   const fiveEComponent = $("#fivee-component");
   const fiveEComponentStatus = $("#fivee-component-status");
   const fiveEExecutableButton = $("#fivee-select-executable");
@@ -191,6 +224,13 @@ function updatePlatformControls() {
     fiveEComponentStatus.textContent = fiveEExecutableMessage;
   }
   if (fiveEExecutableButton) fiveEExecutableButton.disabled = analysisBusy;
+  const fiveEAutoRow = $("#fivee-auto-analyze-row");
+  const fiveEAutoCheckbox = $("#fivee-auto-analyze");
+  if (fiveEAutoRow) fiveEAutoRow.hidden = !automaticFiveE;
+  if (fiveEAutoCheckbox) {
+    fiveEAutoCheckbox.checked = fiveEAutoAnalyze;
+    fiveEAutoCheckbox.disabled = analysisBusy;
+  }
   const mapSelect = $("#map");
   if (mapSelect) {
     mapSelect.disabled = availableMapNames.length === 0 ||
@@ -219,13 +259,29 @@ function updatePlatformControls() {
 function shortPlatformStatus(status) {
   const phase = String(status && status.phase || "");
   const message = String(status && status.message || "");
-  if (status && status.platform === "fivee" &&
-      ["connecting", "manual"].includes(phase) && message) {
-    return message;
+  if (status && status.platform === "fivee") {
+    if (["connecting", "manual"].includes(phase) && message) {
+      return message;
+    }
+    const capture = status.capture && typeof status.capture === "object"
+      ? status.capture : null;
+    if (phase === "waiting" && capture && capture.watchdog_warning) {
+      return "已连接 5E，但未捕获到对局接口（等待匹配或确认页面）";
+    }
+  }
+  if (status && status.platform === "perfectworld" && message) {
+    const log = status.log && typeof status.log === "object" ? status.log : null;
+    if (phase === "waiting" && log && log.unsupported_log_encryption) {
+      return message;
+    }
+    if ((phase === "awaiting_teams" || (phase === "ready" && status.verify_only_result)) && message) {
+      return message;
+    }
   }
   const labels = {
     connecting: "正在连接…",
     waiting: "等待对局",
+    awaiting_teams: "已识别 10 人，等待分队…",
     detected: "正在识别…",
     awaiting_team_selection: "选择你的队伍",
     awaiting_confirmation: "确认对手",
@@ -266,15 +322,153 @@ function restoreManualTargets(platform = activePlatform) {
   }
 }
 
-async function configurePerfectWorld() {
+function renderPwaAuthBox() {
+  const statusEl = $("#pwa-auth-status");
+  const actionBtn = $("#pwa-auth-action");
+  const qrWrap = $("#pwa-auth-qr");
+  const qrImg = $("#pwa-auth-qr-img");
+  const qrHint = $("#pwa-auth-qr-hint");
+  const auth = pwaAuthState && typeof pwaAuthState === "object" ? pwaAuthState : null;
+  const phase = String(auth && auth.phase || "idle");
+  const authenticated = Boolean(auth && auth.authenticated);
+  if (statusEl) {
+    if (authenticated) {
+      const label = auth.nickname || (auth.steam_id ? `…${String(auth.steam_id).slice(-6)}` : "已登录");
+      statusEl.textContent = `完美账号：${label}`;
+    } else if (phase === "waiting_scan") {
+      statusEl.textContent = "等待扫码登录";
+    } else if (phase === "scanned" || phase === "validating") {
+      statusEl.textContent = "已扫码，确认中…";
+    } else if (auth && auth.error) {
+      statusEl.textContent = String(auth.error);
+    } else {
+      statusEl.textContent = "完美账号未登录";
+    }
+  }
+  if (actionBtn) {
+    actionBtn.textContent = authenticated ? "退出账号" : (phase === "waiting_scan" ? "刷新二维码" : "扫码登录");
+    actionBtn.disabled = phase === "requesting" || phase === "validating";
+  }
+  if (qrWrap) {
+    const showQr = Boolean(auth && auth.qr_image_data_url && ["waiting_scan", "scanned"].includes(phase));
+    qrWrap.hidden = !showQr;
+    if (showQr && qrImg) qrImg.src = String(auth.qr_image_data_url);
+    if (qrHint) {
+      qrHint.textContent = phase === "scanned" ? "已扫描，请在 App 确认" : "请用完美电竞 App 扫码";
+    }
+  }
+}
+
+async function handlePwaAuthAction() {
+  const authenticated = Boolean(pwaAuthState && pwaAuthState.authenticated);
+  try {
+    if (authenticated) {
+      pwaAuthState = await requestJSON("/api/pwa/auth/clear", { method: "POST" });
+    } else {
+      pwaAuthState = await requestJSON("/api/pwa/auth/qr/start", { method: "POST" });
+    }
+    renderPwaAuthBox();
+  } catch (error) {
+    setStatus(`完美账号操作失败：${error.message}`);
+  } finally {
+    await poll(pollEpoch);
+  }
+}
+
+async function cancelPwaAuthLogin() {
+  try {
+    pwaAuthState = await requestJSON("/api/pwa/auth/cancel", { method: "POST" });
+    renderPwaAuthBox();
+  } catch (_error) {
+    // Ignore transient cancel errors.
+  }
+}
+
+function renderPwaVerifyResults(results, statusObj) {
+  const panel = $("#pwa-verify-panel");
+  if (!panel) return;
+  const verifiedRows = Array.isArray(results)
+    ? results.filter(item => item && item.verify_only)
+    : [];
+  const failedRows = statusObj && statusObj.verify_only_result && Array.isArray(statusObj.failed)
+    ? statusObj.failed.filter(item => item && (Array.isArray(item.discovered_match_ids) || item.reason))
+    : [];
+  if (!verifiedRows.length && !failedRows.length) {
+    panel.replaceChildren();
+    panel.hidden = true;
+    return;
+  }
+  const heading = document.createElement("div");
+  heading.className = "card-heading";
+  const title = document.createElement("h2");
+  title.textContent = `Demo 可下载校验结果（未实际下载 · ${String(statusObj && statusObj.map || "")}）`;
+  heading.appendChild(title);
+  const children = [heading];
+  for (const item of verifiedRows) {
+    const row = document.createElement("div");
+    row.className = "pwa-verify-item";
+    const name = document.createElement("strong");
+    name.textContent = `${String(item.username || "未知玩家")} (${String(item.steamid || "")})`;
+    const demos = Array.isArray(item.verified_demos) ? item.verified_demos : [];
+    const sizes = demos
+      .filter(d => d && d.downloadable)
+      .map(d => {
+        const mb = typeof d.content_length === "number" && d.content_length > 0
+          ? `${(d.content_length / (1024 * 1024)).toFixed(1)}MB`
+          : `HTTP ${d.status_code || 200}`;
+        return `${d.match_id}(${mb})`;
+      });
+    const meta = document.createElement("span");
+    meta.textContent = `可下载 ${item.demos_downloadable || 0}/${item.demos_found || demos.length}` +
+      (sizes.length ? ` · ${sizes.join(", ")}` : "");
+    row.append(name, meta);
+    children.push(row);
+  }
+  for (const item of failedRows) {
+    const row = document.createElement("div");
+    row.className = "pwa-verify-item";
+    const name = document.createElement("strong");
+    name.textContent = String(item.username || "未知玩家");
+    const ids = Array.isArray(item.discovered_match_ids) ? item.discovered_match_ids : [];
+    const meta = document.createElement("span");
+    meta.textContent = ids.length
+      ? `${String(item.reason || "")} · 对局：${ids.join(", ")}`
+      : String(item.reason || "校验失败");
+    row.append(name, meta);
+    children.push(row);
+  }
+  panel.replaceChildren(...children);
+  panel.hidden = false;
+  const empty = $("#empty-state");
+  if (empty) empty.hidden = true;
+}
+
+async function configurePerfectWorld(options = {}) {
   const depth = $("#depth");
   const maxDemos = depth ? Number(depth.value) : 6;
+  const body = { max_demos: maxDemos };
+  const autoCheckbox = $("#pwa-auto-analyze");
+  if (autoCheckbox && (pwaAutoAnalyzeSynced || options.includeAutoAnalyze)) {
+    body.auto_analyze = Boolean(autoCheckbox.checked);
+  }
+  const verifyCheckbox = $("#pwa-verify-only");
+  if (verifyCheckbox && (pwaVerifyOnlySynced || options.includeVerifyOnly)) {
+    body.verify_only = Boolean(verifyCheckbox.checked);
+  }
   try {
-    await requestJSON("/api/pwa/config", {
+    const configured = await requestJSON("/api/pwa/config", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ max_demos: maxDemos })
+      body: JSON.stringify(body)
     });
+    if (configured && typeof configured.auto_analyze === "boolean") {
+      pwaAutoAnalyze = configured.auto_analyze;
+      pwaAutoAnalyzeSynced = true;
+    }
+    if (configured && typeof configured.verify_only === "boolean") {
+      pwaVerifyOnly = configured.verify_only;
+      pwaVerifyOnlySynced = true;
+    }
   } catch (error) {
     // A 409 means the current automatic analysis has already captured its
     // depth. The new value will be used for the next match.
@@ -376,15 +570,25 @@ async function selectFiveETeam(team) {
   }
 }
 
-async function configureFiveE() {
+async function configureFiveE(options = {}) {
   const depth = $("#depth");
   const maxDemos = depth ? Number(depth.value) : 6;
+  const body = { max_demos: maxDemos, mode: analysisMode };
+  const autoCheckbox = $("#fivee-auto-analyze");
+  if (autoCheckbox && (fiveEAutoAnalyzeSynced || options.includeAutoAnalyze)) {
+    body.auto_analyze = Boolean(autoCheckbox.checked);
+  }
   try {
-    return await requestJSON("/api/5e/config", {
+    const configured = await requestJSON("/api/5e/config", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ max_demos: maxDemos, mode: analysisMode })
+      body: JSON.stringify(body)
     });
+    if (configured && typeof configured.auto_analyze === "boolean") {
+      fiveEAutoAnalyze = configured.auto_analyze;
+      fiveEAutoAnalyzeSynced = true;
+    }
+    return configured;
   } catch (error) {
     if (error.status !== 409) throw error;
   }
@@ -478,6 +682,7 @@ async function setPlatform(platform) {
   const epoch = pollEpoch;
   clearPollTimer();
   lastKnownAnalysisRunning = false;
+  applyPrepPanel(null);
   resetResults();
   updatePlatformControls();
   setAnalysisBusy(false);
@@ -658,9 +863,51 @@ function wireControls() {
       void selectPerfectWorldDirectory();
     });
   }
+  const pwaAutoCheckbox = $("#pwa-auto-analyze");
+  if (pwaAutoCheckbox) {
+    pwaAutoCheckbox.addEventListener("change", () => {
+      pwaAutoAnalyze = Boolean(pwaAutoCheckbox.checked);
+      pwaAutoAnalyzeSynced = true;
+      if (activePlatform === "perfectworld" && automaticScoutMode()) {
+        void configurePerfectWorld({ includeAutoAnalyze: true });
+      }
+    });
+  }
+  const pwaVerifyCheckbox = $("#pwa-verify-only");
+  if (pwaVerifyCheckbox) {
+    pwaVerifyCheckbox.addEventListener("change", () => {
+      pwaVerifyOnly = Boolean(pwaVerifyCheckbox.checked);
+      pwaVerifyOnlySynced = true;
+      if (activePlatform === "perfectworld") {
+        void configurePerfectWorld({ includeVerifyOnly: true });
+      }
+    });
+  }
+  const pwaAuthAction = $("#pwa-auth-action");
+  if (pwaAuthAction) {
+    pwaAuthAction.addEventListener("click", () => {
+      void handlePwaAuthAction();
+    });
+  }
+  const pwaAuthCancel = $("#pwa-auth-cancel");
+  if (pwaAuthCancel) {
+    pwaAuthCancel.addEventListener("click", () => {
+      void cancelPwaAuthLogin();
+    });
+  }
   if (fiveEExecutableButton) {
     fiveEExecutableButton.addEventListener("click", () => {
       void selectFiveEExecutable();
+    });
+  }
+  const fiveEAutoCheckbox = $("#fivee-auto-analyze");
+  if (fiveEAutoCheckbox) {
+    fiveEAutoCheckbox.addEventListener("change", () => {
+      fiveEAutoAnalyze = Boolean(fiveEAutoCheckbox.checked);
+      fiveEAutoAnalyzeSynced = true;
+      if (activePlatform === "5e" && automaticScoutMode()) {
+        void configureFiveE({ includeAutoAnalyze: true });
+      }
     });
   }
   setPlaybackSpeed(clock.speed);
@@ -898,6 +1145,7 @@ function schedulePoll(epoch, delay = 2000) {
 
 function activateReplayView(viewKey) {
   if (!replayViews.has(viewKey)) return;
+  const targetView = replayViews.get(viewKey);
   const changed = activeViewKey !== null && activeViewKey !== viewKey;
   activeViewKey = viewKey;
   for (const [key, view] of replayViews) {
@@ -906,7 +1154,9 @@ function activateReplayView(viewKey) {
     view.button.classList.toggle("active", active);
     view.button.setAttribute("aria-pressed", String(active));
   }
-  if (changed) {
+  const sideControls = $(".view-side-controls");
+  if (sideControls) sideControls.hidden = viewKey === "prep";
+  if (changed && targetView && targetView.player) {
     clock.elapsed = 0;
     clock.playing = true;
     clock.last = null;
@@ -915,12 +1165,88 @@ function activateReplayView(viewKey) {
   drawAll();
 }
 
+function hasNonPrepReplayViews() {
+  for (const key of replayViews.keys()) {
+    if (key !== "prep") return true;
+  }
+  return false;
+}
+
+function ensurePrepViewTab() {
+  if (!prepAvailable || replayViews.has("prep")) return;
+  const switcher = $("#view-switcher");
+  const toolbar = $("#view-toolbar");
+  const panel = $("#prep-panel");
+  if (!switcher || !panel) return;
+
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = "赛前情报";
+  button.title = "赛前情报";
+  button.dataset.viewKey = "prep";
+  button.setAttribute("aria-label", "赛前情报面板");
+  button.setAttribute("aria-pressed", "false");
+  if (panel.id) button.setAttribute("aria-controls", panel.id);
+  button.style.setProperty("--view-color", "#4ea8de");
+  button.addEventListener("click", () => activateReplayView("prep"));
+
+  if (typeof switcher.prepend === "function") switcher.prepend(button);
+  else if (typeof switcher.insertBefore === "function") {
+    switcher.insertBefore(button, switcher.firstChild || null);
+  } else switcher.appendChild(button);
+
+  replayViews.set("prep", { panel, player: null, button });
+  switcher.hidden = false;
+  if (toolbar) toolbar.hidden = false;
+}
+
+function removePrepViewTab() {
+  const existing = replayViews.get("prep");
+  if (!existing) return;
+  if (existing.button && typeof existing.button.remove === "function") {
+    existing.button.remove();
+  }
+  replayViews.delete("prep");
+  if (activeViewKey === "prep") {
+    activeViewKey = null;
+    const nextKey = replayViews.keys().next().value;
+    if (nextKey) activateReplayView(nextKey);
+  }
+}
+
+function syncPrepViewTab() {
+  const hasReplays = hasNonPrepReplayViews();
+  const panel = $("#prep-panel");
+  const empty = $("#empty-state");
+  if (prepAvailable && hasReplays) {
+    ensurePrepViewTab();
+    if (activeViewKey === null) activateReplayView("prep");
+    else if (panel) panel.hidden = activeViewKey !== "prep";
+    return;
+  }
+  if (replayViews.has("prep")) removePrepViewTab();
+  if (prepAvailable) {
+    if (panel) panel.hidden = false;
+    if (empty) empty.hidden = true;
+  } else if (!hasReplays) {
+    if (panel) panel.hidden = true;
+    if (empty) empty.hidden = false;
+  }
+}
+
 function registerReplayView(viewKey, label, panel, player, color = "", accessibleLabel = label) {
   if (replayViews.has(viewKey)) return replayViews.get(viewKey);
   const switcher = $("#view-switcher");
   const toolbar = $("#view-toolbar");
   const empty = $("#empty-state");
   if (!switcher || !panel || !player) throw new Error("页面缺少回放视图容器");
+
+  if (prepAvailable && !replayViews.has("prep")) {
+    ensurePrepViewTab();
+    if (activeViewKey === null && replayViews.has("prep")) {
+      activateReplayView("prep");
+    }
+  }
 
   const button = document.createElement("button");
   button.type = "button";
@@ -949,16 +1275,27 @@ function registerReplayView(viewKey, label, panel, player, color = "", accessibl
 
 function applyPrepPanel(data) {
   // prep.js may be missing when this module is loaded on its own.
-  if (typeof renderPrepPanel === "function") renderPrepPanel(data);
+  if (typeof renderPrepPanel !== "function") return;
+  const keepHidden = activeViewKey !== null && activeViewKey !== "prep";
+  prepAvailable = Boolean(renderPrepPanel(data, { keepHidden }));
+  syncPrepViewTab();
+}
+
+function prepSupportedForActivePlatform() {
+  return localAnalysisEnabled() &&
+    (activePlatform === "perfectworld" || activePlatform === "5e");
 }
 
 async function refreshPrepPanel(epoch = pollEpoch) {
-  if (activePlatform !== "perfectworld" || !localAnalysisEnabled()) {
+  if (!prepSupportedForActivePlatform()) {
     applyPrepPanel(null);
     return;
   }
+  const url = activePlatform === "5e"
+    ? "/api/prep/current?platform=5e"
+    : "/api/prep/current";
   try {
-    const data = await requestJSON("/api/prep/current");
+    const data = await requestJSON(url);
     if (epoch !== pollEpoch) return;
     applyPrepPanel(data);
   } catch (error) {
@@ -969,7 +1306,7 @@ async function refreshPrepPanel(epoch = pollEpoch) {
 
 function resetResults() {
   for (const controller of playerFetchControllers) controller.abort();
-  if (activePlatform !== "perfectworld") applyPrepPanel(null);
+  if (!prepSupportedForActivePlatform()) applyPrepPanel(null);
   for (const player of allPlayers) {
     if (typeof player.destroy === "function") player.destroy();
   }
@@ -991,8 +1328,13 @@ function resetResults() {
   const toolbar = $("#view-toolbar");
   const legend = $("#pistol-legend");
   const pistol = $("#pistol");
+  const verifyPanel = $("#pwa-verify-panel");
   const empty = $("#empty-state");
   if (cards) cards.replaceChildren();
+  if (verifyPanel) {
+    verifyPanel.replaceChildren();
+    verifyPanel.hidden = true;
+  }
   if (switcher) {
     switcher.replaceChildren();
     switcher.hidden = true;
@@ -1000,7 +1342,12 @@ function resetResults() {
   if (toolbar) toolbar.hidden = true;
   if (legend) legend.replaceChildren();
   if (pistol) pistol.hidden = true;
-  if (empty) empty.hidden = false;
+  const keepPrep = prepSupportedForActivePlatform() && prepAvailable;
+  const prepPanel = $("#prep-panel");
+  if (prepPanel) prepPanel.hidden = !keepPrep;
+  if (empty) empty.hidden = keepPrep;
+  const sideControls = $(".view-side-controls");
+  if (sideControls) sideControls.hidden = false;
   clock.elapsed = 0;
   clock.last = null;
   setSide("CT");
@@ -1294,6 +1641,20 @@ async function poll(epoch = pollEpoch) {
         ? status.signer : {};
       pwaSignerReady = Boolean(signer.ready);
       pwaSignerMessage = String(signer.message || "正在检测组件…");
+      if (typeof status.auto_analyze === "boolean") {
+        pwaAutoAnalyze = status.auto_analyze;
+        pwaAutoAnalyzeSynced = true;
+      }
+      if (typeof status.verify_only === "boolean") {
+        pwaVerifyOnly = status.verify_only;
+        pwaVerifyOnlySynced = true;
+      }
+      if (status.auth && typeof status.auth === "object") {
+        pwaAuthState = status.auth;
+      }
+      if (!prepAvailable && status.prep && typeof status.prep === "object" && status.prep.available) {
+        applyPrepPanel({ ...status.prep, fresh: status.prep.fresh ?? true });
+      }
       pwaCanAnalyze = automaticMode && pwaSignerReady &&
         status.phase === "awaiting_confirmation";
       if (automaticMode) showAutomaticTargets(status.targets);
@@ -1307,8 +1668,17 @@ async function poll(epoch = pollEpoch) {
       fiveENeedsExecutable = automaticMode && Boolean(status.needs_executable);
       fiveEExecutableMessage = String(status.message || "未找到 5E 客户端");
       fiveENeedsMap = automaticMode && Boolean(status.needs_map);
+      if (typeof status.auto_analyze === "boolean") {
+        fiveEAutoAnalyze = status.auto_analyze;
+        fiveEAutoAnalyzeSynced = true;
+      }
       fiveECanAnalyze = automaticMode &&
         status.phase === "awaiting_confirmation";
+      if (status.prep && typeof status.prep === "object") {
+        applyPrepPanel(status.prep);
+      } else if (Object.prototype.hasOwnProperty.call(status, "prep")) {
+        applyPrepPanel(null);
+      }
       if (automaticMode && !fiveEManualFallback) showAutomaticTargets(status.targets);
       renderFiveETeamOptions(automaticMode ? status.team_options : []);
       updatePlatformControls();
@@ -1339,20 +1709,28 @@ async function poll(epoch = pollEpoch) {
     serverFailures = Array.isArray(resultStatus.failed) ? resultStatus.failed : [];
     let retryNeeded = false;
     const results = Array.isArray(resultStatus.results) ? resultStatus.results : [];
-    for (const result of results) {
-      if (epoch !== pollEpoch) return;
-      const domain = String(result && result.domain || "");
-      if (!domain || players.has(domain)) continue;
-      try {
-        await addPlayer(result, epoch);
+    const hasVerifyOnlyResults =
+      results.some(item => item && item.verify_only) ||
+      Boolean(resultStatus && resultStatus.verify_only_result);
+    if (hasVerifyOnlyResults) {
+      renderPwaVerifyResults(results, resultStatus);
+    } else {
+      renderPwaVerifyResults([], resultStatus);
+      for (const result of results) {
         if (epoch !== pollEpoch) return;
-        playerLoadAttempts.delete(domain);
-      } catch (error) {
-        if (epoch !== pollEpoch) return;
-        const attempts = (playerLoadAttempts.get(domain) || 0) + 1;
-        playerLoadAttempts.set(domain, attempts);
-        uiFailures.set(String(result.username || domain), `回放加载失败：${error.message}`);
-        retryNeeded = retryNeeded || attempts < 3;
+        const domain = String(result && result.domain || "");
+        if (!domain || players.has(domain)) continue;
+        try {
+          await addPlayer(result, epoch);
+          if (epoch !== pollEpoch) return;
+          playerLoadAttempts.delete(domain);
+        } catch (error) {
+          if (epoch !== pollEpoch) return;
+          const attempts = (playerLoadAttempts.get(domain) || 0) + 1;
+          playerLoadAttempts.set(domain, attempts);
+          uiFailures.set(String(result.username || domain), `回放加载失败：${error.message}`);
+          retryNeeded = retryNeeded || attempts < 3;
+        }
       }
     }
     renderFailures();
@@ -1435,6 +1813,6 @@ if (typeof module !== "undefined") {
     runFiveEAutomaticAnalysis, renderFiveETeamOptions,
     progressForStep, progressFromMessage, renderAnalysisProgress,
     // renderPrepPanel itself lives in static/prep.js and stays global here.
-    refreshPrepPanel,
+    applyPrepPanel, refreshPrepPanel,
   };
 }

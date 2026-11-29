@@ -9,13 +9,16 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 from typing import Callable
 
-from .demo_io import download_and_extract
+from .demo_io import download_and_extract, verify_downloadable
 from .pwa_client import (
     PerfectWorldClient,
+    PerfectWorldDependencyError,
     PerfectWorldPlayer,
+    PerfectWorldSigningBlockedError,
     normalize_map_name,
     validate_steamid,
 )
@@ -355,6 +358,8 @@ def run_roster(
     output_dir: str | os.PathLike[str] = DEFAULT_OUTPUT_DIR,
     client: PerfectWorldClient | None = None,
     downloader: Callable[..., list[str]] = download_and_extract,
+    verifier: Callable[..., dict[str, object]] = verify_downloadable,
+    verify_only: bool = False,
     require_public_dns: bool = True,
     progress: Callable[[str], None] | None = None,
     discovery_workers: int | None = None,
@@ -422,12 +427,19 @@ def run_roster(
     discovery_started = time.perf_counter()
     discoveries: dict[str, list] = {}
     failure_by_index: dict[int, dict[str, str]] = {}
+    shared_detail_cache: dict[str, tuple[str | None, int | str | None, bool, str | None] | None] = {}
+    shared_detail_lock = threading.Lock()
 
     def discover_player(player_index, player):
         _raise_if_cancelled(cancel_event)
         discovery_client = (
             pwa if client is not None
-            else PerfectWorldClient(safe_account, access_token)
+            else PerfectWorldClient(
+                safe_account,
+                access_token,
+                detail_cache=shared_detail_cache,
+                detail_cache_lock=shared_detail_lock,
+            )
         )
         result = discovery_client.discover(
                 map_name=normalized_map,
@@ -455,6 +467,19 @@ def run_roster(
                     discoveries[player.steamid] = demos
                 except AnalysisCancelled:
                     raise
+                except PerfectWorldSigningBlockedError as exc:
+                    discoveries[player.steamid] = []
+                    failure_by_index[index] = {
+                        "username": player.nickname,
+                        "reason": str(exc),
+                        "discovered_match_ids": list(exc.discovered_match_ids),
+                    }
+                except PerfectWorldDependencyError as exc:
+                    discoveries[player.steamid] = []
+                    failure_by_index[index] = {
+                        "username": player.nickname,
+                        "reason": str(exc),
+                    }
                 except Exception:
                     discoveries[player.steamid] = []
                     failure_by_index[index] = {
@@ -482,6 +507,133 @@ def run_roster(
     total_unique = len(unique_demos)
     download_started = time.perf_counter()
     download_headers = pwa.build_download_headers() if unique_demos else {}
+
+    if verify_only:
+        verify_cache: dict[str, dict[str, object]] = {}
+
+        def verify_one_demo(demo):
+            _raise_if_cancelled(cancel_event)
+            probe_result = verifier(
+                demo.match_id,
+                demo.demo_url,
+                headers=dict(download_headers),
+                require_public_dns=require_public_dns,
+            )
+            _raise_if_cancelled(cancel_event)
+            return demo.match_id, probe_result
+
+        completed_verifies = 0
+        if unique_demos:
+            with ThreadPoolExecutor(
+                max_workers=min(download_worker_count, total_unique),
+                thread_name_prefix="pwa-verify",
+            ) as verify_pool:
+                verify_futures = {
+                    verify_pool.submit(verify_one_demo, demo): demo
+                    for demo in unique_demos.values()
+                }
+                try:
+                    for future in as_completed(verify_futures):
+                        _raise_if_cancelled(cancel_event)
+                        demo = verify_futures[future]
+                        try:
+                            match_id, probe_result = future.result()
+                            verify_cache[match_id] = probe_result
+                        except AnalysisCancelled:
+                            raise
+                        except Exception:
+                            verify_cache[demo.match_id] = {
+                                "match_id": demo.match_id,
+                                "downloadable": False,
+                                "status_code": None,
+                                "content_length": None,
+                                "content_type": None,
+                                "method": "HEAD",
+                                "reason": "Demo 校验异常",
+                            }
+                        completed_verifies += 1
+                        emit(
+                            f"已校验 Demo 可下载性（{completed_verifies}/{total_unique}）…"
+                        )
+                finally:
+                    if cancel_event is not None and cancel_event.is_set():
+                        for future in verify_futures:
+                            future.cancel()
+        verify_seconds = time.perf_counter() - download_started
+
+        verify_results: list[dict[str, object]] = []
+        for player_index, player in enumerate(ordered_players):
+            demos = discoveries.get(player.steamid, [])
+            if not demos:
+                if player_index not in failure_by_index:
+                    failure_by_index[player_index] = {
+                        "username": player.nickname,
+                        "reason": "该地图没有可用历史 Demo",
+                    }
+                continue
+            checked = [
+                verify_cache[demo.match_id]
+                for demo in demos
+                if demo.match_id in verify_cache
+            ]
+            ok_count = sum(1 for item in checked if item.get("downloadable"))
+            if ok_count > 0:
+                verify_results.append(
+                    {
+                        "username": player.nickname,
+                        "steamid": player.steamid,
+                        "domain": f"pwa_{player.steamid}",
+                        "verify_only": True,
+                        "demos_found": len(demos),
+                        "demos_downloadable": ok_count,
+                        "verified_demos": checked,
+                    }
+                )
+            else:
+                first_reason = next(
+                    (str(item["reason"]) for item in checked if item.get("reason")),
+                    "下载校验未通过",
+                )
+                failure_by_index[player_index] = {
+                    "username": player.nickname,
+                    "reason": f"发现 {len(demos)} 场 Demo，校验失败：{first_reason}",
+                }
+
+        failed = [failure_by_index[index] for index in sorted(failure_by_index)]
+        downloadable_unique = sum(
+            1 for item in verify_cache.values() if item.get("downloadable")
+        )
+        summary = {
+            "platform": "perfectworld",
+            "source": str(source),
+            "verify_only": True,
+            "current_match_id": current_match_id,
+            "target_scope": target_scope,
+            "map": normalized_map,
+            "max_demos": int(max_demos),
+            "targets_detected": len(ordered_players),
+            "unique_demos_downloaded": 0,
+            "unique_demos_verified": len(verify_cache),
+            "unique_demos_downloadable": downloadable_unique,
+            "workers": {
+                "discovery": discovery_worker_count,
+                "download": download_worker_count,
+                "parse": 0,
+            },
+            "timings_s": {
+                "discovery": round(discovery_seconds, 2),
+                "download_extract": round(verify_seconds, 2),
+                "parse_build": 0.0,
+                "total": round(time.perf_counter() - total_started, 2),
+            },
+            "failed": failed,
+            "results": verify_results,
+        }
+        emit(
+            f"Demo 下载校验完成（未实际下载）：{len(verify_results)} 人可下载"
+            f"（共 {downloadable_unique}/{total_unique} 个 Demo 可用）。"
+        )
+        return summary
 
     def download_demo(demo):
         _raise_if_cancelled(cancel_event)

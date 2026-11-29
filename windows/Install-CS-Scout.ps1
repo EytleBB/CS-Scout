@@ -107,7 +107,8 @@ function Assert-WebpFile([string]$Path, [string]$RelativePath) {
 
 function Assert-Package([string]$Root) {
     $runtimePython = @(
-        "api_client.py", "combat.py", "config.py", "fivee_monitor.py", "maps.py",
+        "api_client.py", "combat.py", "config.py", "fivee_capture.py",
+        "fivee_monitor.py", "fivee_prep.py", "maps.py",
         "parse.py", "pipeline.py", "player_json.py", "web_server.py"
     )
     foreach ($fileName in $runtimePython) {
@@ -130,13 +131,17 @@ function Assert-Package([string]$Root) {
         "perfectworld_experiment\auto_scout.py",
         "perfectworld_experiment\current_match.py",
         "perfectworld_experiment\demo_io.py",
+        "perfectworld_experiment\ipc_cache.py",
         "perfectworld_experiment\native_signer.py",
         "perfectworld_experiment\pipeline.py",
         "perfectworld_experiment\player_stats.py",
         "perfectworld_experiment\prep_panel.py",
+        "perfectworld_experiment\pwa_auth.py",
         "perfectworld_experiment\pwa_client.py",
         "perfectworld_experiment\pwa_protocol.py",
+        "perfectworld_experiment\pwa_web_api.py",
         "perfectworld_experiment\requirements.txt",
+        "perfectworld_experiment\watch_stage.py",
         "perfectworld_experiment\web_server.py",
         "perfectworld_experiment\native\PwaSwapBridge.cs"
     )
@@ -511,7 +516,7 @@ try {
     Write-Step "Checking the installation"
     & $venvPython -m pip check
     Assert-LastExitCode "Checking installed dependencies"
-    & $venvPython -c "import sys; sys.path.insert(0, sys.argv[1]); sys.path.insert(0, sys.argv[2]); import cryptography, flask, requests, pandas, numpy, demoparser2, websocket, fivee_monitor, perfectworld_experiment.web_server; print('Runtime imports: OK')" $projectRoot (Join-Path $projectRoot "server")
+    & $venvPython -c "import sys; sys.path.insert(0, sys.argv[1]); sys.path.insert(0, sys.argv[2]); import cryptography, flask, requests, pandas, numpy, demoparser2, websocket, fivee_monitor, fivee_prep, web_server, perfectworld_experiment.web_server, perfectworld_experiment.ipc_cache, perfectworld_experiment.pwa_auth, perfectworld_experiment.pwa_web_api, perfectworld_experiment.watch_stage; print('Runtime imports: OK')" $projectRoot (Join-Path $projectRoot "server")
     Assert-LastExitCode "Importing runtime packages"
 
     Write-Host "`nInstallation is ready." -ForegroundColor Green
