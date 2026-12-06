@@ -9,6 +9,12 @@
 ## 已实现
 
 - 解码当前完美平台桌面客户端的本地日志，读取游戏开始通知、当前 `match_id`、地图、阵容、分队/槽位信息；
+- 新版客户端加密日志时，从 `%APPDATA%\Wmpvp\db\<steamid>.IPC.db` 的
+  `COMMON_GET_QUERY_MATCH_PLAYER_REQ` 只读缓存读取匹配成功的 10 人名单，按
+  `[0..4]` / `[5..9]` 直接确定 5v5 分队，不再等待 CS2 进服；
+- 地图改由 WatchStage 通道获取：即使返回的 `playerList` 为空（CS2 尚未启动）也接受
+  `matchId + map` 并立即开始分析；同时打点记录 IPC 写入到首次拿到地图的耗时；
+- 等待地图期间并行预热对手战绩和 match-list 页面，地图到达后直接过滤查 Demo；
 - 从本地日志中的已登录会话恢复 `access_token`、`Pwa-Jt` 和登录账号 SteamID，只在进程内存中使用，不写入文件和输出；
 - 调用官方 `/user/playersInfo` 接口补全本局玩家昵称和 SteamID；
 - 默认自动选择对手；无法获得分队信息时退化为分析除自己以外的玩家，也可显式分析整局；

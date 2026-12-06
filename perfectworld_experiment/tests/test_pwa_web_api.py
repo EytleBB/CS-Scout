@@ -190,3 +190,45 @@ def test_infer_party_groups_combines_lobby_and_recent_coplay():
     assert (ids[0], ids[1]) in groups
     assert (ids[5], ids[6], ids[7]) in groups
     assert all(ids[2] not in g for g in groups)
+
+
+def test_match_list_prefetch_caches_pages_and_stops_on_short_tail():
+    own = "76561198104088654"
+    target = "76561198174270877"
+    page_one = _encrypt_payload({
+        "list": [
+            {"match": f"m-page1-{index}", "map": "de_mirage"}
+            for index in range(15)
+        ]
+    })
+    page_two = _encrypt_payload({
+        "list": [{"match": "m-page2-0", "map": "de_dust2"}]
+    })
+
+    class PagedSession:
+        def __init__(self):
+            self.pages = []
+
+        def get(self, url, **kwargs):
+            assert url.endswith("/user-info/match-list")
+            page = int(kwargs["params"]["page"])
+            self.pages.append(page)
+            return FakeResp(page_one if page == 1 else page_two)
+
+    session = PagedSession()
+    client = PerfectWorldWebApiClient(own, "test-token", session=session)
+
+    assert client.prefetch_match_list(
+        [target], pages=3, skip_first_page=False
+    ) == 2
+    assert session.pages == [1, 2]
+
+    # A second prefetch is served entirely from the shared page cache.
+    assert client.prefetch_match_list(
+        [target], pages=3, skip_first_page=False
+    ) == 2
+    assert session.pages == [1, 2]
+
+    cache, _lock = client.match_list_cache_bundle()
+    assert len(cache[(target, 1, 15)]) == 15
+    assert cache[(target, 2, 15)][0]["match"] == "m-page2-0"

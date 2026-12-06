@@ -31,7 +31,7 @@ from .pwa_protocol import decrypt_response
 DEFAULT_DB_DIR = Path(os.getenv("APPDATA", "")) / "Wmpvp" / "db"
 MATCH_PLAYER_ORG = "COMMON_GET_QUERY_MATCH_PLAYER_REQ"
 MATCH_PRI_ORG = "CSGO_EMIT_GET_MATCH_PRI_REQ"
-DEFAULT_MAX_FILE_AGE_S = 900.0  # 15 minutes
+DEFAULT_MAX_FILE_AGE_S = 4 * 3600.0  # 4 hours
 
 
 @dataclass(frozen=True)
@@ -288,7 +288,12 @@ class IpcCacheWatcher:
         if roster_key:
             self._dismissed_keys.add(roster_key)
 
-    def poll(self, own_steamid: str | None) -> IpcMatchRoster | None:
+    def poll(
+        self,
+        own_steamid: str | None,
+        *,
+        max_file_age_s: float | None = None,
+    ) -> IpcMatchRoster | None:
         if not own_steamid or not STEAM_ID_RE.fullmatch(own_steamid):
             return None
         sig = self._file_signature(own_steamid)
@@ -296,12 +301,17 @@ class IpcCacheWatcher:
             self._last_sig = None
             self._cached_roster = None
             return None
-        if sig != self._last_sig:
+        if sig != self._last_sig or max_file_age_s is not None:
             self._last_sig = sig
+            effective_max_age = (
+                self._max_file_age_s
+                if max_file_age_s is None
+                else float(max_file_age_s)
+            )
             self._cached_roster, self._cached_finished_ms = read_latest_ipc_match(
                 own_steamid,
                 db_dir=self._db_dir,
-                max_file_age_s=self._max_file_age_s,
+                max_file_age_s=effective_max_age,
             )
         roster = self._cached_roster
         if roster is None or roster.roster_key in self._dismissed_keys:

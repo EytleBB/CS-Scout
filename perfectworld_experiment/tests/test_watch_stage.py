@@ -176,6 +176,39 @@ def test_discover_live_match_accepts_code_1_and_extracts_5v5_from_own_steamid():
     assert ws.closed is True
 
 
+def test_discover_live_match_accepts_map_only_frame_before_cs2_launches():
+    own = "76561198000000000"
+    discovery = FakeDiscoverySession({
+        "code": 1,
+        "result": {"websocketUrl": "wss://wss-csgo-pwa.wmpvp.com"},
+    })
+    ws = FakeWebSocket([
+        "pong",
+        json.dumps({
+            "messageType": 10002,
+            "messageData": {
+                "matchId": "9215740947875977484",
+                "map": "de_dust2",
+                "startTime": 1764385082000,
+                "playerList": [],
+            },
+        }),
+    ])
+    teams = watch_stage.discover_live_match(
+        own,
+        session=discovery,
+        ws_factory=lambda *a, **kw: ws,
+    )
+    assert teams is not None
+    assert teams.match_id == "9215740947875977484"
+    assert teams.map_name == "de_dust2"
+    assert teams.team_ct == ()
+    assert teams.team_t == ()
+    assert teams.all_players == ()
+    assert teams.is_complete_5v5 is False
+    assert ws.closed is True
+
+
 def test_discover_live_match_returns_partial_warmup_snapshot_before_all_10_join():
     pids = [f"7656119800000000{i}" for i in range(6)]
     own = pids[0]

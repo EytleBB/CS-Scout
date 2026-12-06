@@ -604,9 +604,9 @@ def _parse_live_match_message(
         else:
             unassigned.append(steam_id)
 
-    total = len(team_ct) + len(team_t) + len(unassigned)
-    if total == 0:
-        return None
+    # A pre-game snapshot may carry only ``matchId`` + ``map`` with an empty
+    # playerList before CS2 launches.  The map is exactly what callers need
+    # then, so keep the frame instead of discarding it.
     if len(team_ct) == 5 and len(team_t) == 5 and not unassigned:
         combined = (*team_ct, *team_t)
         if own_steamid not in combined:

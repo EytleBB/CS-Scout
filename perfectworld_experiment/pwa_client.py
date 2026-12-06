@@ -160,6 +160,11 @@ class PerfectWorldClient:
         ]
         | None = None,
         detail_cache_lock: threading.Lock | None = None,
+        match_list_cache: dict[
+            tuple[str, int, int], Sequence[Mapping[str, object]]
+        ]
+        | None = None,
+        match_list_cache_lock: threading.Lock | None = None,
     ):
         self.steamid = validate_steamid(steamid)
         self._access_token = validate_access_token(access_token)
@@ -175,6 +180,10 @@ class PerfectWorldClient:
         self._header_builder = header_builder or self._build_headers
         self._detail_cache = detail_cache if detail_cache is not None else {}
         self._detail_cache_lock = detail_cache_lock or threading.Lock()
+        self._match_list_cache = (
+            match_list_cache if match_list_cache is not None else {}
+        )
+        self._match_list_cache_lock = match_list_cache_lock or threading.Lock()
 
     def resolve_player(self, identity: str) -> PerfectWorldPlayer:
         """Resolve an exact Perfect World nickname or SteamID64.
@@ -413,6 +422,11 @@ class PerfectWorldClient:
             "Referer": "https://client.wmpvp.com",
             "PwaSteamId": self.steamid,
         }
+        cache_key = (target_steamid, int(page), int(page_size))
+        with self._match_list_cache_lock:
+            cached = self._match_list_cache.get(cache_key)
+        if cached is not None:
+            return [dict(item) for item in cached]
         try:
             response = self._session.get(
                 WEB_API_BASE + "/user-info/match-list",
@@ -435,7 +449,10 @@ class PerfectWorldClient:
             return []
         if not isinstance(payload, Mapping) or not isinstance(payload.get("list"), list):
             return []
-        return [row for row in payload["list"] if isinstance(row, Mapping)]
+        rows = [row for row in payload["list"] if isinstance(row, Mapping)]
+        with self._match_list_cache_lock:
+            self._match_list_cache[cache_key] = tuple(rows)
+        return rows
 
     def _build_headers(self, steamid: str) -> dict[str, str]:
         try:

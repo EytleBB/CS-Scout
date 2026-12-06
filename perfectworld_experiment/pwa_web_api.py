@@ -589,6 +589,14 @@ class PerfectWorldWebApiClient:
         self._cache_lock = threading.Lock()
         self._map_rows_by_sid: dict[str, list[object]] = {}
         self._page1_rows_by_sid: dict[str, list[dict[str, object]]] = {}
+        # Raw ``/user-info/match-list`` pages keyed by
+        # ``(target_steamid, page, page_size)``.  The signed demo client can
+        # share this exact mapping so pre-game prefetching removes the page
+        # fetch from the post-map discovery path.
+        self._match_list_cache: dict[
+            tuple[str, int, int], tuple[dict[str, object], ...]
+        ] = {}
+        self._match_list_cache_lock = threading.Lock()
 
     def _client(self) -> requests.Session:
         if self._session is not None:
@@ -752,11 +760,22 @@ class PerfectWorldWebApiClient:
         timeout: tuple[float, float] = (8.0, 15.0),
     ) -> list[dict[str, object]]:
         target = validate_steamid(target_steamid)
+        page_value = max(1, int(page))
+        size_value = max(1, min(50, int(page_size)))
+        # Only the default unfiltered ladder list is cached: filtered queries
+        # (party evidence / time windows) must not poison demo discovery.
+        cacheable = not start_time and not end_time and str(game_types) == "12"
+        cache_key = (target, page_value, size_value)
+        if cacheable:
+            with self._match_list_cache_lock:
+                cached = self._match_list_cache.get(cache_key)
+            if cached is not None:
+                return [dict(item) for item in cached]
         params: dict[str, str] = {
             "access_token": self._access_token,
             "uid": target,
-            "page": str(max(1, int(page))),
-            "page_size": str(max(1, min(50, int(page_size)))),
+            "page": str(page_value),
+            "page_size": str(size_value),
             "game_types": str(game_types),
         }
         if start_time:
@@ -775,9 +794,73 @@ class PerfectWorldWebApiClient:
         except (requests.RequestException, ValueError) as exc:
             raise PerfectWorldWebApiError("获取完美历史对局列表失败") from exc
         decoded = _decode_envelope(envelope)
+        rows: list[dict[str, object]] = []
         if isinstance(decoded, Mapping) and isinstance(decoded.get("list"), list):
-            return [dict(item) for item in decoded["list"] if isinstance(item, Mapping)]
-        return []
+            rows = [dict(item) for item in decoded["list"] if isinstance(item, Mapping)]
+            if cacheable:
+                with self._match_list_cache_lock:
+                    self._match_list_cache[cache_key] = tuple(rows)
+        return rows
+
+    def match_list_cache_bundle(
+        self,
+    ) -> tuple[
+        dict[tuple[str, int, int], tuple[dict[str, object], ...]],
+        threading.Lock,
+    ]:
+        """Expose the raw match-list page cache to the signed demo client."""
+        return self._match_list_cache, self._match_list_cache_lock
+
+    def prefetch_match_list(
+        self,
+        steam_ids: Sequence[str],
+        *,
+        pages: int = 3,
+        page_size: int = 15,
+        max_workers: int = 5,
+        skip_first_page: bool = True,
+    ) -> int:
+        """Warm the match-list page cache before the map is known.
+
+        Page 1 is already fetched by :meth:`fetch_player_stats`, which runs
+        concurrently with this prefetch, so only pages 2..``pages`` are
+        requested by default.  Errors are swallowed: prefetching is purely an
+        acceleration hint and must never fail match detection.
+        """
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for value in steam_ids:
+            try:
+                sid = validate_steamid(str(value))
+            except ValueError:
+                continue
+            if sid not in seen:
+                seen.add(sid)
+                ordered.append(sid)
+        first_page = 2 if skip_first_page else 1
+        last_page = min(5, max(1, int(pages)))
+        if not ordered or last_page < first_page:
+            return 0
+
+        def prefetch_one(sid: str) -> int:
+            fetched = 0
+            for page in range(first_page, last_page + 1):
+                try:
+                    rows = self.fetch_match_list(
+                        sid, page=page, page_size=page_size
+                    )
+                except Exception:
+                    break
+                fetched += 1
+                if len(rows) < page_size:
+                    break
+            return fetched
+
+        with ThreadPoolExecutor(
+            max_workers=max(1, min(int(max_workers), len(ordered))),
+            thread_name_prefix="pwa-match-list-prefetch",
+        ) as pool:
+            return sum(pool.map(prefetch_one, ordered))
 
     def fetch_player_stats(
         self,

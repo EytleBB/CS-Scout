@@ -447,6 +447,99 @@ def test_discover_falls_back_to_unsigned_match_list_when_signer_incompatible(mon
     assert empty_client.discover(map_name="de_mirage", limit=6) == []
 
 
+def test_discover_reuses_prefetched_match_list_pages(monkeypatch):
+    target = "76561198123456789"
+    monkeypatch.setattr(
+        "perfectworld_experiment.pwa_client.build_signature_params",
+        lambda body: {"signed": "yes"},
+    )
+
+    class CachedPageSession:
+        def __init__(self):
+            self.match_list_calls = 0
+
+        def get(self, url, **kwargs):
+            if url.endswith("/user-info/match-list"):
+                self.match_list_calls += 1
+                return FakeResponse({"code": 0, "data": {"list": []}})
+            return FakeResponse({"code": 0, "data": []})
+
+        def post(self, url, **kwargs):
+            return FakeResponse({
+                "code": 0,
+                "data": {
+                    "baseInfo": {
+                        "cup_id": 7,
+                        "map_info": {"name_en": "de_mirage"},
+                    },
+                    "demo_info": {
+                        "demo_is_available": True,
+                        "expired": False,
+                        "demo_url": "https://demo.example.test/m-prefetched.dem",
+                    },
+                },
+            })
+
+    session = CachedPageSession()
+    cache = {
+        (target, 1, 15): (
+            {"match": "m-prefetched", "map": {"name_en": "de_mirage"}},
+        )
+    }
+    client = PerfectWorldClient(
+        "76561198000000000",
+        "access-secret",
+        header_builder=lambda steamid: {},
+        session=session,
+        match_list_cache=cache,
+    )
+    demos = client.discover(
+        map_name="de_mirage", limit=1, target_steamid=target
+    )
+    assert [demo.match_id for demo in demos] == ["m-prefetched"]
+    # The whole page came from the pre-game cache, so no list GET was needed.
+    assert session.match_list_calls == 0
+
+
+def test_discover_populates_the_shared_match_list_page_cache(monkeypatch):
+    target = "76561198123456789"
+    monkeypatch.setattr(
+        "perfectworld_experiment.pwa_client.build_signature_params",
+        lambda body: {"signed": "yes"},
+    )
+
+    class OneRowSession:
+        def get(self, url, **kwargs):
+            return FakeResponse({
+                "code": 0,
+                "data": {"list": [{"match": "m-live", "map": "de_mirage"}]},
+            })
+
+        def post(self, url, **kwargs):
+            return FakeResponse({
+                "code": 0,
+                "data": {
+                    "baseInfo": {"cup_id": 7, "map_info": {"name_en": "de_mirage"}},
+                    "demo_info": {"demo_is_available": True, "expired": False},
+                },
+            })
+
+    cache = {}
+    client = PerfectWorldClient(
+        "76561198000000000",
+        "access-secret",
+        header_builder=lambda steamid: {},
+        session=OneRowSession(),
+        match_list_cache=cache,
+    )
+    demos = client.discover(
+        map_name="de_mirage", limit=1, target_steamid=target
+    )
+    assert [demo.match_id for demo in demos] == ["m-live"]
+    assert len(cache[(target, 1, 15)]) == 1
+    assert cache[(target, 1, 15)][0]["match"] == "m-live"
+
+
 def test_fetch_match_detail_uses_direct_demo_url_and_shares_cache(monkeypatch):
     import threading
 

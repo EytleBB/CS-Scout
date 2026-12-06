@@ -11,10 +11,10 @@ import re
 import threading
 import time
 
-from flask import Flask, abort, jsonify, render_template, send_from_directory
+from flask import Flask, abort, jsonify, render_template, request, send_from_directory
 
 from . import native_signer
-from .auto_scout import prepare_auto_state, run_auto_state
+from .auto_scout import AutoTargets, prepare_auto_state, run_auto_state
 from .current_match import (
     CurrentMatch,
     DEFAULT_LOG_DIR,
@@ -29,6 +29,7 @@ from .pipeline import AnalysisCancelled, DEFAULT_OUTPUT_DIR
 from .player_stats import PlayerStats
 from .prep_panel import build_prep_panel
 from .pwa_auth import PerfectWorldAuthManager
+from .pwa_client import PerfectWorldClient, normalize_map_name
 from .pwa_web_api import (
     PerfectWorldWebApiClient,
     infer_party_groups,
@@ -49,6 +50,10 @@ MAPS_DIR = SERVER_DIR / "data" / "maps"
 ICONS_DIR = ROOT / "radar" / "icons"
 CORE_REPLAY_JS = SERVER_DIR / "static" / "replay.js"
 DOMAIN_RE = re.compile(r"pwa_765\d{14}\Z")
+# Match-accept → WatchStage map normally arrives within a few seconds.  Keep
+# the fast cadence for this window, then back off so a server that only reveals
+# the map after CS2 connects is not polled every 0.5s for five minutes.
+PREGAME_FAST_POLL_WINDOW_S = 15.0
 log = logging.getLogger("pwa-web")
 
 
@@ -56,7 +61,13 @@ def _needs_team_resolution(match: object) -> bool:
     """True when a detected match still lacks complete 5v5 side assignments."""
     if getattr(match, "session_phase", "assigned") == "assigned":
         return False
-    if getattr(match, "team_source", None) in {"spectator", "ipc_pregame"}:
+    if getattr(match, "team_source", None) == "ipc_pregame":
+        # The local IPC cache is written at match-accept time with all 10
+        # players ordered as [team A (0..4), team B (5..9)], before CS2 has
+        # even launched.  That split is authoritative; only the map is still
+        # unknown.
+        return False
+    if getattr(match, "team_source", None) == "spectator":
         return True
     players = getattr(match, "players", None) or ()
     if len(players) != 10:
@@ -134,8 +145,28 @@ def _match_from_ipc_roster(roster: IpcMatchRoster) -> CurrentMatch:
         match_id="",
         map_name="",
         players=players,
-        session_phase="accepting",
+        session_phase="assigned",
         team_source="ipc_pregame",
+        ready_left_time_ms=0,
+    )
+
+
+def _attach_watch_stage_map(
+    match: CurrentMatch,
+    teams: WatchStageTeams,
+) -> CurrentMatch:
+    """Attach WatchStage's match id/map while keeping the trusted IPC sides.
+
+    Used only for the IPC pre-game path: WatchStage is the only public source
+    that reveals the map before CS2 launches, but its player list may still be
+    empty (or partial) then.  The IPC split stays authoritative either way.
+    """
+    return replace(
+        match,
+        match_id=teams.match_id or match.match_id,
+        map_name=match.map_name or teams.map_name,
+        session_phase="assigned",
+        team_source=match.team_source,
         ready_left_time_ms=0,
     )
 
@@ -234,6 +265,7 @@ class AutoScoutService:
         team_retry_interval: float = WATCH_STAGE_RETRY_INTERVAL_S,
         team_deadline_s: float = WATCH_STAGE_DEADLINE_S,
         watch_stage_poll_interval: float = 2.0,
+        pregame_poll_interval: float = 0.5,
     ):
         self.max_demos = max_demos
         self.all_players = all_players
@@ -258,11 +290,13 @@ class AutoScoutService:
         self._team_retry_interval = max(0.05, float(team_retry_interval))
         self._team_deadline_s = max(0.5, float(team_deadline_s))
         self._watch_stage_poll_interval = max(0.1, float(watch_stage_poll_interval))
+        self._pregame_poll_interval = max(0.1, min(1.0, float(pregame_poll_interval)))
         self._follower: LogFollower | None = None
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._analysis_requested = threading.Event()
         self._analysis_cancel = threading.Event()
+        self._priority_players: list[str] = []
         self._thread: threading.Thread | None = None
         self._last_match_id: str | None = None
         self._retry_match_id: str | None = None
@@ -277,6 +311,16 @@ class AutoScoutService:
         self._enrichment_done: threading.Event | None = None
         self._inferred_parties: list[tuple[str, ...]] = []
         self._party_inference_started_for: str | None = None
+        self._pregame_prefetch_started_for: str | None = None
+        self._ipc_roster_seen_key: str | None = None
+        self._ipc_roster_seen_at: float | None = None
+        self._pregame_map_event: threading.Event | None = None
+        self._pregame_map_match_key: str | None = None
+        self._pregame_map_choice: str | None = None
+        self._manual_start_match_key: str | None = None
+        self._manual_map_value: str | None = None
+        self._manual_map_match_key: str | None = None
+        self._manual_map_checked_for: str | None = None
         self._state = {
             "platform": "perfectworld",
             "phase": "waiting",
@@ -289,6 +333,8 @@ class AutoScoutService:
             "roster_count": 0,
             "targets": [],
             "timings_s": {},
+            "pregame_timing": None,
+            "map_validation": None,
             "workers": {},
             "results": [],
             "failed": [],
@@ -437,7 +483,11 @@ class AutoScoutService:
                 response["verify_only"] = self.verify_only
             return response
 
-    def request_analysis(self) -> dict[str, object]:
+    def request_analysis(
+        self,
+        *,
+        priority_players: list[str] | tuple[str, ...] | None = None,
+    ) -> dict[str, object]:
         """Queue analysis only after the detected target list is confirmed."""
         signer = self.refresh_signer_status(force=True)
         if not signer["ready"]:
@@ -447,9 +497,15 @@ class AutoScoutService:
                 "error": str(signer["message"]),
                 "signer": signer,
             }
+        cleaned_priorities = [
+            str(item).strip().casefold()
+            for item in (priority_players or ())
+            if isinstance(item, str) and item.strip()
+        ][:5]
         with self._lock:
             accepted = self._state.get("phase") == "awaiting_confirmation"
             if accepted:
+                self._priority_players = cleaned_priorities
                 self._analysis_cancel.clear()
                 self._state["phase"] = "queued"
                 self._state["message"] = (
@@ -565,6 +621,18 @@ class AutoScoutService:
             self._enrichment_done = None
             self._inferred_parties = []
             self._party_inference_started_for = None
+            self._pregame_prefetch_started_for = None
+            self._ipc_roster_seen_key = None
+            self._ipc_roster_seen_at = None
+            self._pregame_map_event = None
+            self._pregame_map_match_key = None
+            self._pregame_map_choice = None
+            self._manual_start_match_key = None
+            self._manual_map_value = None
+            self._manual_map_match_key = None
+            self._manual_map_checked_for = None
+            self._state["pregame_timing"] = None
+            self._state["map_validation"] = None
 
     def _sync_targets_from_enrichment(
         self,
@@ -596,6 +664,353 @@ class AutoScoutService:
         except Exception:
             pass
 
+    @staticmethod
+    def _ipc_roster_age_s(roster: IpcMatchRoster | None) -> float | None:
+        """Seconds since the client wrote the IPC roster, when plausible."""
+        if roster is None:
+            return None
+        try:
+            written_at = float(roster.update_time_ms) / 1000.0
+        except (TypeError, ValueError):
+            return None
+        if written_at <= 0:
+            return None
+        age = time.time() - written_at
+        # Ignore test fixtures and clock skew instead of logging nonsense.
+        return age if 0.0 <= age <= 3600.0 else None
+
+    @staticmethod
+    def _watch_stage_reports_match_end(
+        live_check: object,
+        match_id: str | None,
+        *,
+        has_ipc_roster: bool,
+    ) -> bool:
+        """Decide whether WatchStage proves the active match is gone.
+
+        With the IPC fast path the analysis can start before CS2 launches,
+        when WatchStage may legitimately return 10003 (no data) for a while.
+        An IPC-backed match therefore ends only on a *different* match id or
+        the client's post-match PRI row; a bare ``None`` is not enough.
+        """
+        if str(match_id or "").startswith("pending:"):
+            # Manual-map IPC matches have no WatchStage match id yet.  A real
+            # WatchStage id must not be mistaken for "the previous match ended";
+            # the client's post-match PRI row still handles the real end.
+            return False
+        if isinstance(live_check, WatchStageTeams):
+            return bool(match_id and live_check.match_id != match_id)
+        if live_check is None:
+            return not has_ipc_roster
+        return False
+
+    def _start_match_list_prefetch(
+        self,
+        web_client: object,
+        match: CurrentMatch,
+        match_key: str,
+        own_steamid: str | None,
+    ) -> None:
+        """Warm opponents' match-list pages while the map is still unknown."""
+        if not isinstance(match, CurrentMatch) or not own_steamid:
+            return
+        if match.team_source != "ipc_pregame":
+            return
+        prefetch = getattr(web_client, "prefetch_match_list", None)
+        if not callable(prefetch):
+            return
+        own_player = next(
+            (
+                player
+                for player in match.players
+                if own_steamid in {player.steam_id, player.player_id}
+            ),
+            None,
+        )
+        if own_player is None or own_player.team_id is None:
+            return
+        opponent_ids = [
+            player.steam_id or player.player_id
+            for player in match.players
+            if player.team_id is not None
+            and player.team_id != own_player.team_id
+            and (player.steam_id or player.player_id)
+        ][:5]
+        if not opponent_ids:
+            return
+        with self._lock:
+            if self._pregame_prefetch_started_for == match_key:
+                return
+            self._pregame_prefetch_started_for = match_key
+
+        def worker() -> None:
+            try:
+                prefetch(opponent_ids, pages=3)
+            except Exception:
+                # Prefetching is a latency hint, never a detection dependency.
+                log.debug("Pre-game match-list prefetch skipped", exc_info=True)
+
+        threading.Thread(
+            target=worker,
+            name="pwa-pregame-prefetch",
+            daemon=True,
+        ).start()
+
+    def _pipeline_client_for(
+        self,
+        session: SessionCredentials | None,
+    ) -> PerfectWorldClient | None:
+        """Build a signed demo client sharing the prefetched match-list cache."""
+        if session is None:
+            return None
+        with self._lock:
+            web_client = self._active_web_client
+        if web_client is None:
+            return None
+        bundle = getattr(web_client, "match_list_cache_bundle", None)
+        if not callable(bundle):
+            return None
+        try:
+            cache, cache_lock = bundle()
+            return PerfectWorldClient(
+                session.account_steamid,
+                session.access_token,
+                match_list_cache=cache,
+                match_list_cache_lock=cache_lock,
+            )
+        except Exception:
+            log.debug("Could not build the prefetched demo client", exc_info=True)
+            return None
+
+    @staticmethod
+    def _watch_stage_confirms_ipc_split(
+        teams: WatchStageTeams,
+        roster: IpcMatchRoster,
+    ) -> bool | None:
+        """Return True/False when WatchStage can cross-check the IPC halves."""
+        ids = roster.player_ids
+        if len(ids) != 10:
+            return None
+        solved = teams.complete_with_roster(ids, ordered_halves=True)
+        if not solved.is_complete_5v5:
+            return None
+        first, second = set(ids[:5]), set(ids[5:])
+        observed = (set(solved.team_ct), set(solved.team_t))
+        return observed == (first, second) or observed == (second, first)
+
+    def _begin_pregame_map_wait(self, match_key: str) -> threading.Event:
+        """Register the current IPC pre-game match as waiting for a map."""
+        with self._lock:
+            if (
+                self._pregame_map_event is None
+                or self._pregame_map_match_key != match_key
+            ):
+                self._pregame_map_event = threading.Event()
+                self._pregame_map_match_key = match_key
+                self._pregame_map_choice = None
+            return self._pregame_map_event
+
+    def _clear_pregame_map_wait(self, match_key: str) -> None:
+        with self._lock:
+            if self._pregame_map_match_key == match_key:
+                self._pregame_map_event = None
+                self._pregame_map_match_key = None
+                self._pregame_map_choice = None
+
+    def choose_pregame_map(
+        self,
+        map_name: str,
+        *,
+        start: bool = True,
+    ) -> tuple[dict[str, object], int]:
+        """Resolve the pre-CS2 map manually and release the map wait.
+
+        This is the option-A fallback for clients/servers that do not expose
+        the map before CS2 launches: the UI selects a map, the waiting watcher
+        thread attaches it immediately, and WatchStage is only used later to
+        validate the choice.
+        """
+        normalized = normalize_map_name(map_name)
+        if normalized is None:
+            return {"error": "不支持的地图"}, 400
+        if not (MAPS_DIR / normalized / "meta.json").is_file():
+            return {"error": f"地图资源不存在：{normalized}"}, 400
+        with self._lock:
+            event = self._pregame_map_event
+            match_key = self._pregame_map_match_key
+            if event is None or match_key is None:
+                return {"error": "当前没有等待地图的匹配"}, 409
+            self._pregame_map_choice = normalized
+            if start:
+                self._manual_start_match_key = match_key
+        event.set()
+        log.info(
+            "Manual pre-game map selected: map=%s match_key=%s start=%s",
+            normalized,
+            match_key,
+            bool(start),
+        )
+        return {
+            "accepted": True,
+            "map": normalized,
+            "start": bool(start),
+        }, 200
+
+    def _finish_manual_pregame_map(
+        self,
+        match: CurrentMatch,
+        map_name: str,
+        roster: IpcMatchRoster | None,
+        own_steamid: str | None,
+        wait_started: float,
+        *,
+        apply_cached_map: bool = True,
+    ) -> CurrentMatch:
+        """Attach a manually selected map to the trusted IPC roster."""
+        merged = replace(
+            match,
+            map_name=map_name,
+            session_phase="assigned",
+            team_source=match.team_source,
+            ready_left_time_ms=0,
+        )
+        if apply_cached_map:
+            self._apply_map_to_cached_extras(map_name)
+        wait_s = max(0.0, time.monotonic() - wait_started)
+        ipc_age_s = self._ipc_roster_age_s(roster)
+        timing = {
+            "match_id": merged.match_id or None,
+            "map": map_name,
+            "source": "manual",
+            "watch_stage_wait_s": round(wait_s, 3),
+            "ipc_age_s": round(ipc_age_s, 3) if ipc_age_s is not None else None,
+            "watch_stage_players": None,
+            "split_confirmed": None,
+        }
+        match_key = _match_key(merged)
+        with self._lock:
+            self._active_match = merged
+            self._active_own_steamid = own_steamid
+            self._manual_map_value = map_name
+            self._manual_map_match_key = match_key
+            self._manual_map_checked_for = None
+        self._update(
+            pregame_timing=timing,
+            map=map_name,
+            current_match_id=merged.match_id or None,
+            roster_count=len(merged.players),
+        )
+        log.info(
+            "IPC pregame map selected manually: map=%s match_id=%s "
+            "watch_stage_wait=%.2fs ipc_cache_age=%s",
+            map_name,
+            merged.match_id or "?",
+            wait_s,
+            f"{ipc_age_s:.2f}s" if ipc_age_s is not None else "n/a",
+        )
+        return merged
+
+    def _note_manual_map_validation(
+        self,
+        live_check: object,
+        match: CurrentMatch,
+    ) -> None:
+        """Log/record whether WatchStage agrees with the manual map choice."""
+        if not isinstance(live_check, WatchStageTeams) or not live_check.map_name:
+            return
+        with self._lock:
+            selected = self._manual_map_value
+            expected_key = self._manual_map_match_key
+            already_checked = self._manual_map_checked_for
+        if not selected or expected_key is None or already_checked == expected_key:
+            return
+        if _match_key(match) != expected_key:
+            return
+        matches = live_check.map_name == selected
+        if matches:
+            log.info(
+                "WatchStage confirms the manually selected map %s", selected
+            )
+        else:
+            log.warning(
+                "Manual map %s differs from WatchStage %s; continuing with "
+                "the manual map for this run",
+                selected,
+                live_check.map_name,
+            )
+        with self._lock:
+            self._manual_map_checked_for = expected_key
+        self._update(
+            map_validation={
+                "selected": selected,
+                "watch_stage": live_check.map_name,
+                "matches": matches,
+            }
+        )
+        if not matches:
+            self._update(
+                message=(
+                    f"手动地图 {selected} 与观战通道 {live_check.map_name} 不一致，"
+                    "本次按手动地图继续"
+                )
+            )
+
+    def _finish_pregame_map(
+        self,
+        match: CurrentMatch,
+        teams: WatchStageTeams,
+        roster: IpcMatchRoster | None,
+        own_steamid: str | None,
+        wait_started: float,
+        *,
+        apply_cached_map: bool = True,
+    ) -> CurrentMatch:
+        """Return the IPC match with WatchStage's map and log the timing."""
+        confirmed = (
+            self._watch_stage_confirms_ipc_split(teams, roster)
+            if roster is not None
+            else None
+        )
+        if confirmed is False:
+            log.warning(
+                "WatchStage split conflicts with the IPC pre-game halves; "
+                "keeping the IPC teams"
+            )
+        merged = _attach_watch_stage_map(match, teams)
+        if apply_cached_map:
+            self._apply_map_to_cached_extras(merged.map_name)
+        wait_s = max(0.0, time.monotonic() - wait_started)
+        ipc_age_s = self._ipc_roster_age_s(roster)
+        players_n = len(teams.all_players)
+        timing = {
+            "match_id": merged.match_id or None,
+            "map": merged.map_name or None,
+            "watch_stage_wait_s": round(wait_s, 3),
+            "ipc_age_s": round(ipc_age_s, 3) if ipc_age_s is not None else None,
+            "watch_stage_players": players_n,
+            "split_confirmed": confirmed,
+        }
+        with self._lock:
+            self._active_match = merged
+            self._active_own_steamid = own_steamid
+        self._update(
+            pregame_timing=timing,
+            current_match_id=merged.match_id or None,
+            map=merged.map_name or None,
+            roster_count=len(merged.players),
+        )
+        log.info(
+            "IPC pregame map resolved: match_id=%s map=%s playerList=%d "
+            "watch_stage_wait=%.2fs ipc_cache_age=%s split_confirmed=%s",
+            merged.match_id or "?",
+            merged.map_name or "?",
+            players_n,
+            wait_s,
+            f"{ipc_age_s:.2f}s" if ipc_age_s is not None else "n/a",
+            confirmed,
+        )
+        return merged
+
     def _start_stats_enrichment(
         self,
         match_key: str,
@@ -624,21 +1039,35 @@ class AutoScoutService:
             done_event = threading.Event()
             self._enrichment_done = done_event
 
+        web_client = None
+        if session is not None:
+            with self._lock:
+                web_client = self._active_web_client
+            if web_client is None:
+                try:
+                    web_client = self._web_api_factory(
+                        session.account_steamid, session.access_token
+                    )
+                except Exception:
+                    log.warning(
+                        "Perfect World WebAPI client setup failed", exc_info=True
+                    )
+                else:
+                    with self._lock:
+                        if self._active_match_key == match_key:
+                            self._active_web_client = web_client
+            if web_client is not None:
+                # Kick off match-list warming immediately: the 5 opponents are
+                # already known from IPC, long before the map arrives.
+                self._start_match_list_prefetch(
+                    web_client, match, match_key, own_steamid
+                )
+
         def worker() -> None:
             fetched: dict[str, PlayerStats] = {}
-            web_client = None
             try:
-                if session is not None:
+                if session is not None and web_client is not None:
                     try:
-                        with self._lock:
-                            web_client = self._active_web_client
-                        if web_client is None:
-                            web_client = self._web_api_factory(
-                                session.account_steamid, session.access_token
-                            )
-                            with self._lock:
-                                if self._active_match_key == match_key:
-                                    self._active_web_client = web_client
                         fetched = web_client.fetch_roster_stats(
                             pending_ids, map_name=match.map_name or None
                         )
@@ -764,8 +1193,15 @@ class AutoScoutService:
         match: CurrentMatch,
         own_steamid: str | None,
     ) -> str:
-        if match.team_source == "ipc_pregame" or not match.map_name:
-            return "匹配成功，已识别我方 5 人 / 对方 5 人，正在加载战绩（等待进入对局获取地图）…"
+        if match.team_source == "ipc_pregame":
+            if match.map_name:
+                return (
+                    f"匹配成功，已锁定我方 5 人 / 对方 5 人，地图 {match.map_name}，"
+                    "准备抓取对手历史 Demo…"
+                )
+            return "匹配成功，已锁定我方 5 人 / 对方 5 人，正在获取比赛地图…"
+        if not match.map_name:
+            return "已检测到对局，正在获取比赛地图…"
         connected = [p for p in match.players if p.team_id is not None]
         own_team = next(
             (
@@ -827,8 +1263,27 @@ class AutoScoutService:
         from_watch_stage: bool = False,
         ipc_roster: IpcMatchRoster | None = None,
     ) -> tuple[CurrentMatch | None, SessionCredentials | None]:
-        """Wait for 5v5 teams from game-start JSON or WatchStage WebSocket."""
+        """Wait for 5v5 teams, or (IPC pre-game) only for the map.
+
+        IPC writes the exact 10-player split at match-accept time, so the
+        pre-game path treats those sides as final and returns as soon as
+        WatchStage reveals ``matchId`` + ``map`` — including a snapshot with an
+        empty ``playerList`` before CS2 launches.
+        """
         ipc_roster_ids = ipc_roster.player_ids if ipc_roster is not None else ()
+        trusted_ipc_teams = bool(
+            ipc_roster is not None and match.team_source == "ipc_pregame"
+        )
+        pregame_wait_started = (
+            self._ipc_roster_seen_at
+            if trusted_ipc_teams and self._ipc_roster_seen_at is not None
+            else time.monotonic()
+        )
+        map_wait_event = (
+            self._begin_pregame_map_wait(match_key)
+            if trusted_ipc_teams
+            else None
+        )
         init_msg = (
             self._warmup_status_message(match, account_steamid)
             if from_watch_stage
@@ -848,6 +1303,7 @@ class AutoScoutService:
             results=[],
             failed=[],
             timings_s={},
+            pregame_timing=None,
             workers={},
         )
 
@@ -900,10 +1356,13 @@ class AutoScoutService:
                     if (
                         not saw_ws
                         and ipc_roster_ids
+                        and live.all_players
                         and not (set(live.all_players) & set(ipc_roster_ids))
                     ):
                         # Ignore a closing previous match that shares no players
-                        # with the newly matched IPC 10-player roster.
+                        # with the newly matched IPC 10-player roster.  A map-only
+                        # frame (empty playerList) has no roster evidence, so it
+                        # is kept: that is the pre-CS2 snapshot this path needs.
                         return
                     if ipc_roster_ids and hasattr(live, "complete_with_roster"):
                         live = live.complete_with_roster(
@@ -921,6 +1380,16 @@ class AutoScoutService:
 
         current_match = match
         ws_warmup_interval = min(1.5, self._watch_stage_poll_interval)
+
+        def current_query_interval() -> float:
+            # Aggressive polling only during the match-accept window.
+            if (
+                trusted_ipc_teams
+                and (time.monotonic() - pregame_wait_started)
+                < PREGAME_FAST_POLL_WINDOW_S
+            ):
+                return self._pregame_poll_interval
+            return ws_warmup_interval
         while not self._stop.is_set():
             follower.poll()
             self._update(log=follower.diagnostics())
@@ -931,6 +1400,21 @@ class AutoScoutService:
             own_steamid = (
                 getattr(session, "account_steamid", None) if session else None
             ) or getattr(follower_state, "account_steamid", None) or account_steamid
+
+            if map_wait_event is not None and map_wait_event.is_set():
+                with self._lock:
+                    manual_map = self._pregame_map_choice
+                if manual_map:
+                    return (
+                        self._finish_manual_pregame_map(
+                            current_match,
+                            manual_map,
+                            ipc_roster,
+                            own_steamid,
+                            pregame_wait_started,
+                        ),
+                        session,
+                    )
 
             if from_watch_stage:
                 if (
@@ -957,6 +1441,30 @@ class AutoScoutService:
                     if self._ipc_watcher.latest_finished_ms() >= ipc_roster.update_time_ms:
                         self._ipc_watcher.dismiss(ipc_roster.roster_key)
                         return None, session
+                if trusted_ipc_teams:
+                    with query_lock:
+                        resolved_ws = query_state["teams"]
+                    candidate_ws = (
+                        resolved_ws
+                        if isinstance(resolved_ws, WatchStageTeams)
+                        else partial_ws
+                    )
+                    # The map is the only missing piece: IPC already provided
+                    # both 5-player halves.  Accept a map-only frame.
+                    if (
+                        isinstance(candidate_ws, WatchStageTeams)
+                        and candidate_ws.map_name
+                    ):
+                        return (
+                            self._finish_pregame_map(
+                                current_match,
+                                candidate_ws,
+                                ipc_roster,
+                                own_steamid,
+                                pregame_wait_started,
+                            ),
+                            session,
+                        )
                 if isinstance(partial_ws, WatchStageTeams):
                     self._apply_map_to_cached_extras(partial_ws.map_name)
                     current_match = _match_from_watch_stage(
@@ -1003,7 +1511,9 @@ class AutoScoutService:
             )
 
             # Case A: legacy game start notify brought full teams.
-            if not _needs_team_resolution(current_match):
+            # IPC pre-game teams are complete without a map, so only stop once
+            # both the sides and the map are known.
+            if not _needs_team_resolution(current_match) and current_match.map_name:
                 return current_match, session
 
             # Case B: check if WatchStage query finished with valid 5v5 / 5 opponents.
@@ -1049,14 +1559,15 @@ class AutoScoutService:
                             self._ipc_watcher.dismiss(ipc_roster.roster_key)
                         return None, session
                     return current_match, session
+                query_interval = current_query_interval()
                 if (
                     not in_flight
                     and own_steamid
-                    and now >= max(next_query_at, done_at + ws_warmup_interval if done_at else 0.0)
+                    and now >= max(next_query_at, done_at + query_interval if done_at else 0.0)
                 ):
                     with query_lock:
                         query_state["in_flight"] = True
-                    next_query_at = now + ws_warmup_interval
+                    next_query_at = now + query_interval
                     threading.Thread(
                         target=launch_live_watch_stage,
                         args=(current_match.match_id, own_steamid),
@@ -1099,7 +1610,7 @@ class AutoScoutService:
                         daemon=True,
                     ).start()
 
-            self._stop.wait(0.5)
+            self._stop.wait(0.1 if trusted_ipc_teams else 0.5)
         return None, initial_session
 
     def _waiting_message(self, diagnostics: dict[str, object]) -> str:
@@ -1153,6 +1664,12 @@ class AutoScoutService:
                     ipc_candidate = self._ipc_watcher.poll(
                         effective_sess.account_steamid
                     )
+                    if (
+                        ipc_candidate is not None
+                        and ipc_candidate.roster_key != self._ipc_roster_seen_key
+                    ):
+                        self._ipc_roster_seen_key = ipc_candidate.roster_key
+                        self._ipc_roster_seen_at = time.monotonic()
                     if time.monotonic() >= next_ws_discover_at:
                         next_ws_discover_at = (
                             time.monotonic() + self._watch_stage_poll_interval
@@ -1165,20 +1682,69 @@ class AutoScoutService:
                             log.warning("WatchStage live match poll failed: %s", exc)
                             live_teams = None
                         if live_teams is not None:
-                            roster_ids: tuple[str, ...] = ()
-                            if ipc_candidate is not None and set(
-                                live_teams.all_players
-                            ).issubset(set(ipc_candidate.player_ids)):
+                            ws_match: CurrentMatch | None = None
+                            if ipc_candidate is None and live_teams.all_players:
+                                # The watcher may have started after the 4h
+                                # freshness window (or after a long warmup).
+                                # WatchStage's player set proves the cached
+                                # roster is still the current match, so allow
+                                # an unaged read here.
+                                try:
+                                    stale_candidate = self._ipc_watcher.poll(
+                                        effective_sess.account_steamid,
+                                        max_file_age_s=0,
+                                    )
+                                except Exception:
+                                    stale_candidate = None
+                                if (
+                                    stale_candidate is not None
+                                    and set(live_teams.all_players).issubset(
+                                        set(stale_candidate.player_ids)
+                                    )
+                                ):
+                                    ipc_candidate = stale_candidate
+                                    if (
+                                        stale_candidate.roster_key
+                                        != self._ipc_roster_seen_key
+                                    ):
+                                        self._ipc_roster_seen_key = (
+                                            stale_candidate.roster_key
+                                        )
+                                        self._ipc_roster_seen_at = (
+                                            time.monotonic()
+                                        )
+                            if ipc_candidate is not None and (
+                                not live_teams.all_players
+                                or set(live_teams.all_players).issubset(
+                                    set(ipc_candidate.player_ids)
+                                )
+                            ):
+                                # IPC already has the trusted 5v5 split; attach
+                                # WatchStage's map even when its playerList is
+                                # still empty (CS2 not launched yet).
                                 active_ipc_roster = ipc_candidate
-                                roster_ids = ipc_candidate.player_ids
-                            ws_match = _match_from_watch_stage(
-                                live_teams,
-                                own_steamid=effective_sess.account_steamid,
-                                roster_ids=roster_ids,
-                                ordered_halves=bool(active_ipc_roster is not None),
-                            )
-                            local = LocalPerfectWorldState(ws_match, effective_sess)
-                            from_watch_stage = True
+                                ws_match = self._finish_pregame_map(
+                                    _match_from_ipc_roster(ipc_candidate),
+                                    live_teams,
+                                    ipc_candidate,
+                                    effective_sess.account_steamid,
+                                    self._ipc_roster_seen_at or time.monotonic(),
+                                    apply_cached_map=False,
+                                )
+                            elif not live_teams.all_players:
+                                # A map-only frame without the local IPC roster
+                                # cannot identify both teams yet; keep waiting.
+                                ws_match = None
+                            else:
+                                ws_match = _match_from_watch_stage(
+                                    live_teams,
+                                    own_steamid=effective_sess.account_steamid,
+                                    roster_ids=(),
+                                    ordered_halves=False,
+                                )
+                            if ws_match is not None:
+                                local = LocalPerfectWorldState(ws_match, effective_sess)
+                                from_watch_stage = True
                     if local is None and ipc_candidate is not None:
                         active_ipc_roster = ipc_candidate
                         ipc_match = _match_from_ipc_roster(ipc_candidate)
@@ -1241,6 +1807,7 @@ class AutoScoutService:
                 self._enrichment_done = None
                 self._inferred_parties = []
                 self._party_inference_started_for = None
+                self._pregame_prefetch_started_for = None
 
             effective_local = LocalPerfectWorldState(match, session)
             self._publish_prep(effective_local, account_steamid=account_steamid)
@@ -1254,8 +1821,15 @@ class AutoScoutService:
                 )
 
             # Stage 1 (modern 2026-10+ logs, IPC pre-game, or WatchStage warmup):
-            # wait for full 5v5 teams (or all 5 opponents) before Demo check.
-            if _needs_team_resolution(match):
+            # IPC already carries the 5v5 split, so it only waits for the map.
+            needs_team_resolution = _needs_team_resolution(match)
+            needs_pregame_map = (
+                getattr(match, "team_source", None) == "ipc_pregame"
+                and not match.map_name
+            )
+            if needs_team_resolution or needs_pregame_map:
+                if needs_pregame_map:
+                    self._begin_pregame_map_wait(enrichment_key)
                 resolved_match, session = self._await_teams(
                     follower,
                     match,
@@ -1265,6 +1839,8 @@ class AutoScoutService:
                     from_watch_stage=from_watch_stage,
                     ipc_roster=active_ipc_roster,
                 )
+                if needs_pregame_map:
+                    self._clear_pregame_map_wait(enrichment_key)
                 if resolved_match is None or self._stop.is_set():
                     self._reset_enrichment()
                     self._publish_prep(None)
@@ -1299,7 +1875,12 @@ class AutoScoutService:
                 and enrich_event is not None
                 and not enrich_event.is_set()
             ):
-                wait_deadline = time.monotonic() + 5.0
+                wait_budget_s = (
+                    1.0
+                    if getattr(match, "team_source", None) == "ipc_pregame"
+                    else 5.0
+                )
+                wait_deadline = time.monotonic() + wait_budget_s
                 while not self._stop.is_set() and not enrich_event.is_set():
                     remaining = wait_deadline - time.monotonic()
                     if remaining <= 0:
@@ -1339,7 +1920,10 @@ class AutoScoutService:
 
             self._analysis_requested.clear()
             with self._lock:
-                should_auto = self.auto_analyze
+                forced_start = self._manual_start_match_key == enrichment_key
+                if forced_start:
+                    self._manual_start_match_key = None
+                should_auto = self.auto_analyze or forced_start
                 verify_only_flag = self.verify_only
             action_hint = (
                 "请确认后开始校验 Demo 可下载性"
@@ -1419,17 +2003,30 @@ class AutoScoutService:
                             match_ended = True
                         elif time.monotonic() >= next_ws_alive_check:
                             next_ws_alive_check = time.monotonic() + max(15.0, self._watch_stage_poll_interval)
-                            check_sess = self.effective_session(getattr(snap, "session", None))
-                            if check_sess is not None:
-                                try:
-                                    live_check = self._live_match_discoverer(check_sess.account_steamid)
-                                except Exception:
-                                    live_check = "error"
-                                if live_check is None or (
-                                    isinstance(live_check, WatchStageTeams)
-                                    and live_check.match_id != match.match_id
+                            if active_ipc_roster is not None and account_steamid:
+                                # Refresh the client's post-match PRI marker: the
+                                # WatchStage channel may legitimately be empty
+                                # until CS2 players connect.
+                                self._ipc_watcher.poll(account_steamid)
+                                if (
+                                    self._ipc_watcher.latest_finished_ms()
+                                    >= active_ipc_roster.update_time_ms
                                 ):
                                     match_ended = True
+                            if not match_ended:
+                                check_sess = self.effective_session(getattr(snap, "session", None))
+                                if check_sess is not None:
+                                    try:
+                                        live_check = self._live_match_discoverer(check_sess.account_steamid)
+                                    except Exception:
+                                        live_check = "error"
+                                    self._note_manual_map_validation(live_check, match)
+                                    if self._watch_stage_reports_match_end(
+                                        live_check,
+                                        match.match_id,
+                                        has_ipc_roster=active_ipc_roster is not None,
+                                    ):
+                                        match_ended = True
                     elif current is None or (
                         match.match_id and current.match_id != match.match_id
                     ):
@@ -1478,12 +2075,37 @@ class AutoScoutService:
                     with self._lock:
                         max_demos = self.max_demos
                         verify_only_flag = self.verify_only
+                        priority_keys = list(self._priority_players)
+                        self._priority_players = []
+                    effective_targets = targets
+                    if priority_keys and hasattr(targets, "players"):
+                        priority_set = set(priority_keys)
+                        ordered_players = sorted(
+                            targets.players,
+                            key=lambda p: (
+                                0
+                                if (
+                                    str(getattr(p, "steamid", "")).strip().casefold() in priority_set
+                                    or str(getattr(p, "nickname", "")).strip().casefold() in priority_set
+                                )
+                                else 1
+                            ),
+                        )
+                        effective_targets = AutoTargets(
+                            tuple(ordered_players),
+                            getattr(targets, "scope", "opponents"),
+                        )
                     run_kwargs = {
                         "all_players": self.all_players,
-                        "targets": targets,
+                        "targets": effective_targets,
                         "progress": progress,
                         "cancel_event": self._analysis_cancel,
                     }
+                    # Reuse the client whose match-list page cache was warmed
+                    # while waiting for the map, so discovery skips those GETs.
+                    pipeline_client = self._pipeline_client_for(session)
+                    if pipeline_client is not None:
+                        run_kwargs["client"] = pipeline_client
                     if verify_only_flag:
                         run_kwargs["verify_only"] = True
                     summary = run_auto_state(
@@ -1573,15 +2195,24 @@ class AutoScoutService:
                             else max(15.0, self._watch_stage_poll_interval)
                         )
                         next_ws_end_check = time.monotonic() + ws_check_interval
+                        if active_ipc_roster is not None and account_steamid:
+                            self._ipc_watcher.poll(account_steamid)
+                            if (
+                                self._ipc_watcher.latest_finished_ms()
+                                >= active_ipc_roster.update_time_ms
+                            ):
+                                ended = True
                         check_sess = self.effective_session(getattr(snap, "session", None))
-                        if check_sess is not None:
+                        if not ended and check_sess is not None:
                             try:
                                 live_check = self._live_match_discoverer(check_sess.account_steamid)
                             except Exception:
                                 live_check = "error"
-                            if live_check is None or (
-                                isinstance(live_check, WatchStageTeams)
-                                and live_check.match_id != self._last_match_id
+                            self._note_manual_map_validation(live_check, match)
+                            if self._watch_stage_reports_match_end(
+                                live_check,
+                                self._last_match_id,
+                                has_ipc_roster=active_ipc_roster is not None,
                             ):
                                 ended = True
                             elif (
@@ -1656,6 +2287,20 @@ def create_app(
         queued = service.request_analysis()
         return jsonify(queued), 200 if queued["accepted"] else 409
 
+    @app.post("/api/pwa/pregame-map")
+    def api_pregame_map():
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "Request body must be a JSON object"}), 400
+        raw_map = data.get("map", "")
+        if not isinstance(raw_map, str):
+            return jsonify({"error": "map must be a string"}), 400
+        start = data.get("start", True)
+        if not isinstance(start, bool):
+            return jsonify({"error": "start must be a boolean"}), 400
+        body, status_code = service.choose_pregame_map(raw_map, start=start)
+        return jsonify(body), status_code
+
     @app.get("/api/player/<domain>")
     def api_player(domain: str):
         if not DOMAIN_RE.fullmatch(domain):
@@ -1690,6 +2335,10 @@ def create_app(
 
 
 def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="[%(name)s] %(message)s",
+    )
     max_demos = int(os.getenv("CS_SCOUT_PWA_MAX_DEMOS", "3"))
     all_players = os.getenv("CS_SCOUT_PWA_ALL_PLAYERS", "0") == "1"
     app = create_app(max_demos=max_demos, all_players=all_players)

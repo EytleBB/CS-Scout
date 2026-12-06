@@ -1,6 +1,8 @@
 import base64
 import json
+import os
 import sqlite3
+import time
 
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -127,3 +129,52 @@ def test_ipc_cache_watcher_dismiss_suppresses_already_handled_roster(tmp_path):
     assert first is not None
     watcher.dismiss(first.roster_key)
     assert watcher.poll(own) is None
+
+
+def _write_roster_db(tmp_path, own, pids):
+    db_path = tmp_path / f"{own}.IPC.db"
+    con = _create_ipc_db(db_path)
+    blob = _encrypt_ipc_blob({
+        "code": 0,
+        "data": {
+            "players_info": {
+                pid: {"steamId": pid, "nickname": f"N{i}", "score": 1100}
+                for i, pid in enumerate(pids)
+            }
+        },
+    })
+    con.execute(
+        "INSERT INTO IPC_MEMORY_CACHE__prod (org, data, update_time) VALUES (?, ?, ?)",
+        (MATCH_PLAYER_ORG, blob, "5000"),
+    )
+    con.commit()
+    con.close()
+    return db_path
+
+
+def test_ipc_cache_accepts_roster_older_than_the_old_15_minute_window(tmp_path):
+    pids = [f"7656119850000000{i}" for i in range(10)]
+    own = pids[0]
+    db_path = _write_roster_db(tmp_path, own, pids)
+    old = time.time() - 20 * 60
+    os.utime(db_path, (old, old))
+
+    roster, _finished = read_latest_ipc_match(own, db_dir=tmp_path)
+    assert roster is not None
+    assert roster.player_ids == tuple(pids)
+
+
+def test_ipc_cache_watcher_can_bypass_age_when_watch_stage_confirms(tmp_path):
+    pids = [f"7656119860000000{i}" for i in range(10)]
+    own = pids[0]
+    db_path = _write_roster_db(tmp_path, own, pids)
+    old = time.time() - 5 * 3600
+    os.utime(db_path, (old, old))
+
+    watcher = IpcCacheWatcher(db_dir=tmp_path)
+    assert watcher.poll(own) is None
+    recovered = watcher.poll(own, max_file_age_s=0)
+    assert recovered is not None
+    assert recovered.player_ids == tuple(pids)
+    # The recovered roster stays cached for the rest of the match.
+    assert watcher.poll(own) is not None
