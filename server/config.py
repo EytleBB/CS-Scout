@@ -3,9 +3,26 @@ CSAI Server Configuration
 """
 
 import os
+from pathlib import Path
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
+GITHUB_REPO = "EytleBB/CS-Scout"
+
+
+def _load_app_version():
+    """Read the canonical semantic version from the repository root VERSION file."""
+    version_path = Path(BASE_DIR).resolve().parent / "VERSION"
+    try:
+        text = version_path.read_text(encoding="utf-8").strip()
+        if text:
+            return text
+    except OSError:
+        pass
+    return "2.5.0-alpha.2"
+
+
+APP_VERSION = _load_app_version()
 
 
 def _absolute_path_env(name, default):

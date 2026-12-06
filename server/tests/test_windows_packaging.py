@@ -43,6 +43,8 @@ def test_windows_allowlists_stay_in_sync():
     assert install_pwa <= build_files
 
     for required in (
+        "VERSION",
+        "server/static/style.css",
         "perfectworld_experiment/ipc_cache.py",
         "perfectworld_experiment/pwa_auth.py",
         "perfectworld_experiment/pwa_web_api.py",

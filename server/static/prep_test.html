@@ -3,33 +3,19 @@
 <head>
 <meta charset="utf-8">
 <title>CS-Scout 赛前情报面板 · 预览</title>
-<!--
-  离线预览：直接双击打开即可，不需要 Flask。
-  样式与 server/templates/index.html 中的「赛前情报面板」一节保持一致，
-  改动面板样式时请同步两处（与 replay_test.html 的既有做法相同）。
--->
+<link rel="stylesheet" href="style.css">
 <style>
-  :root {
-    --text-color-primary: #f0f0f0;
-    --text-color-secondary: #a0a0a0;
-    --border-color-light: rgba(255, 255, 255, .1);
-    --text: var(--text-color-primary);
-    --muted: var(--text-color-secondary);
-    color-scheme: dark;
-  }
   body {
-    margin: 0;
+    overflow: auto;
     padding: 24px;
-    background: #141414;
-    color: var(--text);
-    font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif;
   }
   .preview-bar {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 10px;
     margin-bottom: 16px;
-    font-size: 12px;
+    font-size: 13px;
     color: var(--muted);
   }
   .preview-bar button {
@@ -42,175 +28,6 @@
     font: inherit;
   }
   .preview-bar button:hover { background: rgba(255, 255, 255, .12); }
-
-  /* ── 赛前情报面板（与 index.html 同步） ── */
-  .prep-panel {
-    display: grid;
-    gap: 14px;
-    padding: 16px;
-    border-radius: 16px;
-    border: 1px solid var(--border-color-light);
-    background: rgba(255, 255, 255, .02);
-  }
-  .prep-panel[hidden] { display: none; }
-  .prep-head {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
-  }
-  .prep-title { display: flex; align-items: baseline; gap: 10px; }
-  .prep-title strong { font-size: 18px; letter-spacing: .02em; }
-  .prep-meta, .prep-coverage { font-size: 12px; color: var(--muted); }
-  .prep-teams {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 14px;
-  }
-  @media (max-width: 860px) {
-    .prep-teams { grid-template-columns: minmax(0, 1fr); }
-  }
-  .prep-team {
-    display: grid;
-    gap: 8px;
-    align-content: start;
-    padding: 10px;
-    border-radius: 12px;
-    border: 1px solid var(--border-color-light);
-    background: rgba(255, 255, 255, .02);
-  }
-  .prep-team[data-label="ours"] { border-color: rgba(78, 168, 222, .5); }
-  .prep-team[data-label="theirs"] { border-color: rgba(222, 110, 110, .45); }
-  .prep-team-head {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 8px;
-    font-size: 12px;
-    color: var(--muted);
-  }
-  .prep-team-label { font-weight: 600; color: var(--text); letter-spacing: .04em; }
-  .prep-rows { display: grid; gap: 6px; }
-  .prep-row {
-    display: grid;
-    grid-template-columns: 52px minmax(0, 1fr) auto;
-    align-items: center;
-    gap: 10px;
-    padding: 6px 8px;
-    border-radius: 10px;
-    background: rgba(255, 255, 255, .03);
-  }
-  .prep-row[data-has-stats="false"] { opacity: .55; }
-  .prep-radar { width: 52px; height: 52px; }
-  .prep-who { display: grid; gap: 2px; min-width: 0; }
-  .prep-who strong {
-    font-size: 13px;
-    font-weight: 600;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .prep-who span { font-size: 11px; color: var(--muted); }
-  .prep-rates {
-    display: grid;
-    gap: 2px;
-    justify-items: end;
-    font-size: 11px;
-    color: var(--muted);
-    white-space: nowrap;
-  }
-  .prep-rates b { color: var(--text); font-weight: 600; }
-  .prep-empty {
-    padding: 24px;
-    text-align: center;
-    color: var(--muted);
-    font-size: 13px;
-  }
-  .prep-name-line {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-  }
-  .prep-name-line strong {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .prep-steamid {
-    flex: none;
-    font-size: 10px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    color: var(--muted);
-    opacity: .75;
-    white-space: nowrap;
-  }
-  .prep-party {
-    flex: none;
-    padding: 2px 6px;
-    border-radius: 999px;
-    font-size: 10px;
-    font-weight: 700;
-    line-height: 1.2;
-    color: #08131c;
-    white-space: nowrap;
-  }
-  .prep-party[hidden] { display: none; }
-  .prep-party-1 { background: #e0a458; }
-  .prep-party-2 { background: #7cc4a4; }
-  .prep-party-3 { background: #b58bdb; }
-  .prep-party-4 { background: #e07a7a; }
-  .prep-party-5 { background: #6fb3d9; }
-  .prep-compare {
-    display: grid;
-    gap: 6px;
-    padding: 10px 12px;
-    border-radius: 12px;
-    border: 1px solid var(--border-color-light);
-    background: rgba(255, 255, 255, .02);
-  }
-  .prep-compare[hidden], .prep-insights[hidden] { display: none; }
-  .prep-compare-item {
-    display: grid;
-    grid-template-columns: 72px minmax(0, 1fr) auto;
-    align-items: center;
-    gap: 10px;
-    font-size: 11px;
-    color: var(--muted);
-  }
-  .prep-compare-label { color: var(--text); }
-  .prep-compare-track {
-    display: flex;
-    height: 8px;
-    border-radius: 999px;
-    overflow: hidden;
-    background: rgba(255, 255, 255, .06);
-  }
-  .prep-compare-side { display: block; height: 100%; }
-  .prep-compare-ours { background: rgba(78, 168, 222, .85); }
-  .prep-compare-theirs { background: rgba(222, 110, 110, .8); }
-  .prep-compare-values {
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
-  }
-  .prep-insights {
-    display: grid;
-    gap: 4px;
-    padding: 10px 12px;
-    border-radius: 12px;
-    border: 1px solid var(--border-color-light);
-    background: rgba(255, 255, 255, .02);
-  }
-  .prep-insight {
-    font-size: 12px;
-    color: var(--muted);
-  }
-  .prep-insight::before {
-    content: "·";
-    margin-right: 6px;
-    color: #4ea8de;
-  }
 </style>
 </head>
 <body>
@@ -230,10 +47,13 @@
         <strong id="prep-map">—</strong>
         <span id="prep-meta" class="prep-meta"></span>
       </div>
-      <span id="prep-coverage" class="prep-coverage"></span>
+      <div class="prep-head-actions">
+        <span id="prep-coverage" class="prep-coverage"></span>
+        <button id="prep-copy-report" type="button" class="prep-copy-btn">复制战报</button>
+      </div>
     </header>
-    <div id="prep-compare" class="prep-compare" hidden></div>
     <div id="prep-insights" class="prep-insights" hidden></div>
+    <div id="prep-compare" class="prep-compare" hidden></div>
     <div id="prep-teams" class="prep-teams"></div>
   </section>
 
@@ -275,11 +95,11 @@
         season_win_rate: null,
         season_total: null,
         perfect_power: has ? 3000 + score % 900 : null,
-        rank_desc: null,
+        rank_desc: has ? "S" : null,
         description: null,
         headshot_rate: has ? 0.42 + (score % 15) / 100 : null,
         kills_per_round: has ? Number((0.65 + (adpr - 68) / 120).toFixed(2)) : null,
-        first_kill_rate: null,
+        first_kill_rate: has ? 0.14 : null,
         we_avg: null,
         radar: has ? dims : {}
       };
@@ -386,15 +206,49 @@
       empty: null
     };
 
-    function apply(name) {
-      renderPrepPanel(FIXTURES[name]);
+    const expandedKeys = new Set();
+    const pinnedKeys = new Set();
+    let activeFixture = FIXTURES.full;
+
+    function renderCurrent() {
+      renderPrepPanel(activeFixture, {
+        expandedKeys,
+        pinnedKeys,
+        canPinPriority: true,
+        onToggleExpand(key, open) {
+          if (open) expandedKeys.add(key);
+          else expandedKeys.delete(key);
+        },
+        onTogglePriority(p) {
+          const k = prepPlayerKey(p);
+          if (pinnedKeys.has(k)) pinnedKeys.delete(k);
+          else pinnedKeys.add(k);
+          renderCurrent();
+        }
+      });
       const empty = document.querySelector("#empty-state");
-      if (empty) empty.hidden = Boolean(FIXTURES[name]);
+      if (empty) empty.hidden = Boolean(activeFixture);
+    }
+
+    function apply(name) {
+      activeFixture = FIXTURES[name];
+      renderCurrent();
     }
 
     document.querySelectorAll("[data-fixture]").forEach((button) => {
       button.addEventListener("click", () => apply(button.dataset.fixture));
     });
+    const copyBtn = document.querySelector("#prep-copy-report");
+    if (copyBtn) {
+      copyBtn.addEventListener("click", () => {
+        const text = buildPrepShareText(activeFixture);
+        if (text && navigator.clipboard && navigator.clipboard.writeText) {
+          void navigator.clipboard.writeText(text);
+        }
+        copyBtn.textContent = "已复制 ✓";
+        setTimeout(() => { copyBtn.textContent = "复制战报"; }, 1500);
+      });
+    }
 
     apply("full");
   </script>

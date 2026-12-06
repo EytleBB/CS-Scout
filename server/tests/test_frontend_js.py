@@ -920,9 +920,9 @@ if (switcher.children[0].attributes["aria-pressed"] !== "false" ||
     switcher.children[1].attributes["aria-pressed"] !== "true") {{
   throw new Error("button pressed state is inconsistent");
 }}
-if (scrub.value !== "0" || timeLabel.textContent !== "0.0 / 20.0s" ||
-    playPause.textContent !== "⏸" || draws[1][draws[1].length - 1] !== 0) {{
-  throw new Error("switching players did not restart playback from zero");
+if (scrub.value !== "750" || timeLabel.textContent !== "15.0 / 20.0s" ||
+    playPause.textContent !== "▶" || draws[1][draws[1].length - 1] !== 15) {{
+  throw new Error("switching players did not preserve playback timestamp and pause state");
 }}
 
 scrub.listeners.input({{ target: {{ value: "500" }} }});
@@ -959,6 +959,225 @@ if (!empty.hidden || switcher.hidden || toolbar.hidden) throw new Error("result 
     assert result.returncode == 0, result.stderr or result.stdout
 
 
+
+
+def test_prep_panel_offers_manual_map_only_for_ipc_pregame_without_map():
+    script = """
+const { renderPrepPanel } = require(__PREP_JS__);
+
+function element(overrides = {}) {
+  const node = {
+    hidden: false, textContent: "", value: "", disabled: false,
+    children: [], dataset: {}, listeners: {}, className: "", title: "",
+    attributes: {}, style: { setProperty(name, value) { this[name] = value; } },
+    replaceChildren(...nodes) { this.children = nodes; },
+    appendChild(node) { this.children.push(node); },
+    append(...nodes) { this.children.push(...nodes); },
+    prepend(node) { this.children.unshift(node); },
+    setAttribute(name, value) { this.attributes[name] = String(value); },
+    addEventListener(name, handler) { this.listeners[name] = handler; },
+    get childElementCount() { return this.children.length; },
+    getContext() {
+      return {
+        clearRect() {}, beginPath() {}, arc() {}, stroke() {},
+        moveTo() {}, lineTo() {}, closePath() {}, fill() {}
+      };
+    }
+  };
+  return Object.assign(node, overrides);
+}
+
+const elements = {
+  "#prep-panel": element({ hidden: true }),
+  "#prep-teams": element(),
+  "#prep-compare": element({ hidden: true }),
+  "#prep-insights": element({ hidden: true }),
+  "#prep-map": element(),
+  "#prep-meta": element(),
+  "#prep-coverage": element(),
+  "#prep-map-picker": element({ hidden: true }),
+  "#prep-map-select": element(),
+  "#prep-map-start": element({ disabled: true }),
+  "#empty-state": element({ hidden: false })
+};
+global.document = {
+  querySelector(selector) { return elements[selector] || null; },
+  querySelectorAll() { return []; },
+  createElement() { return element(); }
+};
+
+const team = {
+  side: 1, label: "ours", aggregates: {},
+  players: [{
+    nickname: "me", has_stats: false, score: null, adpr: null,
+    season_rating: null, perfect_power: null, map_win_rate: null,
+    map_total: null, map_sample_low: false, recent_results: [], radar: {},
+    party: null, party_size: 1
+  }]
+};
+renderPrepPanel({
+  available: true, map: "", team_source: "ipc_pregame",
+  stats_coverage: { with_stats: 0, total: 10 }, teams: [team]
+}, { mapOptions: ["de_dust2", "de_mirage"] });
+
+if (elements["#prep-map-picker"].hidden) throw new Error("map picker stayed hidden");
+if (elements["#prep-map-select"].children.length !== 3) {
+  throw new Error("expected placeholder + 2 map options");
+}
+if (elements["#prep-map-start"].disabled !== true) {
+  throw new Error("start button must stay disabled before a map is selected");
+}
+const buttonBox = elements["#prep-map-picker"].children.find(
+  (child) => child.id === "prep-map-buttons"
+);
+if (!buttonBox) throw new Error("quick map buttons were not created");
+if (buttonBox.children.length !== 2) {
+  throw new Error("expected one quick button per map");
+}
+if (buttonBox.children[0].dataset.prepMap !== "de_dust2" ||
+    buttonBox.children[1].dataset.prepMap !== "de_mirage") {
+  throw new Error("quick map buttons carry wrong map keys");
+}
+elements["#prep-map-select"].value = "de_dust2";
+elements["#prep-map-select"].listeners.change();
+if (elements["#prep-map-start"].disabled !== false) {
+  throw new Error("start button did not unlock after selection");
+}
+
+renderPrepPanel({
+  available: true, map: "de_dust2", team_source: "ipc_pregame",
+  stats_coverage: { with_stats: 0, total: 10 }, teams: [team]
+}, { mapOptions: ["de_dust2", "de_mirage"] });
+if (!elements["#prep-map-picker"].hidden) {
+  throw new Error("map picker must hide once the map is known");
+}
+
+renderPrepPanel({
+  available: true, map: "", team_source: "spectator",
+  stats_coverage: { with_stats: 0, total: 10 }, teams: [team]
+}, { mapOptions: ["de_dust2", "de_mirage"] });
+if (!elements["#prep-map-picker"].hidden) {
+  throw new Error("map picker must only appear for IPC pre-game matches");
+}
+"""
+    script = script.replace("__PREP_JS__", json.dumps(os.path.abspath(PREP_JS)))
+    result = subprocess.run(
+        [NODE, "-e", script],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_manual_map_button_posts_to_pregame_map_and_starts_analysis():
+    script = f"""
+global.document = {{
+  readyState: "loading",
+  addEventListener() {{}},
+  querySelector() {{ return null; }}
+}};
+const {{ handlePrepMapStart }} = require({json.dumps(os.path.abspath(APP_JS))});
+
+const select = {{ value: "de_dust2" }};
+const button = {{ disabled: false }};
+const status = {{ textContent: "" }};
+global.document = {{
+  body: {{ dataset: {{ localAnalysis: "true" }} }},
+  querySelector(selector) {{
+    if (selector === "#prep-map-select") return select;
+    if (selector === "#prep-map-start") return button;
+    if (selector === "#status") return status;
+    return null;
+  }},
+  querySelectorAll() {{ return []; }}
+}};
+
+const requests = [];
+global.fetch = async (url, options) => {{
+  requests.push([url, options]);
+  return {{
+    ok: true, status: 200,
+    async json() {{ return {{ accepted: true, map: "de_dust2", start: true }}; }}
+  }};
+}};
+
+(async () => {{
+  await handlePrepMapStart();
+  if (requests.length !== 1 || requests[0][0] !== "/api/pwa/pregame-map") {{
+    throw new Error(`unexpected requests: ${{JSON.stringify(requests)}}`);
+  }}
+  const body = JSON.parse(requests[0][1].body);
+  if (body.map !== "de_dust2" || body.start !== true) {{
+    throw new Error(`wrong pregame-map body: ${{requests[0][1].body}}`);
+  }}
+  if (!status.textContent.includes("开始分析") || button.disabled) {{
+    throw new Error("manual map action did not report progress/unlock");
+  }}
+}})().catch(error => {{ console.error(error); process.exitCode = 1; }});
+"""
+    result = subprocess.run(
+        [NODE, "-e", script],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_quick_map_button_applies_map_without_native_select():
+    script = f"""
+global.document = {{
+  readyState: "loading",
+  addEventListener() {{}},
+  querySelector() {{ return null; }}
+}};
+const {{ applyPrepMap }} = require({json.dumps(os.path.abspath(APP_JS))});
+
+const button = {{ disabled: false }};
+const status = {{ textContent: "" }};
+global.document = {{
+  querySelector(selector) {{
+    if (selector === "#prep-map-start") return button;
+    if (selector === "#status") return status;
+    return null;
+  }},
+  querySelectorAll() {{ return []; }}
+}};
+
+const requests = [];
+global.fetch = async (url, options) => {{
+  requests.push([url, options]);
+  return {{
+    ok: true, status: 200,
+    async json() {{ return {{ accepted: true, map: "de_mirage", start: true }}; }}
+  }};
+}};
+
+(async () => {{
+  await applyPrepMap("de_mirage");
+  if (requests.length !== 1 || requests[0][0] !== "/api/pwa/pregame-map") {{
+    throw new Error(`unexpected requests: ${{JSON.stringify(requests)}}`);
+  }}
+  const body = JSON.parse(requests[0][1].body);
+  if (body.map !== "de_mirage" || body.start !== true) {{
+    throw new Error(`wrong quick-map body: ${{requests[0][1].body}}`);
+  }}
+  if (!status.textContent.includes("开始分析") || button.disabled) {{
+    throw new Error("quick map action did not report progress/unlock");
+  }}
+}})().catch(error => {{ console.error(error); process.exitCode = 1; }});
+"""
+    result = subprocess.run(
+        [NODE, "-e", script],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
 
 
 def test_prep_panel_renders_both_teams_and_degrades_without_data():
@@ -1031,9 +1250,9 @@ renderPrepPanel({
 });
 
 if (elements["#prep-panel"].hidden) throw new Error("panel stayed hidden");
-if (elements["#prep-map"].textContent !== "de_dust2") throw new Error("map label missing");
-if (elements["#prep-meta"].textContent !== "日志实时") throw new Error("freshness missing");
-if (elements["#prep-coverage"].textContent !== "平台数据 3/4 人") throw new Error("coverage missing");
+if (elements["#prep-map"].textContent !== "Dust2 · 炙热沙城 II") throw new Error("map label missing");
+if (elements["#prep-meta"].textContent !== "") throw new Error("freshness should stay quiet when live");
+if (elements["#prep-coverage"].textContent !== "已获取 3/4 人资料") throw new Error("coverage missing");
 if (elements["#empty-state"].hidden !== true) throw new Error("empty state still visible");
 
 const teams = elements["#prep-teams"].children;
@@ -1044,18 +1263,20 @@ if (teams[0].dataset.label !== "ours" || teams[1].dataset.label !== "theirs") {
 
 const oursRow = teams[0].children[1].children[0];
 if (oursRow.dataset.hasStats !== "true") throw new Error("stats flag missing");
-const facts = oursRow.children[1].children[1].textContent;
-if (!facts.includes("2101") || !facts.includes("ADR 83")) throw new Error(`facts wrong: ${facts}`);
-const rates = oursRow.children[2].children;
+const oursBtn = oursRow.children[0];
+const facts = oursBtn.children[1].children[1].textContent;
+if (!facts.includes("2101 分") || !facts.includes("ADR 83")) throw new Error(`facts wrong: ${facts}`);
+const rates = oursBtn.children[2].children;
 if (!rates[0].textContent.includes("43%")) throw new Error(`map rate wrong: ${rates[0].textContent}`);
-if (rates[1].textContent !== "近 5 场 胜负胜") throw new Error(`form wrong: ${rates[1].textContent}`);
+const formText = rates[1].children.map((dot) => dot.textContent).join("");
+if (formText !== "胜负胜") throw new Error(`form wrong: ${formText}`);
 
-const mateBadge = teams[0].children[1].children[1].children[1].children[0].children[1];
-if (mateBadge.textContent !== "2 人") throw new Error(`party size missing: ${mateBadge.textContent}`);
+const mateBadge = teams[0].children[1].children[1].children[0].children[1].children[0].children[1];
+if (mateBadge.textContent !== "2人开黑") throw new Error(`party size missing: ${mateBadge.textContent}`);
 if (!mateBadge.className.includes("prep-party-1")) throw new Error("party colour missing");
 
 const solo = buildPrepRow({ nickname: "solo", has_stats: false, party: null, party_size: 1 });
-const soloBadge = solo.children[1].children[0].children[1];
+const soloBadge = solo.children[0].children[1].children[0].children[1];
 if (!soloBadge.hidden) throw new Error("solo player must not get a party badge");
 
 if (prepSideLabel({ side: 2, label: "unknown" }) !== "B 队") {
@@ -1070,7 +1291,7 @@ if (enemyRow.dataset.hasStats !== "false") throw new Error("missing stats flag o
 
 const compare = elements["#prep-compare"];
 if (compare.hidden) throw new Error("compare strip stayed hidden");
-if (compare.children.length !== 5) throw new Error(`expected 5 compare rows, got ${compare.children.length}`);
+if (compare.children.length !== 3) throw new Error(`expected 3 compare rows, got ${compare.children.length}`);
 const scoreRow = compare.children[0];
 if (scoreRow.children[0].textContent !== "均分") throw new Error("compare label missing");
 const track = scoreRow.children[1];
@@ -1082,12 +1303,11 @@ if (scoreRow.children[2].textContent !== "2101 : 1900") {
 
 const insights = elements["#prep-insights"];
 if (insights.hidden) throw new Error("insights stayed hidden");
-if (insights.children.length !== 4) throw new Error(`expected 4 insights, got ${insights.children.length}`);
+if (insights.children.length !== 3) throw new Error(`expected 3 insights, got ${insights.children.length}`);
 const insightText = insights.children.map((item) => item.textContent).join("\\n");
-if (!insightText.includes("对方开黑：enemy、enemy2（2 人）")) throw new Error(`party insight wrong: ${insightText}`);
-if (!insightText.includes("均分差 201")) throw new Error(`score insight wrong: ${insightText}`);
+if (!insightText.includes("对方开黑：enemy、enemy2（2人）")) throw new Error(`party insight wrong: ${insightText}`);
+if (!insightText.includes("均分对比：我方 2101 vs 对方 1900（+201）")) throw new Error(`score insight wrong: ${insightText}`);
 if (!insightText.includes("对方最高分：enemy2（1900）")) throw new Error(`top player insight wrong: ${insightText}`);
-if (!insightText.includes("对方 1 人无平台数据")) throw new Error(`coverage insight wrong: ${insightText}`);
 
 // Without a session the panel must not claim "对方" (D-2: never guess).
 renderPrepPanel({
@@ -1125,8 +1345,6 @@ if (!insights.hidden) throw new Error("insights did not hide without a match");
         check=False,
     )
     assert result.returncode == 0, result.stderr or result.stdout
-
-
 
 
 def test_prep_panel_renders_extended_metrics_and_integrates_with_view_switcher():
@@ -1235,19 +1453,19 @@ applyPrepPanel({
 });
 
 if (elements["#prep-panel"].hidden) throw new Error("prep panel must show before replays");
-if (elements["#prep-compare"].children.length !== 7) {
-  throw new Error(`expected 7 compare bars, got ${elements["#prep-compare"].children.length}`);
+if (elements["#prep-compare"].children.length !== 3) {
+  throw new Error(`expected 3 compare bars, got ${elements["#prep-compare"].children.length}`);
 }
-const row = elements["#prep-teams"].children[0].children[1].children[0];
-const steamText = row.children[1].children[0].children[2].textContent;
-if (steamText !== "76561198348200662") throw new Error(`steam id missing: ${steamText}`);
-const facts = row.children[1].children[1].textContent;
-if (!facts.includes("近R 1.15") || !facts.includes("赛R 1.09") ||
-    !facts.includes("KPR 0.81") || !facts.includes("爆头 53%")) {
-  throw new Error(`extended facts missing: ${facts}`);
+const rowCard = elements["#prep-teams"].children[0].children[1].children[0];
+const rowBtn = rowCard.children[0];
+const facts = rowBtn.children[1].children[1].textContent;
+if (!facts.includes("2100 分") || !facts.includes("R 1.15") || !facts.includes("ADR 85")) {
+  throw new Error(`main row metrics missing: ${facts}`);
 }
-const recentLine = row.children[2].children[1].textContent;
-if (recentLine !== "近 5 场 胜负胜 · 67%") throw new Error(`recent rate missing: ${recentLine}`);
+const detailDrawer = rowCard.children[1];
+if (!detailDrawer.hidden) throw new Error("detail drawer should start collapsed");
+const formDots = rowBtn.children[2].children[1].children.map((dot) => dot.textContent).join("");
+if (formDots !== "胜负胜") throw new Error(`recent form dots wrong: ${formDots}`);
 
 // Now replay views arrive: "赛前情报" must appear first in #view-switcher and stay active.
 const pistolPanel = element("pistol");
@@ -1502,16 +1720,16 @@ global.fetch = async (url, options = {}) => {
     ]
   });
 
-  if (elements["#prep-meta"].textContent !== "5E 实时") {
+  if (elements["#prep-meta"].textContent !== "") {
     throw new Error(`wrong 5E meta label: ${elements["#prep-meta"].textContent}`);
   }
-  const facts = elements["#prep-teams"].children[0].children[1].children[0].children[1].children[1].textContent;
-  if (!facts.includes("K/D 1.28") || !facts.includes("RWS 10.90") || !facts.includes("近R 1.12")) {
+  const facts = elements["#prep-teams"].children[0].children[1].children[0].children[0].children[1].children[1].textContent;
+  if (!facts.includes("1850 分") || !facts.includes("R 1.12") || !facts.includes("ADR 82")) {
     throw new Error(`missing 5E stats in facts: ${facts}`);
   }
   const compareLabels = elements["#prep-compare"].children.map(item => item.children[0].textContent);
-  if (!compareLabels.includes("K/D") || !compareLabels.includes("RWS")) {
-    throw new Error(`missing K/D or RWS compare bars: ${compareLabels.join(",")}`);
+  if (!compareLabels.includes("均分") || !compareLabels.includes("ADR") || !compareLabels.includes("本图胜率")) {
+    throw new Error(`missing expected compare bars: ${compareLabels.join(",")}`);
   }
 
   const pistolPanel = el("pistol", { hidden: true });
@@ -1608,8 +1826,8 @@ if (group.dataset.label !== "unassigned") throw new Error("wrong unassigned labe
 if (!group.children[0].children[0].textContent.includes("10 人")) {
   throw new Error(`unexpected header: ${group.children[0].children[0].textContent}`);
 }
-const firstRowFacts = group.children[1].children[0].children[1].children[1].textContent;
-if (!firstRowFacts.includes("K/D 1.32") || !firstRowFacts.includes("近R 1.15")) {
+const firstRowFacts = group.children[1].children[0].children[0].children[1].children[1].textContent;
+if (!firstRowFacts.includes("2100 分") || !firstRowFacts.includes("R 1.15")) {
   throw new Error(`missing stats on unassigned row: ${firstRowFacts}`);
 }
 if (!elements["#prep-compare"].hidden) throw new Error("compare should stay hidden before team split");
@@ -1728,5 +1946,312 @@ global.fetch = async (url, options = {{}}) => {{
         text=True,
         timeout=15,
         check=False,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_replay_grenade_filter_empty_hint_and_legend_controls():
+    script = f"""
+global.Image = class FakeImage {{
+  constructor() {{ this.complete = true; this.naturalWidth = 100; this.naturalHeight = 100; }}
+  set src(v) {{ this._src = v; }}
+}};
+const {{ ReplayPlayer }} = require({json.dumps(os.path.abspath(REPLAY_JS))});
+const drawnTexts = [];
+const ctx = {{
+  clearRect() {{}}, fillRect() {{}}, drawImage() {{}}, save() {{}}, restore() {{}},
+  beginPath() {{}}, moveTo() {{}}, lineTo() {{}}, stroke() {{}}, arc() {{}}, fill() {{}},
+  rect() {{}}, closePath() {{}}, translate() {{}}, rotate() {{}},
+  measureText(text) {{ return {{ width: text.length * 10 }}; }},
+  fillText(text) {{ drawnTexts.push(text); }}
+}};
+const canvas = {{ width: 400, height: 400, getContext() {{ return ctx; }} }};
+const rounds = [
+  {{
+    side: "CT", rtype: "Buy", round_id: 1, playerKey: "p1",
+    path: [[0, 0, 0], [5, 10, 10]],
+    grenades: [
+      {{ type: "smoke", throw_t: 1, land_t: 3, expire_t: 10, arc: [[1, 0, 0], [3, 5, 5]], land: [5, 5] }},
+      {{ type: "flash", throw_t: 1, land_t: 3, expire_t: 3.5, arc: [[1, 0, 0], [3, 5, 5]], land: [5, 5] }}
+    ]
+  }},
+  {{
+    side: "CT", rtype: "Buy", round_id: 2, playerKey: "p2",
+    path: [[0, 20, 20], [5, 30, 30]], grenades: []
+  }}
+];
+const player = new ReplayPlayer(canvas, {{
+  radar: "/maps/de_mirage/radar.png",
+  transform: {{ pos_x: 0, pos_y: 100, scale: 1 }},
+  rounds,
+  side: "CT",
+  rtype: "Buy"
+}});
+player.imgReady = true;
+
+// Grenade filter: utility keeps smoke, skips flash; none skips all.
+let drawnGrenades = [];
+const origDrawNade = player._drawGrenade.bind(player);
+player._drawGrenade = (g, t) => {{ drawnGrenades.push(g.type); origDrawNade(g, t); }};
+player.setGrenadeFilter("utility");
+if (player.grenadeFilter !== "utility") throw new Error("grenade filter did not update");
+
+// Empty-side hint on T (no T rounds)
+player.setFilter("T", "Buy");
+player.drawAt(2);
+if (!drawnTexts.some(t => t.includes("当前阵营（T）暂无常规局数据"))) {{
+  throw new Error(`missing empty-side hint: ${{JSON.stringify(drawnTexts)}}`);
+}}
+
+// Solo & hide all hint
+player.setFilter("CT", "Buy");
+player.setSoloPlayer("p1");
+if (player._rounds().length !== 1 || player._rounds()[0].playerKey !== "p1") {{
+  throw new Error("solo player filter failed");
+}}
+player.setSoloPlayer("p1");
+if (player._rounds().length !== 2) throw new Error("second solo call did not restore all");
+player.setPlayerVisible("p1", false);
+player.setPlayerVisible("p2", false);
+player.drawAt(2);
+if (!drawnTexts.some(t => t.includes("已隐藏全部玩家"))) {{
+  throw new Error(`missing all-hidden hint: ${{JSON.stringify(drawnTexts)}}`);
+}}
+"""
+    result = subprocess.run(
+        [NODE, "-e", script], capture_output=True, text=True, timeout=15, check=False
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+def test_global_shortcuts_and_manual_bulk_paste():
+    script = f"""
+const {{
+  registerReplayView, wireControls, handleGlobalKeydown, handleManualPaste
+}} = require({json.dumps(os.path.abspath(APP_JS))});
+
+function el(id = "", overrides = {{}}) {{
+  const classes = new Set();
+  return Object.assign({{
+    id, hidden: false, value: "", textContent: "", disabled: false, readOnly: false,
+    children: [], dataset: {{}}, attributes: {{}}, listeners: {{}},
+    style: {{ setProperty(n, v) {{ this[n] = v; }} }},
+    classList: {{
+      toggle(n, en) {{ if (en) classes.add(n); else classes.delete(n); }},
+      contains(n) {{ return classes.has(n); }}
+    }},
+    setAttribute(n, v) {{ this.attributes[n] = String(v); }},
+    addEventListener(n, h) {{ this.listeners[n] = h; }},
+    appendChild(c) {{ this.children.push(c); }},
+    click() {{ if (this.listeners.click) this.listeners.click(); }}
+  }}, overrides);
+}}
+
+const elements = {{
+  "#view-switcher": el("view-switcher"),
+  "#view-toolbar": el("view-toolbar"),
+  "#empty-state": el("empty-state"),
+  "#global-controls": el("global-controls", {{ hidden: true }}),
+  "#scrub": el("scrub", {{ value: "0" }}),
+  "#timelbl": el("timelbl"),
+  "#playpause": el("playpause"),
+  "#side-ct": el("side-ct"),
+  "#side-t": el("side-t"),
+  "#u0": el("u0"), "#u1": el("u1"), "#u2": el("u2"), "#u3": el("u3"), "#u4": el("u4")
+}};
+global.document = {{
+  activeElement: null,
+  body: {{ dataset: {{ localAnalysis: "true" }} }},
+  querySelector(sel) {{ return elements[sel] || null; }},
+  querySelectorAll() {{ return []; }},
+  addEventListener() {{}},
+  createElement() {{ return el(); }}
+}};
+
+const sides = [];
+const draws = [];
+const fakePlayer = {{
+  setFilter(s) {{ sides.push(s); }},
+  drawAt(t) {{ draws.push(t); }}
+}};
+const fakePlayer2 = {{
+  setFilter(s) {{ sides.push(s); }},
+  drawAt(t) {{ draws.push(t); }}
+}};
+
+wireControls();
+registerReplayView("buy-all", "常规局（全员）", el("buy-all"), fakePlayer, "#5d86ff");
+registerReplayView("pistol", "手枪局（全员）", el("pistol"), fakePlayer2, "#5d86ff");
+
+if (elements["#global-controls"].hidden) {{
+  throw new Error("global controls stayed hidden when replay view became active");
+}}
+
+// Space pauses playback
+let prevented = false;
+handleGlobalKeydown({{ key: " ", target: {{ tagName: "BODY" }}, preventDefault() {{ prevented = true; }} }});
+if (!prevented || elements["#playpause"].textContent !== "▶") {{
+  throw new Error("Space shortcut did not toggle pause");
+}}
+
+// ArrowRight steps +1s
+handleGlobalKeydown({{ key: "ArrowRight", target: {{ tagName: "BODY" }}, preventDefault() {{}} }});
+if (elements["#timelbl"].textContent !== "1.0 / 20.0s") {{
+  throw new Error(`ArrowRight did not advance 1s: ${{elements["#timelbl"].textContent}}`);
+}}
+
+// 't' switches to T side
+handleGlobalKeydown({{ key: "t", target: {{ tagName: "BODY" }} }});
+if (!elements["#side-t"].classList.contains("active") ||
+    elements["#side-t"].attributes["aria-pressed"] !== "true") {{
+  throw new Error("T shortcut did not switch side");
+}}
+
+// '2' switches to second view
+handleGlobalKeydown({{ key: "2", target: {{ tagName: "BODY" }} }});
+if (!elements["#view-switcher"].children[1].classList.contains("active")) {{
+  throw new Error("Number 2 shortcut did not switch to second view");
+}}
+
+// Ignored inside INPUT
+handleGlobalKeydown({{ key: "c", target: {{ tagName: "INPUT" }} }});
+if (!elements["#side-t"].classList.contains("active")) throw new Error("Shortcut fired inside INPUT");
+
+// Multi-line paste populates u0..u2 in manual mode
+for (const key of ["#u0", "#u1", "#u2", "#u3", "#u4"]) elements[key].readOnly = false;
+let pastePrevented = false;
+const ok = handleManualPaste({{
+  clipboardData: {{ getData() {{ return "Alice\\nBob, Carol"; }} }},
+  preventDefault() {{ pastePrevented = true; }}
+}}, 0);
+if (!ok || !pastePrevented || elements["#u0"].value !== "Alice" ||
+    elements["#u1"].value !== "Bob" || elements["#u2"].value !== "Carol") {{
+  throw new Error("bulk paste failed");
+}}
+"""
+    result = subprocess.run(
+        [NODE, "-e", script], capture_output=True, text=True, timeout=15, check=False
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+def test_progress_players_retry_payload_prefs_and_prep_share():
+    script = f"""
+const storage = new Map();
+global.localStorage = {{
+  getItem(k) {{ return storage.has(k) ? storage.get(k) : null; }},
+  setItem(k, v) {{ storage.set(k, v); }}
+}};
+const prepMod = require(__PREP_JS__);
+Object.assign(global, prepMod);
+const {{
+  renderAnalysisProgress, renderFailures, buildRetryFailedPayload,
+  wireControls, setAnalysisMode, savePrefs, loadPrefs, friendlyStatusMessage
+}} = require(__APP_JS__);
+
+function el(id = "", overrides = {{}}) {{
+  const classes = new Set();
+  return Object.assign({{
+    id, hidden: false, open: false, value: "", textContent: "", disabled: false,
+    children: [], dataset: {{}}, attributes: {{}}, listeners: {{}}, style: {{}},
+    classList: {{
+      toggle(n, en) {{ if (en) classes.add(n); else classes.delete(n); }},
+      contains(n) {{ return classes.has(n); }}
+    }},
+    setAttribute(n, v) {{ this.attributes[n] = String(v); }},
+    addEventListener(n, h) {{ this.listeners[n] = h; }},
+    append(...nodes) {{ for (const c of nodes) this.children.push(c); }},
+    appendChild(c) {{ this.children.push(c); }},
+    replaceChildren(...nodes) {{ this.children = nodes; }},
+    getContext() {{ return null; }},
+    get childElementCount() {{ return this.children.length; }}
+  }}, overrides);
+}}
+
+const elements = {{
+  "#progress-panel": el("progress-panel"),
+  "#progress-toggle": el("progress-toggle"),
+  "#progress-track": el("progress-track"),
+  "#progress-fill": el("progress-fill"),
+  "#progress-count": el("progress-count"),
+  "#progress-players": el("progress-players", {{ hidden: true }}),
+  "#status": el("status"),
+  "#failure-details": el("failure-details", {{ hidden: true }}),
+  "#failure-summary": el("failure-summary"),
+  "#retry-failed": el("retry-failed", {{ hidden: true }}),
+  "#failed": el("failed"),
+  "#map": el("map", {{ value: "de_mirage" }}),
+  "#depth": el("depth", {{ value: "4" }}),
+}};
+global.document = {{
+  activeElement: null,
+  body: {{ dataset: {{ localAnalysis: "true" }} }},
+  querySelector(sel) {{ return elements[sel] || null; }},
+  querySelectorAll() {{ return []; }},
+  createElement(tag) {{ return el(tag); }},
+  addEventListener() {{}}
+}};
+
+wireControls();
+setAnalysisMode("fast", {{ persist: true }});
+if (loadPrefs().analysisMode !== "fast") throw new Error("prefs did not persist analysisMode");
+
+if (!friendlyStatusMessage("正在等待自动侦察端口").includes("等待连接")) {{
+  throw new Error("friendlyStatusMessage did not soften technical jargon");
+}}
+if (!friendlyStatusMessage("新版日志 W1/L1 错误").includes("W1/L1")) {{
+  throw new Error("friendlyStatusMessage stripped W1/L1 diagnostic");
+}}
+
+renderAnalysisProgress({{
+  status: "running", total_players: 2, map: "de_mirage",
+  progress: [
+    {{ id: "P1", step: 6, msg: "完成", updated_at: 1 }},
+    {{ id: "P2", step: 3, msg: "下载 1/2", updated_at: 2 }}
+  ],
+  results: [{{ username: "P1", domain: "d1" }}],
+  failed: [{{ username: "P2", reason: "未找到" }}]
+}}, true);
+if (!elements["#status"].textContent.includes("已完成 1/2")) {{
+  throw new Error(`partial-ready status missing: ${{elements["#status"].textContent}}`);
+}}
+elements["#progress-toggle"].listeners.click();
+if (elements["#progress-players"].hidden || elements["#progress-players"].children.length !== 2) {{
+  throw new Error("progress player expansion failed");
+}}
+
+// Failures & retry payload
+const retry = buildRetryFailedPayload();
+if (!retry || JSON.stringify(retry.usernames) !== '["P2"]') {{
+  throw new Error(`wrong retry payload: ${{JSON.stringify(retry)}}`);
+}}
+
+// Prep expand survival + share brief
+const expanded = new Set();
+const prepData = {{
+  available: true, map: "de_mirage", fresh: true,
+  teams: [
+    {{ side: 1, label: "ours", aggregates: {{ avg_score: 2000 }}, players: [] }},
+    {{
+      side: 2, label: "theirs", aggregates: {{ avg_score: 2100 }},
+      players: [{{
+        steam_id: "76561198000000009", nickname: "AWPer", has_stats: true,
+        score: 2300, recent_rating: 1.25, map_win_rate: 0.65, map_total: 10,
+        recent_results: ["win", "win"], party: 1, party_size: 2,
+        radar: {{ fire_power: {{ score: 80 }}, marksmanship: {{ score: 82 }}, sniper: {{ score: 88 }} }}
+      }}]
+    }}
+  ]
+}};
+const share = prepMod.buildPrepShareText(prepData);
+if (!share.includes("Mirage · 荒漠迷城") || !share.includes("AWPer") || !share.includes("狙击手")) {{
+  throw new Error(`share text incomplete: ${{share}}`);
+}}
+"""
+    script = (
+        script
+        .replace("__PREP_JS__", json.dumps(os.path.abspath(PREP_JS)))
+        .replace("__APP_JS__", json.dumps(os.path.abspath(APP_JS)))
+    )
+    result = subprocess.run(
+        [NODE, "-e", script], capture_output=True, text=True, timeout=15, check=False
     )
     assert result.returncode == 0, result.stderr or result.stdout

@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param()
 
 Set-StrictMode -Version Latest
@@ -117,11 +117,13 @@ function Assert-Package([string]$Root) {
     }
 
     $runtimeAssets = @(
+        "VERSION",
         "server\requirements-runtime.txt",
         "server\templates\index.html",
         "server\static\app.js",
         "server\static\prep.js",
-        "server\static\replay.js"
+        "server\static\replay.js",
+        "server\static\style.css"
     )
     foreach ($relativePath in $runtimeAssets) {
         Assert-NonEmptyFile (Join-Path $Root $relativePath) $relativePath
@@ -497,33 +499,48 @@ try {
             throw
         }
     }
-    Write-Host "Virtual environment: $($venvInfo.Bits)-bit Python $($venvInfo.Version)"
+    Write-Host "虚拟环境就绪: $($venvInfo.Bits)-bit Python $($venvInfo.Version)"
 
-    Write-Step "Installing pinned runtime dependencies"
+    function Invoke-PipInstall([string]$VenvPython, [string[]]$PipArgs, [string]$StepLabel) {
+        $customIndex = $env:CS_SCOUT_PIP_INDEX_URL
+        if (-not [string]::IsNullOrWhiteSpace($customIndex)) {
+            & $VenvPython -m pip install --index-url $customIndex @PipArgs
+            Assert-LastExitCode $StepLabel
+            return
+        }
+        $tsinghuaIndex = "https://pypi.tuna.tsinghua.edu.cn/simple"
+        & $VenvPython -m pip install --index-url $tsinghuaIndex @PipArgs
+        if ($LASTEXITCODE -eq 0) {
+            return
+        }
+        Write-Host "镜像源下载失败，正在自动切换官方 PyPI 源重试..." -ForegroundColor Yellow
+        & $VenvPython -m pip install --index-url "https://pypi.org/simple" @PipArgs
+        Assert-LastExitCode $StepLabel
+    }
+
+    Write-Step "正在安装运行依赖（首次可能需要 2-4 分钟）"
     $env:PIP_DISABLE_PIP_VERSION_CHECK = "1"
     # Keep pip output valid even when the extraction path contains characters
     # outside the active Windows console code page.
     $env:PYTHONUTF8 = "1"
     $env:PYTHONIOENCODING = "utf-8"
     $env:PIP_PROGRESS_BAR = "off"
-    & $venvPython -m pip install --upgrade pip
-    Assert-LastExitCode "Updating pip"
-    & $venvPython -m pip install --requirement (Join-Path $projectRoot "server\requirements-runtime.txt")
-    Assert-LastExitCode "Installing dependencies"
-    & $venvPython -m pip install --requirement (Join-Path $projectRoot "perfectworld_experiment\requirements.txt")
-    Assert-LastExitCode "Installing Perfect World dependencies"
+    Invoke-PipInstall $venvPython @("--upgrade", "pip") "升级 pip"
+    Invoke-PipInstall $venvPython @("--requirement", (Join-Path $projectRoot "server\requirements-runtime.txt")) "安装基础依赖"
+    Invoke-PipInstall $venvPython @("--requirement", (Join-Path $projectRoot "perfectworld_experiment\requirements.txt")) "安装完美平台依赖"
 
-    Write-Step "Checking the installation"
+    Write-Step "正在校验安装完整性"
     & $venvPython -m pip check
     Assert-LastExitCode "Checking installed dependencies"
     & $venvPython -c "import sys; sys.path.insert(0, sys.argv[1]); sys.path.insert(0, sys.argv[2]); import cryptography, flask, requests, pandas, numpy, demoparser2, websocket, fivee_monitor, fivee_prep, web_server, perfectworld_experiment.web_server, perfectworld_experiment.ipc_cache, perfectworld_experiment.pwa_auth, perfectworld_experiment.pwa_web_api, perfectworld_experiment.watch_stage; print('Runtime imports: OK')" $projectRoot (Join-Path $projectRoot "server")
     Assert-LastExitCode "Importing runtime packages"
 
-    Write-Host "`nInstallation is ready." -ForegroundColor Green
-    Write-Host "Double-click windows\Start-CS-Scout.cmd to start CS-Scout."
+    Write-Host "`n安装完成！" -ForegroundColor Green
+    Write-Host "请双击 windows\Start-CS-Scout.cmd 启动 CS-Scout。"
     exit 0
 }
 catch {
-    Write-Host "`nERROR: $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host "`n安装出错: $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host "如为网络超时，可检查代理后重新双击 Install-CS-Scout.cmd（已安装内容会自动跳过）。" -ForegroundColor Yellow
     exit 1
 }

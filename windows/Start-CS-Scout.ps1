@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param()
 
 Set-StrictMode -Version Latest
@@ -240,10 +240,10 @@ try {
     $stateDrive = Get-PSDrive -Name $stateItem.PSDrive.Name
     $freeGB = [math]::Round($stateDrive.Free / 1GB, 1)
     if ($freeGB -lt 9) {
-        throw "Only $freeGB GB is free on the local data drive. Free at least 9 GB before starting CS-Scout."
+        throw "本机可用磁盘空间仅剩 $freeGB GB，请至少清理出 9 GB 后再启动 CS-Scout。"
     }
     if ($freeGB -lt 16) {
-        Write-Warning "Only $freeGB GB is free. Start with Normal mode and 1-2 Demos, or free more disk space before a larger analysis."
+        Write-Warning "当前磁盘仅剩 $freeGB GB，建议先用普通模式或减少每人分析场数，或清理旧缓存。"
     }
     $startupInfoPath = Join-Path $localState (
         "startup-" + [System.Guid]::NewGuid().ToString("N") + ".json"
@@ -253,8 +253,8 @@ try {
         throw "Refusing to reuse an existing local startup-information file."
     }
 
-    Write-Host "CS-Scout is starting on this computer only..." -ForegroundColor Cyan
-    Write-Host "Data: $localState"
+    Write-Host "正在启动 CS-Scout（仅本机可访问）..." -ForegroundColor Cyan
+    Write-Host "数据目录: $localState"
 
     $fiveeCdpPort = "9222"
     $parsedFiveeCdpPort = 0
@@ -405,11 +405,11 @@ try {
         Start-Process "$baseUri/"
     }
     catch {
-        Write-Warning "Could not open the browser automatically. Open $baseUri manually."
+        Write-Warning "未能自动打开浏览器，请手动复制上方 Address 地址到浏览器打开: $baseUri"
     }
 
-    Write-Host "`nCS-Scout is running." -ForegroundColor Green
-    Write-Host "Keep this window open. Press Ctrl+C only when no analysis is running."
+    Write-Host "`nCS-Scout 已就绪并正在运行。" -ForegroundColor Green
+    Write-Host "使用期间请保持此窗口开启（也可在网页「设置」中点击安全退出）。"
     while (-not $serverProcess.HasExited) {
         Start-Sleep -Seconds 1
     }

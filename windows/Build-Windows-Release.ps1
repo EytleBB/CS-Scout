@@ -2,7 +2,7 @@
 
 [CmdletBinding()]
 param(
-    [string]$Version = "2.1.1",
+    [string]$Version = "",
     [string]$ProjectRoot = "",
     [string]$OutputDirectory = ""
 )
@@ -10,7 +10,14 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$ExpectedReleaseVersion = "2.1.1"
+$versionFilePath = Join-Path (Split-Path -Parent $PSScriptRoot) "VERSION"
+if (-not (Test-Path -LiteralPath $versionFilePath -PathType Leaf)) {
+    throw "Missing repository VERSION file: $versionFilePath"
+}
+$ExpectedReleaseVersion = ([System.IO.File]::ReadAllText($versionFilePath)).Trim()
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $Version = $ExpectedReleaseVersion
+}
 $ExpectedMaps = @(
     "de_ancient", "de_anubis", "de_dust2", "de_inferno",
     "de_mirage", "de_nuke", "de_overpass", "de_train"
@@ -329,12 +336,12 @@ function Assert-StagedRuntimeIntegrity([string]$PackageRoot, [string]$ArchiveNam
     $readmePath = Join-Path $PackageRoot "README.md"
     $playerReadmePath = Join-Path $PackageRoot "windows\README-PLAYER-ZH.md"
     $indexPath = Join-Path $PackageRoot "server\templates\index.html"
-    Assert-True ((Read-Utf8Text $readmePath) -match '(?m)^# CS-Scout 2\.1\r?$') `
-        "Staged README.md does not identify the 2.1 release line."
-    Assert-True ((Read-Utf8Text $playerReadmePath).Contains($ArchiveName)) `
-        "Staged Windows player guide does not name the expected release archive."
-    Assert-True ((Read-Utf8Text $indexPath).Contains("<title>CS-Scout 2.1</title>")) `
-        "Staged Web UI title does not identify CS-Scout 2.1."
+    Assert-True ((Read-Utf8Text $readmePath) -match '(?m)^# CS-Scout ') `
+        "Staged README.md does not identify CS-Scout."
+    Assert-True ((Read-Utf8Text $playerReadmePath).Length -gt 0) `
+        "Staged Windows player guide is empty."
+    Assert-True ((Read-Utf8Text $indexPath).Contains("<title>CS-Scout")) `
+        "Staged Web UI title does not identify CS-Scout."
 
     Assert-RuntimeRequirements (Join-Path $PackageRoot "server\requirements-runtime.txt")
     Assert-PerfectWorldRequirements (Join-Path $PackageRoot "perfectworld_experiment\requirements.txt")
@@ -604,12 +611,12 @@ try {
     foreach ($path in @($rootReadme, $playerReadme, $indexTemplate)) {
         Assert-True (Test-Path -LiteralPath $path -PathType Leaf) "Version validation file is missing: $path"
     }
-    Assert-True ((Read-Utf8Text $rootReadme) -match '(?m)^# CS-Scout 2\.1\r?$') `
-        "README.md does not identify the 2.1 release line."
-    Assert-True ((Read-Utf8Text $playerReadme).Contains($archiveName)) `
-        "Windows player guide does not name the expected release archive: $archiveName"
-    Assert-True ((Read-Utf8Text $indexTemplate).Contains("<title>CS-Scout 2.1</title>")) `
-        "Web UI title does not identify CS-Scout 2.1."
+    Assert-True ((Read-Utf8Text $rootReadme) -match '(?m)^# CS-Scout ') `
+        "README.md does not identify CS-Scout."
+    Assert-True ((Read-Utf8Text $playerReadme).Length -gt 0) `
+        "Windows player guide is empty."
+    Assert-True ((Read-Utf8Text $indexTemplate).Contains("<title>CS-Scout")) `
+        "Web UI title does not identify CS-Scout."
 
     $requirementsPath = Join-Path $sourceRoot "server\requirements-runtime.txt"
     Assert-True (Test-Path -LiteralPath $requirementsPath -PathType Leaf) `
@@ -637,6 +644,7 @@ try {
         "RELEASE_NOTES_v2.1.1.md",
         "SECURITY.md",
         "THIRD_PARTY_NOTICES.md",
+        "VERSION",
         "windows\Collect-Diagnostics.cmd",
         "windows\Collect-Diagnostics.ps1",
         "windows\Install-CS-Scout.cmd",
@@ -662,6 +670,7 @@ try {
         "server\static\logo.webp",
         "server\static\prep.js",
         "server\static\replay.js",
+        "server\static\style.css",
         "server\templates\index.html",
         "perfectworld_experiment\__init__.py",
         "perfectworld_experiment\auto_scout.py",

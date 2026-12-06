@@ -125,11 +125,13 @@ foreach ($fileName in $runtimePython) {
 }
 
 foreach ($relativePath in @(
+    "VERSION",
     "server\requirements-runtime.txt",
     "server\templates\index.html",
     "server\static\app.js",
     "server\static\prep.js",
-    "server\static\replay.js"
+    "server\static\replay.js",
+    "server\static\style.css"
 )) {
     Assert-NonEmptyFile (Join-Path $root $relativePath) $relativePath
 }
@@ -195,11 +197,13 @@ foreach ($fileName in $runtimePython) {
     Assert-True ($installScript -match [regex]::Escape($fileName)) "Installer does not validate runtime Python file: $fileName"
 }
 foreach ($relativePath in @(
+    "VERSION",
     "server\requirements-runtime.txt",
     "server\templates\index.html",
     "server\static\app.js",
     "server\static\prep.js",
     "server\static\replay.js",
+    "server\static\style.css",
     "server\static\logo.webp"
 )) {
     Assert-True ($installScript -match [regex]::Escape($relativePath)) "Installer does not validate runtime asset: $relativePath"

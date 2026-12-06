@@ -2,6 +2,13 @@
 
 const $ = selector => document.querySelector(selector);
 const PLAYER_COLORS = ["#ef6aa8", "#55c8ff", "#ffd166", "#63d297", "#b59cff"];
+const PREFS_STORAGE_KEY = "cs_scout_prefs_v1";
+const GRENADE_FILTER_MODES = ["all", "utility", "none"];
+const GRENADE_FILTER_LABELS = {
+  all: "道具：全部",
+  utility: "道具：仅烟火",
+  none: "道具：隐藏"
+};
 
 let players = new Map();
 let loadingDomains = new Set();
@@ -13,10 +20,22 @@ let replayViews = new Map();
 let activeViewKey = null;
 let pistolRounds = [];
 let pistolPlayer = null;
+let buyAllRounds = [];
+let buyAllPlayer = null;
 let nextColor = 0;
 let currentSide = "CT";
+let grenadeFilterMode = "all";
 let serverFailures = [];
 let uiFailures = new Map();
+let latestProgressList = [];
+let latestTotalPlayers = 0;
+let latestResultsList = [];
+let latestFailedList = [];
+let lastPrepData = null;
+let lastPrepRenderSignature = "";
+let prepExpandedKeys = new Set();
+let pinnedPriorityKeys = new Set();
+let progressPlayersExpanded = false;
 let pollTimer = null;
 let pollEpoch = 0;
 let analysisMode = "normal";
@@ -25,7 +44,7 @@ let scoutModeByPlatform = { "5e": "auto", perfectworld: "auto" };
 let availableMapNames = [];
 let pwaCanAnalyze = false;
 let pwaSignerReady = false;
-let pwaSignerMessage = "正在检测组件…";
+let pwaSignerMessage = "正在检测完美平台…";
 let pwaAutoAnalyze = false;
 let pwaAutoAnalyzeSynced = false;
 let pwaVerifyOnly = false;
@@ -39,7 +58,11 @@ let fiveEManualFallback = false;
 let fiveENeedsMap = false;
 let fiveENeedsExecutable = false;
 let fiveEExecutableMessage = "未找到 5E 客户端";
-let fiveEUseAnalysisStatus = false;
+let fiveEConnectionCode = "";
+let fiveEMapFromServer = "";
+let soundAlertEnabled = true;
+let shutdownConfirmTimer = null;
+let lastRunContext = { platform: "5e", map: "", mode: "normal", max_demos: 6 };
 let manualUsernames = {
   "5e": ["", "", "", "", ""],
   perfectworld: ["", "", "", "", ""]
@@ -52,8 +75,7 @@ let fiveEModeSyncPending = null;
 let fiveEConfigVersion = 0;
 let publicMonitoringEnabled = false;
 // The app keeps this only in page memory and never writes it to browser
-// storage. Browser extensions and password managers still apply their own
-// form-handling policies.
+// storage.
 let accessKey = "";
 
 const PLAYBACK_SPEEDS = [1, 2, 4];
@@ -62,6 +84,51 @@ const clock = { elapsed: 0, playing: true, speed: 2, last: null, raf: null };
 function localAnalysisEnabled() {
   return Boolean(document.body && document.body.dataset &&
     document.body.dataset.localAnalysis === "true");
+}
+
+function debugToolsEnabled() {
+  try {
+    if (typeof window !== "undefined" && window.location && window.location.search) {
+      return new URLSearchParams(window.location.search).get("debug") === "1";
+    }
+  } catch (_error) {
+    // Ignore malformed search strings.
+  }
+  return false;
+}
+
+function loadPrefs() {
+  try {
+    if (typeof localStorage === "undefined" || !localStorage) return {};
+    const raw = localStorage.getItem(PREFS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch (_error) {
+    return {};
+  }
+}
+
+function savePrefs(patch = {}) {
+  try {
+    if (typeof localStorage === "undefined" || !localStorage) return;
+    const current = loadPrefs();
+    const depthEl = $("#depth");
+    const depthVal = depthEl ? Number(depthEl.value) : null;
+    const next = {
+      ...current,
+      platform: activePlatform,
+      scoutModeByPlatform: { ...scoutModeByPlatform },
+      analysisMode,
+      playbackSpeed: clock.speed,
+      soundAlert: soundAlertEnabled,
+      ...(Number.isFinite(depthVal) && depthVal >= 1 && depthVal <= 10 ? { maxDemos: depthVal } : {}),
+      ...patch
+    };
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(next));
+  } catch (_error) {
+    // Ignore storage quota or disabled storage errors.
+  }
 }
 
 function currentScoutMode() {
@@ -92,7 +159,30 @@ function playbackElapsedDelta(realSeconds, speed = clock.speed) {
   return seconds * rate * playbackSeconds() / windowSeconds();
 }
 
-function setPlaybackSpeed(speed) {
+function activeReplayView() {
+  const view = replayViews.get(activeViewKey);
+  return view && view.player ? view : null;
+}
+
+function updateGlobalControlsVisibility() {
+  const controls = $("#global-controls");
+  if (!controls) return;
+  controls.hidden = !Boolean(activeReplayView());
+}
+
+function updateSettingsSummary() {
+  const summary = $("#settings-summary");
+  if (!summary) return;
+  const depthEl = $("#depth");
+  const depth = depthEl && depthEl.value ? Number(depthEl.value) : 6;
+  const parts = [`${Number.isFinite(depth) ? depth : 6} 场`];
+  if (activePlatform === "5e") {
+    parts.push(analysisMode === "fast" ? "快速" : "普通");
+  }
+  summary.textContent = parts.join(" · ");
+}
+
+function setPlaybackSpeed(speed, { persist = false } = {}) {
   const rate = Number(speed);
   if (!PLAYBACK_SPEEDS.includes(rate)) return;
   clock.speed = rate;
@@ -102,9 +192,10 @@ function setPlaybackSpeed(speed) {
     button.classList.toggle("active", active);
     button.setAttribute("aria-pressed", String(active));
   }
+  if (persist) savePrefs();
 }
 
-function setAnalysisMode(mode) {
+function setAnalysisMode(mode, { persist = false } = {}) {
   if (mode !== "normal" && mode !== "fast") return;
   analysisMode = mode;
   for (const button of document.querySelectorAll("[data-analysis-mode]")) {
@@ -112,6 +203,45 @@ function setAnalysisMode(mode) {
     button.classList.toggle("active", active);
     button.setAttribute("aria-pressed", String(active));
   }
+  updateSettingsSummary();
+  if (persist) savePrefs();
+}
+
+function setGrenadeFilter(mode) {
+  if (!GRENADE_FILTER_MODES.includes(mode)) return;
+  grenadeFilterMode = mode;
+  for (const player of allPlayers) {
+    if (player && typeof player.setGrenadeFilter === "function") {
+      player.setGrenadeFilter(mode);
+    }
+  }
+  const btn = $("#grenade-filter");
+  if (btn) btn.textContent = GRENADE_FILTER_LABELS[mode] || "道具：全部";
+  drawAll();
+}
+
+function friendlyStatusMessage(raw) {
+  const text = String(raw || "");
+  if (!text) return "";
+  if (text.includes("W1/L1")) return text;
+  const replacements = [
+    ["正在等待自动侦察端口", "5E 已启动，正在等待连接"],
+    ["未捕获到对局接口（等待匹配或确认页面）", "已连上 5E，等待进入对局"],
+    ["已连接 5E，等待平台页面…", "已连上 5E，等待进入大厅"],
+    ["已连接 5E，等待匹配到对局…", "已连上 5E，等待匹配对局"],
+    ["观战通道实时", "实时对局"],
+    ["日志实时", "实时"],
+    ["日志已停更", "数据可能已过期"],
+    ["完美平台组件已就绪", "完美平台已就绪"],
+    ["完美平台组件未就绪", "未找到完美平台目录"],
+    ["有效回合", "常规局"],
+    ["AWP 持有率", "起狙率"]
+  ];
+  let out = text;
+  for (const [from, to] of replacements) {
+    if (out.includes(from)) out = out.split(from).join(to);
+  }
+  return out;
 }
 
 function updateRunButton() {
@@ -154,18 +284,44 @@ function setAnalysisBusy(busy, options = {}) {
   for (const button of document.querySelectorAll("#fivee-team-choice button")) {
     button.disabled = disabled;
   }
-  const pwaDirectoryButton = $("#pwa-select-directory");
-  if (pwaDirectoryButton) pwaDirectoryButton.disabled = disabled;
-  const pwaAutoCheckbox = $("#pwa-auto-analyze");
-  if (pwaAutoCheckbox) pwaAutoCheckbox.disabled = disabled;
-  const pwaVerifyCheckbox = $("#pwa-verify-only");
-  if (pwaVerifyCheckbox) pwaVerifyCheckbox.disabled = disabled;
-  const fiveEExecutableButton = $("#fivee-select-executable");
-  if (fiveEExecutableButton) fiveEExecutableButton.disabled = disabled;
-  const fiveEAutoCheckbox = $("#fivee-auto-analyze");
-  if (fiveEAutoCheckbox) fiveEAutoCheckbox.disabled = disabled;
-  const depth = $("#depth");
-  if (depth) depth.disabled = disabled;
+  for (const selector of [
+    "#pwa-select-directory",
+    "#settings-pwa-dir-btn",
+    "#pwa-auto-analyze",
+    "#pwa-verify-only",
+    "#fivee-select-executable",
+    "#settings-fivee-exe-btn",
+    "#fivee-auto-analyze",
+    "#depth",
+    "#manual-clear",
+    "#retry-failed",
+    "#cache-clear-btn",
+    "#shutdown-server-btn"
+  ]) {
+    const el = $(selector);
+    if (el) el.disabled = disabled;
+  }
+}
+
+function updateConnectionGuide() {
+  const guide = $("#connection-guide");
+  const guideText = $("#connection-guide-text");
+  if (!guide || !guideText) return;
+  const automaticFiveE = activePlatform === "5e" && localAnalysisEnabled() && automaticScoutMode();
+  if (!automaticFiveE) {
+    guide.hidden = true;
+    guideText.textContent = "";
+    return;
+  }
+  if (fiveEManualFallback && !fiveENeedsExecutable) {
+    guideText.textContent = fiveEConnectionCode === "existing_client_without_cdp"
+      ? "检测到 5E 正在运行，请先完全退出 5E 再由本工具重启，或直接切到手动输入。"
+      : "5E 自动识别暂不可用，可直接切到手动输入对手昵称分析。";
+    guide.hidden = false;
+    return;
+  }
+  guide.hidden = true;
+  guideText.textContent = "";
 }
 
 function updatePlatformControls() {
@@ -173,6 +329,7 @@ function updatePlatformControls() {
   const localFiveE = activePlatform === "5e" && localAnalysisEnabled();
   const automaticPlatform = automaticScoutMode();
   const automaticFiveE = localFiveE && automaticPlatform;
+
   for (const button of document.querySelectorAll("[data-platform]")) {
     const active = button.dataset.platform === activePlatform;
     button.classList.toggle("active", active);
@@ -186,15 +343,35 @@ function updatePlatformControls() {
     button.classList.toggle("active", active);
     button.setAttribute("aria-pressed", String(active));
   }
+
+  // Progressive disclosure: hide manual form in auto mode unless map is needed.
+  const manualSection = $("#manual-form-section");
+  const mapField = $("#map-field");
+  const playerList = $("#platform-player-list");
+  if (manualSection) {
+    manualSection.hidden = automaticPlatform && !(automaticFiveE && fiveENeedsMap);
+  }
+  if (mapField) {
+    mapField.hidden = automaticPlatform && !(automaticFiveE && fiveENeedsMap);
+  }
+  if (playerList) {
+    playerList.hidden = automaticPlatform;
+  }
+
+  // Progressive disclosure for Perfect World component & login:
+  // show prominent banner only when action is needed; once ready, show inside Settings.
   const pwaComponent = $("#pwa-component");
   const pwaComponentStatus = $("#pwa-component-status");
   const pwaDirectoryButton = $("#pwa-select-directory");
-  if (pwaComponent) pwaComponent.hidden = !perfectWorld;
-  if (pwaComponentStatus) pwaComponentStatus.textContent = pwaSignerMessage;
+  if (pwaComponent) pwaComponent.hidden = !(perfectWorld && !pwaSignerReady);
+  if (pwaComponentStatus) pwaComponentStatus.textContent = friendlyStatusMessage(pwaSignerMessage);
   if (pwaDirectoryButton) {
     pwaDirectoryButton.hidden = pwaSignerReady;
     pwaDirectoryButton.disabled = analysisBusy;
   }
+  const settingsPwaDirRow = $("#settings-pwa-dir-row");
+  if (settingsPwaDirRow) settingsPwaDirRow.hidden = !(perfectWorld && localAnalysisEnabled());
+
   const pwaAutoRow = $("#pwa-auto-analyze-row");
   const pwaAutoCheckbox = $("#pwa-auto-analyze");
   if (pwaAutoRow) pwaAutoRow.hidden = !(perfectWorld && automaticPlatform);
@@ -202,18 +379,23 @@ function updatePlatformControls() {
     pwaAutoCheckbox.checked = pwaAutoAnalyze;
     pwaAutoCheckbox.disabled = analysisBusy;
   }
+
   const pwaVerifyRow = $("#pwa-verify-only-row");
   const pwaVerifyCheckbox = $("#pwa-verify-only");
-  if (pwaVerifyRow) pwaVerifyRow.hidden = !(perfectWorld && localAnalysisEnabled());
+  const showVerifyToggle = Boolean(
+    perfectWorld && localAnalysisEnabled() && (debugToolsEnabled() || pwaVerifyOnly)
+  );
+  if (pwaVerifyRow) pwaVerifyRow.hidden = !showVerifyToggle;
   if (pwaVerifyCheckbox) {
     pwaVerifyCheckbox.checked = pwaVerifyOnly;
     pwaVerifyCheckbox.disabled = analysisBusy;
   }
+
   const pwaAuthBox = $("#pwa-auth-box");
   if (pwaAuthBox) {
-    pwaAuthBox.hidden = !(perfectWorld && localAnalysisEnabled());
     renderPwaAuthBox();
   }
+
   const fiveEComponent = $("#fivee-component");
   const fiveEComponentStatus = $("#fivee-component-status");
   const fiveEExecutableButton = $("#fivee-select-executable");
@@ -224,6 +406,9 @@ function updatePlatformControls() {
     fiveEComponentStatus.textContent = fiveEExecutableMessage;
   }
   if (fiveEExecutableButton) fiveEExecutableButton.disabled = analysisBusy;
+  const settingsFiveERow = $("#settings-fivee-exe-row");
+  if (settingsFiveERow) settingsFiveERow.hidden = !(localFiveE);
+
   const fiveEAutoRow = $("#fivee-auto-analyze-row");
   const fiveEAutoCheckbox = $("#fivee-auto-analyze");
   if (fiveEAutoRow) fiveEAutoRow.hidden = !automaticFiveE;
@@ -231,11 +416,13 @@ function updatePlatformControls() {
     fiveEAutoCheckbox.checked = fiveEAutoAnalyze;
     fiveEAutoCheckbox.disabled = analysisBusy;
   }
+
   const mapSelect = $("#map");
   if (mapSelect) {
     mapSelect.disabled = availableMapNames.length === 0 ||
       (automaticPlatform && (perfectWorld || !fiveENeedsMap));
   }
+
   const playerLabel = $("#player-input-label");
   if (playerLabel) playerLabel.textContent = "对手";
   for (let index = 0; index < 5; index += 1) {
@@ -243,17 +430,21 @@ function updatePlatformControls() {
     if (!input) continue;
     input.readOnly = automaticPlatform;
     input.setAttribute("aria-readonly", String(automaticPlatform));
-    input.setAttribute(
-      "aria-label",
-      `对手 ${index + 1}`
-    );
+    input.setAttribute("aria-label", `对手 ${index + 1}`);
     input.placeholder = automaticPlatform
       ? "等待识别"
-      : `用户名 ${index + 1}`;
+      : (index === 0 ? "输入用户名（可一次粘贴多行）" : `对手 ${index + 1}`);
   }
+  const emptyHint = $("#empty-hint");
+  if (emptyHint) {
+    emptyHint.textContent = automaticPlatform
+      ? "进入匹配后将自动识别双方名单"
+      : "选择地图并输入对手用户名即可开始分析";
+  }
+
+  updateConnectionGuide();
+  updateSettingsSummary();
   updateRunButton();
-  const emptyTitle = $("#empty-title");
-  if (emptyTitle) emptyTitle.textContent = "等待分析";
 }
 
 function shortPlatformStatus(status) {
@@ -261,12 +452,12 @@ function shortPlatformStatus(status) {
   const message = String(status && status.message || "");
   if (status && status.platform === "fivee") {
     if (["connecting", "manual"].includes(phase) && message) {
-      return message;
+      return friendlyStatusMessage(message);
     }
     const capture = status.capture && typeof status.capture === "object"
       ? status.capture : null;
     if (phase === "waiting" && capture && capture.watchdog_warning) {
-      return "已连接 5E，但未捕获到对局接口（等待匹配或确认页面）";
+      return "已连上 5E，等待进入对局";
     }
   }
   if (status && status.platform === "perfectworld" && message) {
@@ -275,23 +466,44 @@ function shortPlatformStatus(status) {
       return message;
     }
     if ((phase === "awaiting_teams" || (phase === "ready" && status.verify_only_result)) && message) {
-      return message;
+      return friendlyStatusMessage(message);
     }
   }
   const labels = {
-    connecting: "正在连接…",
-    waiting: "等待对局",
+    connecting: "正在连接客户端…",
+    waiting: "等待进入对局",
     awaiting_teams: "已识别 10 人，等待分队…",
-    detected: "正在识别…",
-    awaiting_team_selection: "选择你的队伍",
-    awaiting_confirmation: "确认对手",
+    detected: "已发现对局，正在读取名单…",
+    awaiting_team_selection: "请选择你所在的队伍",
+    awaiting_confirmation: "已识别对手，点击开始分析",
     queued: "正在分析…",
     analyzing: "正在分析…",
     cancelling: "正在取消…",
     ready: "分析完成",
-    manual: "输入对手用户名",
+    manual: "输入对手用户名"
   };
-  return labels[phase] || message;
+  return labels[phase] || friendlyStatusMessage(message);
+}
+
+function renderAutoTargetsPreview(targets) {
+  const box = $("#auto-targets-preview");
+  if (!box) return;
+  const names = Array.isArray(targets)
+    ? targets.map(item => String(item && item.username || "").trim()).filter(Boolean)
+    : [];
+  if (!names.length || prepAvailable) {
+    box.replaceChildren();
+    box.hidden = true;
+    return;
+  }
+  const pills = names.map(name => {
+    const pill = document.createElement("span");
+    pill.className = "target-pill";
+    pill.textContent = name;
+    return pill;
+  });
+  box.replaceChildren(...pills);
+  box.hidden = false;
 }
 
 function showAutomaticTargets(targets) {
@@ -302,6 +514,7 @@ function showAutomaticTargets(targets) {
     const input = $(`#u${index}`);
     if (input) input.value = names[index] || "";
   }
+  renderAutoTargetsPreview(targets);
 }
 
 const showPerfectWorldTargets = showAutomaticTargets;
@@ -322,15 +535,62 @@ function restoreManualTargets(platform = activePlatform) {
   }
 }
 
+function clearManualTargets() {
+  for (let index = 0; index < 5; index += 1) {
+    const input = $(`#u${index}`);
+    if (input) input.value = "";
+  }
+  manualUsernames[activePlatform] = ["", "", "", "", ""];
+}
+
+function handleManualPaste(event, startIndex = 0) {
+  const clipboard = event && event.clipboardData;
+  const text = clipboard && typeof clipboard.getData === "function"
+    ? clipboard.getData("text")
+    : "";
+  if (!text) return false;
+  if (!/[\r\n\t,，、]/.test(text)) return false;
+  const names = text
+    .split(/[\r\n\t,，、]+/)
+    .map(item => item.trim())
+    .filter(Boolean);
+  if (!names.length) return false;
+  if (typeof event.preventDefault === "function") event.preventDefault();
+  for (let offset = 0; offset < names.length && startIndex + offset < 5; offset += 1) {
+    const input = $(`#u${startIndex + offset}`);
+    if (input && !input.readOnly) input.value = names[offset];
+  }
+  rememberManualTargets();
+  return true;
+}
+
 function renderPwaAuthBox() {
+  const box = $("#pwa-auth-box");
   const statusEl = $("#pwa-auth-status");
   const actionBtn = $("#pwa-auth-action");
   const qrWrap = $("#pwa-auth-qr");
   const qrImg = $("#pwa-auth-qr-img");
   const qrHint = $("#pwa-auth-qr-hint");
+  const settingsAuthRow = $("#settings-pwa-auth");
+  const settingsAccountEl = $("#settings-pwa-account");
+  const perfectWorld = activePlatform === "perfectworld" && localAnalysisEnabled();
+
   const auth = pwaAuthState && typeof pwaAuthState === "object" ? pwaAuthState : null;
   const phase = String(auth && auth.phase || "idle");
   const authenticated = Boolean(auth && auth.authenticated);
+
+  if (box) {
+    // Only surface prominent auth card when Perfect World is active and not yet logged in.
+    box.hidden = !(perfectWorld && !authenticated);
+  }
+  if (settingsAuthRow) {
+    settingsAuthRow.hidden = !(perfectWorld && authenticated);
+  }
+  if (settingsAccountEl && authenticated) {
+    const label = auth.nickname || (auth.steam_id ? `…${String(auth.steam_id).slice(-6)}` : "已登录");
+    settingsAccountEl.textContent = `完美账号：${label}`;
+  }
+
   if (statusEl) {
     if (authenticated) {
       const label = auth.nickname || (auth.steam_id ? `…${String(auth.steam_id).slice(-6)}` : "已登录");
@@ -338,7 +598,7 @@ function renderPwaAuthBox() {
     } else if (phase === "waiting_scan") {
       statusEl.textContent = "等待扫码登录";
     } else if (phase === "scanned" || phase === "validating") {
-      statusEl.textContent = "已扫码，确认中…";
+      statusEl.textContent = "已扫码，请在手机确认";
     } else if (auth && auth.error) {
       statusEl.textContent = String(auth.error);
     } else {
@@ -470,8 +730,6 @@ async function configurePerfectWorld(options = {}) {
       pwaVerifyOnlySynced = true;
     }
   } catch (error) {
-    // A 409 means the current automatic analysis has already captured its
-    // depth. The new value will be used for the next match.
     if (error.status !== 409) throw error;
   }
 }
@@ -480,7 +738,7 @@ async function selectPerfectWorldDirectory() {
   if (analysisBusy) return;
   const button = $("#pwa-select-directory");
   if (button) button.disabled = true;
-  setStatus("请选择完美平台目录…");
+  setStatus("请选择完美平台安装目录…");
   try {
     const result = await requestJSON("/api/pwa/dll/select", {
       method: "POST",
@@ -490,10 +748,10 @@ async function selectPerfectWorldDirectory() {
       ? result.signer : null;
     if (signer) {
       pwaSignerReady = Boolean(signer.ready);
-      pwaSignerMessage = String(signer.message || "未找到完美平台组件");
+      pwaSignerMessage = String(signer.message || "未找到完美平台目录");
     }
     updatePlatformControls();
-    if (!result.cancelled) setStatus(pwaSignerMessage);
+    if (!result.cancelled) setStatus(friendlyStatusMessage(pwaSignerMessage));
   } catch (error) {
     setStatus(`目录选择失败：${error.message}`);
   } finally {
@@ -521,7 +779,7 @@ async function selectFiveEExecutable() {
       );
     }
     updatePlatformControls();
-    if (!result.cancelled) setStatus(fiveEExecutableMessage);
+    if (!result.cancelled) setStatus(friendlyStatusMessage(fiveEExecutableMessage));
   } catch (error) {
     fiveENeedsExecutable = true;
     fiveEExecutableMessage = `选择失败：${error.message}`;
@@ -597,7 +855,7 @@ async function configureFiveE(options = {}) {
 async function chooseAnalysisMode(mode) {
   if (mode !== "normal" && mode !== "fast") return;
   if (analysisBusy || fiveEModeSyncPending) return;
-  setAnalysisMode(mode);
+  setAnalysisMode(mode, { persist: true });
   if (activePlatform !== "5e" || !automaticScoutMode()) return;
 
   fiveEModeSyncPending = mode;
@@ -606,34 +864,49 @@ async function chooseAnalysisMode(mode) {
   try {
     const configured = await configureFiveE();
     if (configured && (configured.mode === "normal" || configured.mode === "fast")) {
-      setAnalysisMode(configured.mode);
+      setAnalysisMode(configured.mode, { persist: true });
     }
   } catch (error) {
     setStatus(`切换失败：${error.message}`);
   } finally {
     fiveEModeSyncPending = null;
-    // Any poll started before or during this request must not overwrite the
-    // newly confirmed mode with its older status snapshot.
     fiveEConfigVersion += 1;
     setAnalysisBusy(analysisBusy);
   }
 }
 
-async function setScoutMode(mode) {
+async function setScoutMode(mode, { preserveTargets = false } = {}) {
   if (analysisBusy || !localAnalysisEnabled()) return;
   if (mode !== "auto" && mode !== "manual") return;
   if (currentScoutMode() === mode) return;
   if (currentScoutMode() === "manual") rememberManualTargets();
 
+  const carriedNames = preserveTargets
+    ? Array.from({ length: 5 }, (_item, idx) => {
+        const input = $(`#u${idx}`);
+        return input ? input.value.trim() : "";
+      }).filter(Boolean)
+    : [];
+
   scoutModeByPlatform[activePlatform] = mode;
+  savePrefs();
   pwaCanAnalyze = false;
   fiveECanAnalyze = false;
   fiveENeedsMap = false;
   fiveEManualFallback = false;
-  fiveEUseAnalysisStatus = false;
+  fiveEConnectionCode = "";
   renderFiveETeamOptions([]);
-  if (mode === "manual") restoreManualTargets();
-  else showAutomaticTargets([]);
+  if (mode === "manual") {
+    if (carriedNames.length) {
+      manualUsernames[activePlatform] = Array.from(
+        { length: 5 },
+        (_item, idx) => carriedNames[idx] || ""
+      );
+    }
+    restoreManualTargets();
+  } else {
+    showAutomaticTargets([]);
+  }
 
   pollEpoch += 1;
   const epoch = pollEpoch;
@@ -644,16 +917,16 @@ async function setScoutMode(mode) {
   setAnalysisBusy(false);
 
   if (mode === "manual") {
-    setStatus("输入对手用户名");
+    setStatus("请输入对手用户名");
   } else {
-    setStatus("正在连接…");
+    setStatus("正在连接客户端…");
     try {
       if (activePlatform === "perfectworld") await configurePerfectWorld();
       else await configureFiveE();
-    } catch (error) {
+    } catch (_error) {
       if (epoch !== pollEpoch) return;
       if (activePlatform === "5e") fiveEManualFallback = true;
-      setStatus("自动连接失败，请切换手动模式");
+      setStatus("自动连接失败，可切换手动模式");
     }
   }
   updatePlatformControls();
@@ -666,16 +939,17 @@ async function setPlatform(platform) {
   if (platform === activePlatform) return;
   if (currentScoutMode() === "manual") rememberManualTargets();
   activePlatform = platform;
+  savePrefs();
   pwaCanAnalyze = false;
   if (platform === "perfectworld") {
     pwaSignerReady = false;
-    pwaSignerMessage = "正在检测组件…";
+    pwaSignerMessage = "正在检测完美平台…";
   }
   fiveECanAnalyze = false;
   fiveENeedsMap = false;
-  fiveEUseAnalysisStatus = false;
-  renderFiveETeamOptions([]);
   fiveEManualFallback = false;
+  fiveEConnectionCode = "";
+  renderFiveETeamOptions([]);
   if (automaticScoutMode()) showAutomaticTargets([]);
   else restoreManualTargets();
   pollEpoch += 1;
@@ -687,9 +961,9 @@ async function setPlatform(platform) {
   updatePlatformControls();
   setAnalysisBusy(false);
   if (!automaticScoutMode()) {
-    setStatus("输入对手用户名");
+    setStatus("请输入对手用户名");
   } else if (platform === "perfectworld") {
-    setStatus("正在连接…");
+    setStatus("正在连接客户端…");
     try {
       await configurePerfectWorld();
     } catch (error) {
@@ -697,14 +971,14 @@ async function setPlatform(platform) {
       setStatus(`连接失败：${error.message}`);
     }
   } else if (localAnalysisEnabled()) {
-    setStatus("正在连接…");
+    setStatus("正在连接客户端…");
     try {
       await configureFiveE();
-    } catch (error) {
+    } catch (_error) {
       if (epoch !== pollEpoch) return;
       fiveEManualFallback = true;
       updatePlatformControls();
-      setStatus("自动连接失败，请切换手动模式");
+      setStatus("自动连接失败，可切换手动模式");
     }
   }
   if (epoch === pollEpoch) await poll(epoch);
@@ -713,9 +987,17 @@ async function setPlatform(platform) {
 async function runPerfectWorldAnalysis() {
   pwaCanAnalyze = false;
   setAnalysisBusy(true);
+  const priorityPlayers = [...pinnedPriorityKeys].slice(0, 5);
   try {
     await configurePerfectWorld();
-    await requestJSON("/api/pwa/analyze", { method: "POST" });
+    const requestOptions = priorityPlayers.length
+      ? {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ priority_players: priorityPlayers })
+        }
+      : { method: "POST" };
+    await requestJSON("/api/pwa/analyze", requestOptions);
     lastKnownAnalysisRunning = true;
     pollEpoch += 1;
     clearPollTimer();
@@ -725,7 +1007,7 @@ async function runPerfectWorldAnalysis() {
   } catch (error) {
     lastKnownAnalysisRunning = false;
     setStatus(error.status === 409
-      ? (pwaSignerReady ? "当前名单尚未就绪或分析已经开始。" : pwaSignerMessage)
+      ? (pwaSignerReady ? "当前名单尚未就绪或分析已经开始。" : friendlyStatusMessage(pwaSignerMessage))
       : `错误：${error.message}`);
     await poll(pollEpoch);
   }
@@ -734,15 +1016,17 @@ async function runPerfectWorldAnalysis() {
 async function runFiveEAutomaticAnalysis() {
   fiveECanAnalyze = false;
   setAnalysisBusy(true);
+  const priorityPlayers = [...pinnedPriorityKeys].slice(0, 5);
   try {
     await configureFiveE();
     const mapSelect = $("#map");
+    const body = { map: mapSelect ? mapSelect.value : "" };
+    if (priorityPlayers.length) body.priority_players = priorityPlayers;
     await requestJSON("/api/5e/analyze", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ map: mapSelect ? mapSelect.value : "" })
+      body: JSON.stringify(body)
     });
-    fiveEUseAnalysisStatus = true;
     lastKnownAnalysisRunning = true;
     pollEpoch += 1;
     clearPollTimer();
@@ -750,7 +1034,6 @@ async function runFiveEAutomaticAnalysis() {
     setStatus("正在分析…");
     await poll(pollEpoch);
   } catch (error) {
-    fiveEUseAnalysisStatus = false;
     lastKnownAnalysisRunning = false;
     setStatus(error.status === 409 ? "当前名单尚未就绪或分析已经开始。" : `错误：${error.message}`);
     setAnalysisBusy(false);
@@ -759,12 +1042,11 @@ async function runFiveEAutomaticAnalysis() {
 }
 
 function drawAll(gameTime = currentGameTime()) {
-  const activeView = replayViews.get(activeViewKey);
-  if (!activeView || !activeView.player) return;
+  const activeView = activeReplayView();
+  if (!activeView) return;
   try {
     activeView.player.drawAt(gameTime);
   } catch (error) {
-    // A malformed player payload must not stop the shared animation clock.
     console.error("Replay draw failed", error);
   }
 }
@@ -779,7 +1061,7 @@ function updateClockControls() {
   if (label) label.textContent = `${currentGameTime().toFixed(1)} / ${windowSeconds().toFixed(1)}s`;
   if (button) {
     button.textContent = clock.playing ? "⏸" : "▶";
-    button.title = clock.playing ? "暂停" : "播放";
+    button.title = clock.playing ? "暂停（空格）" : "播放（空格）";
     button.setAttribute("aria-label", clock.playing ? "暂停回放" : "播放回放");
   }
 }
@@ -788,11 +1070,14 @@ function tick(timestamp) {
   if (clock.last === null) clock.last = timestamp;
   const delta = Math.max(0, Math.min((timestamp - clock.last) / 1000, 1));
   clock.last = timestamp;
-  if (clock.playing) {
-    clock.elapsed = (clock.elapsed + playbackElapsedDelta(delta)) % playbackSeconds();
+  const active = activeReplayView();
+  if (active) {
+    if (clock.playing) {
+      clock.elapsed = (clock.elapsed + playbackElapsedDelta(delta)) % playbackSeconds();
+    }
+    drawAll();
+    updateClockControls();
   }
-  drawAll();
-  updateClockControls();
   clock.raf = requestAnimationFrame(tick);
 }
 
@@ -815,6 +1100,191 @@ function setSide(side) {
   drawAll();
 }
 
+function handleGlobalKeydown(event) {
+  if (!event || event.ctrlKey || event.metaKey || event.altKey) return;
+  const target = event.target;
+  const tag = target && target.tagName ? String(target.tagName).toUpperCase() : "";
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (target && target.isContentEditable)) {
+    return;
+  }
+  const key = String(event.key || "");
+  if (key >= "1" && key <= "9") {
+    const switcher = $("#view-switcher");
+    if (!switcher) return;
+    const buttons = switcher.children ? [...switcher.children] : [];
+    const btn = buttons[Number(key) - 1];
+    if (btn && typeof btn.click === "function") {
+      btn.click();
+    } else if (btn && btn.dataset && btn.dataset.viewKey) {
+      activateReplayView(btn.dataset.viewKey);
+    }
+    return;
+  }
+  if (!activeReplayView()) return;
+  if (key === " ") {
+    if (typeof event.preventDefault === "function") event.preventDefault();
+    clock.playing = !clock.playing;
+    clock.last = null;
+    updateClockControls();
+    return;
+  }
+  if (key === "ArrowLeft" || key === "ArrowRight") {
+    if (typeof event.preventDefault === "function") event.preventDefault();
+    const stepSeconds = key === "ArrowRight" ? 1 : -1;
+    const nextGameTime = Math.max(0, Math.min(windowSeconds(), currentGameTime() + stepSeconds));
+    clock.playing = false;
+    clock.elapsed = nextGameTime / windowSeconds() * playbackSeconds();
+    clock.last = null;
+    drawAll();
+    updateClockControls();
+    return;
+  }
+  if (key === "c" || key === "C") {
+    setSide("CT");
+  } else if (key === "t" || key === "T") {
+    setSide("T");
+  }
+}
+
+function formatBytes(bytes) {
+  const num = Number(bytes);
+  if (!Number.isFinite(num) || num <= 0) return "0 MB";
+  if (num >= 1024 * 1024 * 1024) return `${(num / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  return `${(num / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+async function refreshCacheStatus() {
+  if (!localAnalysisEnabled()) return;
+  const label = $("#cache-status");
+  if (!label) return;
+  try {
+    const info = await requestJSON("/api/local/cache");
+    const sizeText = formatBytes(info.demo_bytes || 0);
+    const count = Number(info.file_count || 0);
+    label.textContent = count > 0
+      ? `Demo 缓存：${sizeText}（${count} 个文件）`
+      : "Demo 缓存：0 MB";
+  } catch (_error) {
+    label.textContent = "Demo 缓存：—";
+  }
+}
+
+async function clearDemoCache() {
+  if (!localAnalysisEnabled() || analysisBusy) return;
+  const btn = $("#cache-clear-btn");
+  const label = $("#cache-status");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await requestJSON("/api/local/cache/clear", {
+      method: "POST",
+      headers: { "X-CS-Scout-Request": "1" }
+    });
+    if (label) {
+      label.textContent = res.cleared_files > 0
+        ? `已清理 ${res.cleared_files} 个文件，释放 ${formatBytes(res.freed_bytes)}`
+        : "Demo 缓存已是空的";
+    }
+  } catch (error) {
+    if (label) label.textContent = `清理失败：${error.message}`;
+  } finally {
+    if (btn) btn.disabled = analysisBusy;
+  }
+}
+
+async function checkAppUpdate() {
+  if (!localAnalysisEnabled()) return;
+  const btn = $("#check-update-btn");
+  const out = $("#update-result");
+  if (btn) btn.disabled = true;
+  if (out) {
+    out.hidden = false;
+    out.textContent = "正在检查更新…";
+  }
+  try {
+    const res = await requestJSON("/api/update-check?force=1");
+    if (!out) return;
+    if (res.error && !res.checked) {
+      out.textContent = res.error;
+    } else if (res.has_update) {
+      out.replaceChildren();
+      out.append(`发现新版本 v${res.latest} `);
+      const link = document.createElement("a");
+      link.href = res.releases_url || "https://github.com/EytleBB/CS-Scout/releases";
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = "前往下载";
+      out.append(link);
+    } else {
+      out.textContent = `已是最新版本（v${res.current || ""}）`;
+    }
+  } catch (error) {
+    if (out) out.textContent = `检查更新失败：${error.message}`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function requestServerShutdown() {
+  if (!localAnalysisEnabled() || analysisBusy) return;
+  const btn = $("#shutdown-server-btn");
+  if (!btn) return;
+  if (btn.dataset.armed !== "1") {
+    btn.dataset.armed = "1";
+    btn.textContent = "再次点击确认退出";
+    if (shutdownConfirmTimer) clearTimeout(shutdownConfirmTimer);
+    shutdownConfirmTimer = setTimeout(() => {
+      if (btn) {
+        btn.dataset.armed = "0";
+        btn.textContent = "安全退出服务";
+      }
+    }, 4000);
+    return;
+  }
+  btn.disabled = true;
+  btn.dataset.armed = "0";
+  if (shutdownConfirmTimer) clearTimeout(shutdownConfirmTimer);
+  try {
+    await requestJSON("/api/local/shutdown", {
+      method: "POST",
+      headers: { "X-CS-Scout-Request": "1" }
+    });
+    pollEpoch += 1;
+    clearPollTimer();
+    btn.textContent = "服务已停止";
+    setStatus("服务已安全退出，现在可以关闭此标签页");
+  } catch (error) {
+    btn.disabled = false;
+    btn.textContent = "安全退出服务";
+    setStatus(`退出失败：${error.message}`);
+  }
+}
+
+function playCompletionChime() {
+  if (!soundAlertEnabled) return;
+  try {
+    const AudioCtx = (typeof window !== "undefined" && (window.AudioContext || window.webkitAudioContext)) || null;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    for (const [offset, freq] of [[0, 660], [0.11, 880]]) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(freq, now + offset);
+      gain.gain.setValueAtTime(0.001, now + offset);
+      gain.gain.exponentialRampToValueAtTime(0.08, now + offset + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.12);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + offset);
+      osc.stop(now + offset + 0.13);
+    }
+    setTimeout(() => { try { void ctx.close(); } catch (_e) {} }, 400);
+  } catch (_error) {
+    // Audio playback may be blocked prior to user interaction.
+  }
+}
+
 function wireControls() {
   const playPause = $("#playpause");
   const scrub = $("#scrub");
@@ -825,7 +1295,39 @@ function wireControls() {
   const platformButtons = document.querySelectorAll("[data-platform]");
   const scoutModeButtons = document.querySelectorAll("[data-scout-mode]");
   const pwaDirectoryButton = $("#pwa-select-directory");
+  const settingsPwaDirBtn = $("#settings-pwa-dir-btn");
   const fiveEExecutableButton = $("#fivee-select-executable");
+  const settingsFiveEExeBtn = $("#settings-fivee-exe-btn");
+  const prepMapStart = $("#prep-map-start");
+  const grenadeFilterBtn = $("#grenade-filter");
+  const manualClearBtn = $("#manual-clear");
+  const connectionManualBtn = $("#connection-guide-manual");
+  const progressToggle = $("#progress-toggle");
+  const retryFailedBtn = $("#retry-failed");
+  const prepCopyBtn = $("#prep-copy-report");
+  const soundCheckbox = $("#sound-alert");
+  const settingsDrawer = $("#settings-drawer");
+  const cacheClearBtn = $("#cache-clear-btn");
+  const checkUpdateBtn = $("#check-update-btn");
+  const shutdownBtn = $("#shutdown-server-btn");
+
+  if (prepMapStart && prepMapStart.dataset.prepStartBound !== "1") {
+    prepMapStart.dataset.prepStartBound = "1";
+    prepMapStart.addEventListener("click", () => { void handlePrepMapStart(); });
+  }
+  const prepMapPicker = $("#prep-map-picker");
+  if (prepMapPicker && prepMapPicker.dataset.prepMapDelegate !== "1") {
+    prepMapPicker.dataset.prepMapDelegate = "1";
+    prepMapPicker.addEventListener("click", event => {
+      const target = event.target;
+      const button = target && typeof target.closest === "function"
+        ? target.closest("[data-prep-map]")
+        : null;
+      if (button && button.dataset && button.dataset.prepMap) {
+        void applyPrepMap(button.dataset.prepMap);
+      }
+    });
+  }
   if (playPause) {
     playPause.addEventListener("click", () => {
       clock.playing = !clock.playing;
@@ -846,8 +1348,15 @@ function wireControls() {
   }
   if (ct) ct.addEventListener("click", () => setSide("CT"));
   if (t) t.addEventListener("click", () => setSide("T"));
+  if (grenadeFilterBtn) {
+    grenadeFilterBtn.addEventListener("click", () => {
+      const idx = GRENADE_FILTER_MODES.indexOf(grenadeFilterMode);
+      const next = GRENADE_FILTER_MODES[(idx + 1) % GRENADE_FILTER_MODES.length];
+      setGrenadeFilter(next);
+    });
+  }
   for (const button of speedButtons) {
-    button.addEventListener("click", () => setPlaybackSpeed(button.dataset.playbackSpeed));
+    button.addEventListener("click", () => setPlaybackSpeed(button.dataset.playbackSpeed, { persist: true }));
   }
   for (const button of modeButtons) {
     button.addEventListener("click", () => { void chooseAnalysisMode(button.dataset.analysisMode); });
@@ -859,9 +1368,10 @@ function wireControls() {
     button.addEventListener("click", () => { void setScoutMode(button.dataset.scoutMode); });
   }
   if (pwaDirectoryButton) {
-    pwaDirectoryButton.addEventListener("click", () => {
-      void selectPerfectWorldDirectory();
-    });
+    pwaDirectoryButton.addEventListener("click", () => { void selectPerfectWorldDirectory(); });
+  }
+  if (settingsPwaDirBtn) {
+    settingsPwaDirBtn.addEventListener("click", () => { void selectPerfectWorldDirectory(); });
   }
   const pwaAutoCheckbox = $("#pwa-auto-analyze");
   if (pwaAutoCheckbox) {
@@ -885,20 +1395,21 @@ function wireControls() {
   }
   const pwaAuthAction = $("#pwa-auth-action");
   if (pwaAuthAction) {
-    pwaAuthAction.addEventListener("click", () => {
-      void handlePwaAuthAction();
-    });
+    pwaAuthAction.addEventListener("click", () => { void handlePwaAuthAction(); });
+  }
+  const settingsPwaLogout = $("#settings-pwa-logout");
+  if (settingsPwaLogout) {
+    settingsPwaLogout.addEventListener("click", () => { void handlePwaAuthAction(); });
   }
   const pwaAuthCancel = $("#pwa-auth-cancel");
   if (pwaAuthCancel) {
-    pwaAuthCancel.addEventListener("click", () => {
-      void cancelPwaAuthLogin();
-    });
+    pwaAuthCancel.addEventListener("click", () => { void cancelPwaAuthLogin(); });
   }
   if (fiveEExecutableButton) {
-    fiveEExecutableButton.addEventListener("click", () => {
-      void selectFiveEExecutable();
-    });
+    fiveEExecutableButton.addEventListener("click", () => { void selectFiveEExecutable(); });
+  }
+  if (settingsFiveEExeBtn) {
+    settingsFiveEExeBtn.addEventListener("click", () => { void selectFiveEExecutable(); });
   }
   const fiveEAutoCheckbox = $("#fivee-auto-analyze");
   if (fiveEAutoCheckbox) {
@@ -910,10 +1421,81 @@ function wireControls() {
       }
     });
   }
+  if (soundCheckbox) {
+    soundCheckbox.checked = soundAlertEnabled;
+    soundCheckbox.addEventListener("change", () => {
+      soundAlertEnabled = Boolean(soundCheckbox.checked);
+      savePrefs();
+    });
+  }
+  if (manualClearBtn) {
+    manualClearBtn.addEventListener("click", clearManualTargets);
+  }
+  if (connectionManualBtn) {
+    connectionManualBtn.addEventListener("click", () => {
+      void setScoutMode("manual", { preserveTargets: true });
+    });
+  }
+  if (progressToggle) {
+    progressToggle.addEventListener("click", () => {
+      progressPlayersExpanded = !progressPlayersExpanded;
+      progressToggle.setAttribute("aria-expanded", String(progressPlayersExpanded));
+      renderProgressPlayers();
+    });
+  }
+  if (retryFailedBtn) {
+    retryFailedBtn.addEventListener("click", event => {
+      if (event) {
+        if (typeof event.preventDefault === "function") event.preventDefault();
+        if (typeof event.stopPropagation === "function") event.stopPropagation();
+      }
+      void retryFailedPlayers();
+    });
+  }
+  if (prepCopyBtn) {
+    prepCopyBtn.addEventListener("click", () => {
+      if (typeof buildPrepShareText !== "function" || !lastPrepData) return;
+      const text = buildPrepShareText(lastPrepData);
+      if (!text) return;
+      const nav = typeof navigator !== "undefined" ? navigator : null;
+      if (nav && nav.clipboard && typeof nav.clipboard.writeText === "function") {
+        void nav.clipboard.writeText(text);
+      }
+      prepCopyBtn.textContent = "已复制 ✓";
+      setTimeout(() => { prepCopyBtn.textContent = "复制战报"; }, 1500);
+    });
+  }
+  if (settingsDrawer) {
+    settingsDrawer.addEventListener("toggle", () => {
+      if (settingsDrawer.open) void refreshCacheStatus();
+    });
+  }
+  if (cacheClearBtn) {
+    cacheClearBtn.addEventListener("click", () => { void clearDemoCache(); });
+  }
+  if (checkUpdateBtn) {
+    checkUpdateBtn.addEventListener("click", () => { void checkAppUpdate(); });
+  }
+  if (shutdownBtn) {
+    shutdownBtn.addEventListener("click", () => { void requestServerShutdown(); });
+  }
+  for (let index = 0; index < 5; index += 1) {
+    const input = $(`#u${index}`);
+    if (!input) continue;
+    input.addEventListener("paste", event => { handleManualPaste(event, index); });
+    input.addEventListener("keydown", event => {
+      if (event.key !== "Enter" || input.readOnly) return;
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      void runAnalysis();
+    });
+  }
+
   setPlaybackSpeed(clock.speed);
   setAnalysisMode(analysisMode);
   updatePlatformControls();
+  updateGlobalControlsVisibility();
   document.addEventListener("visibilitychange", () => { clock.last = null; });
+  document.addEventListener("keydown", handleGlobalKeydown);
 }
 
 async function requestJSON(url, options) {
@@ -956,13 +1538,13 @@ async function connectWithEnteredKey() {
   accessKey = keyInput && typeof keyInput.value === "string" ? keyInput.value.trim() : "";
   pollEpoch += 1;
   clearPollTimer();
-  setStatus(accessKey ? "分析密钥已输入，正在刷新公开结果…" : "分析密钥已清除，仍可查看公开结果…");
+  setStatus(accessKey ? "分析密钥已输入，正在刷新结果…" : "分析密钥已清除，仍可查看已有结果…");
   await poll(pollEpoch);
 }
 
 function setStatus(message) {
   const target = $("#status");
-  if (target) target.textContent = message || "";
+  if (target) target.textContent = friendlyStatusMessage(message || "");
 }
 
 function progressForStep(item) {
@@ -999,6 +1581,88 @@ function progressFromMessage(message) {
   return 5;
 }
 
+function renderProgressPlayers() {
+  const container = $("#progress-players");
+  if (!container) return;
+  const items = [];
+  const seen = new Set();
+  const resultMap = new Map();
+  for (const r of latestResultsList) {
+    if (r && r.username) resultMap.set(String(r.username), r);
+  }
+  const failedMap = new Map();
+  for (const f of latestFailedList) {
+    if (f && f.username) failedMap.set(String(f.username), f.reason || "失败");
+  }
+  for (const p of latestProgressList) {
+    const name = String(p && p.id || "").trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    const doneResult = resultMap.get(name);
+    const failReason = failedMap.get(name);
+    let stateLabel = "等待中";
+    let stateKind = "pending";
+    if (doneResult) {
+      stateLabel = "已完成";
+      stateKind = "done";
+    } else if (failReason) {
+      stateLabel = "失败";
+      stateKind = "error";
+    } else if (Number(p.step) === 6) {
+      stateLabel = "结束";
+      stateKind = "error";
+    } else if (Number(p.step) >= 4) {
+      stateLabel = "解析中";
+      stateKind = "running";
+    } else if (Number(p.step) === 3) {
+      stateLabel = "下载中";
+      stateKind = "running";
+    } else {
+      stateLabel = "查询中";
+      stateKind = "running";
+    }
+    items.push({ name, stateLabel, stateKind, domain: doneResult ? doneResult.domain : null });
+  }
+  for (const r of latestResultsList) {
+    const name = String(r && r.username || "").trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    items.push({ name, stateLabel: "已完成", stateKind: "done", domain: r.domain });
+  }
+  for (const f of latestFailedList) {
+    const name = String(f && f.username || "").trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    items.push({ name, stateLabel: "失败", stateKind: "error", domain: null });
+  }
+  if (!progressPlayersExpanded || items.length === 0) {
+    container.hidden = true;
+    container.replaceChildren();
+    return;
+  }
+  const nodes = items.map(item => {
+    const row = document.createElement("div");
+    row.className = "progress-player-item";
+    row.dataset.state = item.stateKind;
+    const left = document.createElement("span");
+    left.className = "progress-player-name";
+    const dot = document.createElement("i");
+    dot.className = "progress-dot";
+    left.append(dot, item.name);
+    const right = document.createElement("span");
+    right.textContent = item.stateLabel;
+    if (item.domain && replayViews.has(`buy:${item.domain}`)) {
+      row.style.cursor = "pointer";
+      row.title = "点击查看回放";
+      row.addEventListener("click", () => activateReplayView(`buy:${item.domain}`));
+    }
+    row.append(left, right);
+    return row;
+  });
+  container.replaceChildren(...nodes);
+  container.hidden = false;
+}
+
 function renderAnalysisProgress(status, running) {
   const panel = $("#progress-panel");
   const track = $("#progress-track");
@@ -1010,12 +1674,17 @@ function renderAnalysisProgress(status, running) {
   const progress = Array.isArray(value.progress) ? value.progress : [];
   const results = Array.isArray(value.results) ? value.results : [];
   const failures = Array.isArray(value.failed) ? value.failed : [];
+  latestProgressList = progress;
+  latestResultsList = results;
+  latestFailedList = failures;
+
   const targetCount = Array.isArray(value.targets) ? value.targets.length : 0;
   const total = Math.max(
     0,
     Number(value.total_players) || targetCount || progress.length ||
       results.length + failures.length
   );
+  latestTotalPlayers = total;
   const progressCompleted = progress.filter(
     item => Number(item && item.step) === 6
   ).length;
@@ -1057,20 +1726,25 @@ function renderAnalysisProgress(status, running) {
   count.textContent = cancelled
     ? "已取消"
     : (total > 0
-    ? `${completed}/${total} · ${percent}%`
-    : (running ? `${percent}%` : "—"));
+      ? `${completed}/${total} · ${percent}%`
+      : (running ? `${percent}%` : "—"));
   panel.dataset.state = value.status === "error" || value.phase === "error"
     ? "error" : (cancelled ? "cancelled" :
       (running ? "running" : (finished ? "done" : "idle")));
 
-  if (running && progress.length > 0) {
-    const latest = [...progress].sort((left, right) =>
-      Number(right && right.updated_at || 0) - Number(left && left.updated_at || 0)
-    )[0];
-    const name = String(latest && latest.id || "");
-    const message = String(latest && latest.msg || "").replace(/\.{3}|…/g, "");
-    setStatus(name ? `${name} · ${message}` : message);
+  if (running) {
+    if (results.length > 0 && total > 0) {
+      setStatus(`已完成 ${results.length}/${total}，可先查看已出回放`);
+    } else if (progress.length > 0) {
+      const latest = [...progress].sort((left, right) =>
+        Number(right && right.updated_at || 0) - Number(left && left.updated_at || 0)
+      )[0];
+      const name = String(latest && latest.id || "");
+      const message = String(latest && latest.msg || "").replace(/\.{3}|…/g, "");
+      setStatus(name ? `${name} · ${message}` : message);
+    }
   }
+  renderProgressPlayers();
 }
 
 function renderFailures() {
@@ -1078,6 +1752,7 @@ function renderFailures() {
   if (!target) return;
   const details = $("#failure-details");
   const summary = $("#failure-summary");
+  const retryBtn = $("#retry-failed");
   target.replaceChildren();
   const failures = [
     ...serverFailures.map(item => ({
@@ -1096,6 +1771,65 @@ function renderFailures() {
     if (failures.length === 0) details.open = false;
   }
   if (summary) summary.textContent = `失败 ${failures.length}`;
+  if (retryBtn) {
+    retryBtn.hidden = failures.length === 0 || analysisBusy;
+    retryBtn.disabled = analysisBusy;
+  }
+}
+
+function buildRetryFailedPayload() {
+  const names = [];
+  const seen = new Set();
+  const sourceFailures = serverFailures.length ? serverFailures : latestFailedList;
+  for (const item of sourceFailures) {
+    const name = String(item && item.username || "").trim();
+    if (!name) continue;
+    const key = name.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      names.push(name);
+    }
+  }
+  if (!names.length) return null;
+  const mapEl = $("#map");
+  const depthEl = $("#depth");
+  const map = lastRunContext.map || fiveEMapFromServer || (mapEl ? String(mapEl.value || "") : "");
+  const maxDemos = depthEl ? Number(depthEl.value) : (lastRunContext.max_demos || 6);
+  return {
+    platform: activePlatform,
+    usernames: names.slice(0, 5),
+    map,
+    max_demos: Number.isFinite(maxDemos) ? maxDemos : 6,
+    mode: analysisMode
+  };
+}
+
+async function retryFailedPlayers() {
+  if (analysisBusy) return;
+  const payload = buildRetryFailedPayload();
+  if (!payload || !payload.usernames.length) return;
+  if (!payload.map && availableMapNames.length) {
+    payload.map = availableMapNames[0];
+  }
+  if (!payload.map) {
+    setStatus("缺少地图，请先选择地图");
+    return;
+  }
+  manualUsernames[payload.platform] = Array.from(
+    { length: 5 },
+    (_item, idx) => payload.usernames[idx] || ""
+  );
+  if (localAnalysisEnabled() && currentScoutMode() !== "manual") {
+    scoutModeByPlatform[payload.platform] = "manual";
+    updatePlatformControls();
+  }
+  for (let idx = 0; idx < 5; idx += 1) {
+    const input = $(`#u${idx}`);
+    if (input) input.value = payload.usernames[idx] || "";
+  }
+  const mapEl = $("#map");
+  if (mapEl && availableMapNames.includes(payload.map)) mapEl.value = payload.map;
+  await runAnalysis();
 }
 
 async function loadMaps() {
@@ -1109,7 +1843,9 @@ async function loadMaps() {
     for (const mapName of mapNames) {
       const option = document.createElement("option");
       option.value = String(mapName);
-      option.textContent = String(mapName);
+      option.textContent = typeof formatPrepMapName === "function"
+        ? (formatPrepMapName(String(mapName)) || String(mapName))
+        : String(mapName);
       select.appendChild(option);
     }
     updatePlatformControls();
@@ -1145,8 +1881,6 @@ function schedulePoll(epoch, delay = 2000) {
 
 function activateReplayView(viewKey) {
   if (!replayViews.has(viewKey)) return;
-  const targetView = replayViews.get(viewKey);
-  const changed = activeViewKey !== null && activeViewKey !== viewKey;
   activeViewKey = viewKey;
   for (const [key, view] of replayViews) {
     const active = key === viewKey;
@@ -1154,14 +1888,13 @@ function activateReplayView(viewKey) {
     view.button.classList.toggle("active", active);
     view.button.setAttribute("aria-pressed", String(active));
   }
+  const isPrep = viewKey === "prep";
   const sideControls = $(".view-side-controls");
-  if (sideControls) sideControls.hidden = viewKey === "prep";
-  if (changed && targetView && targetView.player) {
-    clock.elapsed = 0;
-    clock.playing = true;
-    clock.last = null;
-    updateClockControls();
-  }
+  if (sideControls) sideControls.hidden = isPrep;
+  const grenadeBtn = $("#grenade-filter");
+  if (grenadeBtn) grenadeBtn.hidden = isPrep;
+  updateGlobalControlsVisibility();
+  updateClockControls();
   drawAll();
 }
 
@@ -1211,6 +1944,7 @@ function removePrepViewTab() {
     activeViewKey = null;
     const nextKey = replayViews.keys().next().value;
     if (nextKey) activateReplayView(nextKey);
+    else updateGlobalControlsVisibility();
   }
 }
 
@@ -1232,6 +1966,7 @@ function syncPrepViewTab() {
     if (panel) panel.hidden = true;
     if (empty) empty.hidden = false;
   }
+  updateGlobalControlsVisibility();
 }
 
 function registerReplayView(viewKey, label, panel, player, color = "", accessibleLabel = label) {
@@ -1270,15 +2005,90 @@ function registerReplayView(viewKey, label, panel, player, color = "", accessibl
   return view;
 }
 
-// Pre-match panel rendering lives in static/prep.js so the live page and
-// the offline preview share one implementation.
+function findReplayViewKeyForPrepPlayer(player) {
+  if (!player) return null;
+  const steamId = String(player.steam_id || "").trim();
+  const nickname = String(player.nickname || "").trim().toLowerCase();
+  for (const [domain, entry] of players.entries()) {
+    const data = entry && entry.data;
+    if (!data) continue;
+    if (steamId && String(data.steamid || "").trim() === steamId) return `buy:${domain}`;
+    if (nickname && String(data.username || "").trim().toLowerCase() === nickname) {
+      return `buy:${domain}`;
+    }
+  }
+  return null;
+}
 
-function applyPrepPanel(data) {
-  // prep.js may be missing when this module is loaded on its own.
+function buildPrepRenderOptions(keepHidden) {
+  return {
+    keepHidden,
+    mapOptions: availableMapNames,
+    expandedKeys: prepExpandedKeys,
+    pinnedKeys: pinnedPriorityKeys,
+    canPinPriority: localAnalysisEnabled() && automaticScoutMode() && !analysisBusy,
+    getReplayViewKey: findReplayViewKeyForPrepPlayer,
+    onToggleExpand(key, open) {
+      if (open) prepExpandedKeys.add(key);
+      else prepExpandedKeys.delete(key);
+    },
+    onTogglePriority(player) {
+      const key = typeof prepPlayerKey === "function"
+        ? prepPlayerKey(player)
+        : String(player && (player.steam_id || player.nickname) || "");
+      if (!key) return;
+      if (pinnedPriorityKeys.has(key)) pinnedPriorityKeys.delete(key);
+      else pinnedPriorityKeys.add(key);
+      lastPrepRenderSignature = "";
+      applyPrepPanel(lastPrepData, { force: true });
+    },
+    onOpenReplay(viewKey) {
+      activateReplayView(viewKey);
+    }
+  };
+}
+
+function applyPrepPanel(data, options = {}) {
   if (typeof renderPrepPanel !== "function") return;
+  lastPrepData = data && data.available ? data : null;
   const keepHidden = activeViewKey !== null && activeViewKey !== "prep";
-  prepAvailable = Boolean(renderPrepPanel(data, { keepHidden }));
+  const loadedKeys = [...players.keys()].sort().join(",");
+  const signature = data && data.available
+    ? `${JSON.stringify(data)}|${loadedKeys}|${keepHidden}|${[...pinnedPriorityKeys].sort().join(",")}`
+    : "null";
+  if (!options.force && signature === lastPrepRenderSignature && signature !== "null") {
+    return;
+  }
+  lastPrepRenderSignature = signature;
+  prepAvailable = Boolean(renderPrepPanel(data, buildPrepRenderOptions(keepHidden)));
   syncPrepViewTab();
+}
+
+async function applyPrepMap(map) {
+  const value = String(map || "");
+  if (!value) {
+    setStatus("请先选择比赛地图");
+    return;
+  }
+  const button = $("#prep-map-start");
+  if (button) button.disabled = true;
+  try {
+    const result = await requestJSON("/api/pwa/pregame-map", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ map: value, start: true })
+    });
+    setStatus(`已选 ${result && result.map ? result.map : value}，开始分析…`);
+  } catch (error) {
+    setStatus(`选择地图失败：${error.message}`);
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+async function handlePrepMapStart() {
+  const select = $("#prep-map-select");
+  await applyPrepMap(select ? String(select.value || "") : "");
 }
 
 function prepSupportedForActivePlatform() {
@@ -1298,7 +2108,7 @@ async function refreshPrepPanel(epoch = pollEpoch) {
     const data = await requestJSON(url);
     if (epoch !== pollEpoch) return;
     applyPrepPanel(data);
-  } catch (error) {
+  } catch (_error) {
     if (epoch !== pollEpoch) return;
     applyPrepPanel(null);
   }
@@ -1320,16 +2130,26 @@ function resetResults() {
   activeViewKey = null;
   pistolRounds = [];
   pistolPlayer = null;
+  buyAllRounds = [];
+  buyAllPlayer = null;
   nextColor = 0;
   serverFailures = [];
   uiFailures = new Map();
+  latestProgressList = [];
+  latestResultsList = [];
+  latestFailedList = [];
+  latestTotalPlayers = 0;
+
   const cards = $("#cards");
   const switcher = $("#view-switcher");
   const toolbar = $("#view-toolbar");
-  const legend = $("#pistol-legend");
+  const pistolLegend = $("#pistol-legend");
   const pistol = $("#pistol");
+  const buyAllLegend = $("#buy-all-legend");
+  const buyAll = $("#buy-all");
   const verifyPanel = $("#pwa-verify-panel");
   const empty = $("#empty-state");
+
   if (cards) cards.replaceChildren();
   if (verifyPanel) {
     verifyPanel.replaceChildren();
@@ -1340,18 +2160,25 @@ function resetResults() {
     switcher.hidden = true;
   }
   if (toolbar) toolbar.hidden = true;
-  if (legend) legend.replaceChildren();
+  if (pistolLegend) pistolLegend.replaceChildren();
   if (pistol) pistol.hidden = true;
+  if (buyAllLegend) buyAllLegend.replaceChildren();
+  if (buyAll) buyAll.hidden = true;
+
   const keepPrep = prepSupportedForActivePlatform() && prepAvailable;
   const prepPanel = $("#prep-panel");
   if (prepPanel) prepPanel.hidden = !keepPrep;
   if (empty) empty.hidden = keepPrep;
   const sideControls = $(".view-side-controls");
   if (sideControls) sideControls.hidden = false;
+  const grenadeBtn = $("#grenade-filter");
+  if (grenadeBtn) grenadeBtn.hidden = false;
   clock.elapsed = 0;
   clock.last = null;
   setSide("CT");
+  updateGlobalControlsVisibility();
   renderFailures();
+  renderProgressPlayers();
 }
 
 async function cancelAnalysis() {
@@ -1398,10 +2225,18 @@ async function runAnalysis() {
   setAnalysisBusy(true);
   try {
     accessKey = key && typeof key.value === "string" ? key.value.trim() : "";
+    const selectedMap = mapSelect ? mapSelect.value : "";
+    const maxDemos = depth ? Number(depth.value) : 6;
+    lastRunContext = {
+      platform: activePlatform,
+      map: selectedMap,
+      mode: analysisMode,
+      max_demos: maxDemos
+    };
     const body = {
       usernames: enteredNames(),
-      map: mapSelect ? mapSelect.value : "",
-      max_demos: depth ? Number(depth.value) : 6,
+      map: selectedMap,
+      max_demos: maxDemos,
       mode: analysisMode
     };
     const options = {
@@ -1413,7 +2248,6 @@ async function runAnalysis() {
       await requestJSON("/api/pwa/manual/analyze", options);
     } else if (localAnalysisEnabled()) await requestJSON("/api/analyze", options);
     else await requestProtectedJSON("/api/analyze", options);
-    fiveEUseAnalysisStatus = activePlatform === "5e" && localAnalysisEnabled();
     lastKnownAnalysisRunning = true;
     pollEpoch += 1;
     clearPollTimer();
@@ -1425,9 +2259,6 @@ async function runAnalysis() {
       lastKnownAnalysisRunning = true;
       pollEpoch += 1;
       clearPollTimer();
-      // This tab may still contain the previous run. Clear it before adopting
-      // the task started in another tab, otherwise matching domains are
-      // mistaken for already-loaded current results.
       resetResults();
       setStatus("已有分析正在运行，正在恢复进度…");
       await poll(pollEpoch);
@@ -1437,6 +2268,30 @@ async function runAnalysis() {
     setStatus(`错误：${error.message}`);
     setAnalysisBusy(false);
   }
+}
+
+function ensureBuyAllPlayer(data) {
+  if (buyAllPlayer) return;
+  const canvas = $("#buy-all-canvas");
+  const buyAll = $("#buy-all");
+  if (!canvas || !buyAll) return;
+  const player = new ReplayPlayer(canvas, {
+    radar: data.radar,
+    transform: data.transform,
+    rounds: buyAllRounds,
+    side: currentSide,
+    rtype: "Buy"
+  });
+  player.setGrenadeFilter(grenadeFilterMode);
+  try {
+    registerReplayView("buy-all", "常规局（全员）", buyAll, player, "#5d86ff");
+  } catch (error) {
+    player.destroy();
+    throw error;
+  }
+  buyAllPlayer = player;
+  allPlayers.push(buyAllPlayer);
+  sideTargets.push({ player: buyAllPlayer, rtype: "Buy" });
 }
 
 function ensurePistolPlayer(data) {
@@ -1452,6 +2307,9 @@ function ensurePistolPlayer(data) {
     side: currentSide,
     rtype: "Pistol"
   });
+  if (typeof player.setGrenadeFilter === "function") {
+    player.setGrenadeFilter(grenadeFilterMode);
+  }
   try {
     registerReplayView("pistol", "手枪局（全员）", pistol, player, "#5d86ff");
   } catch (error) {
@@ -1463,18 +2321,66 @@ function ensurePistolPlayer(data) {
   sideTargets.push({ player: pistolPlayer, rtype: "Pistol" });
 }
 
-function addLegendItem(username, color) {
-  const legend = $("#pistol-legend");
-  if (!legend) return;
-  const item = document.createElement("span");
-  item.className = "legend-item";
-  const swatch = document.createElement("i");
-  swatch.className = "legend-swatch";
-  swatch.style.backgroundColor = color;
-  const label = document.createElement("span");
-  label.textContent = username;
-  item.append(swatch, label);
-  legend.appendChild(item);
+function syncLegendStates(legendSelector, replayPlayer) {
+  const legend = $(legendSelector);
+  if (!legend || !replayPlayer || !legend.children) return;
+  for (const item of legend.children) {
+    const key = item.dataset && item.dataset.playerKey;
+    if (!key) continue;
+    const visible = !replayPlayer.hiddenPlayers || !replayPlayer.hiddenPlayers.has(key);
+    item.setAttribute("aria-pressed", String(visible));
+  }
+}
+
+function toggleLegendPlayer(replayPlayer, legendSelector, domain) {
+  if (!replayPlayer || typeof replayPlayer.setPlayerVisible !== "function") return;
+  const currentlyHidden = Boolean(
+    replayPlayer.hiddenPlayers && replayPlayer.hiddenPlayers.has(domain)
+  );
+  replayPlayer.setPlayerVisible(domain, currentlyHidden);
+  syncLegendStates(legendSelector, replayPlayer);
+  drawAll();
+}
+
+function soloLegendPlayer(replayPlayer, legendSelector, domain) {
+  if (!replayPlayer || typeof replayPlayer.setSoloPlayer !== "function") return;
+  replayPlayer.setSoloPlayer(domain);
+  syncLegendStates(legendSelector, replayPlayer);
+  drawAll();
+}
+
+function addLegendItem(username, color, domain = "") {
+  const targets = [
+    ["#pistol-legend", () => pistolPlayer],
+    ["#buy-all-legend", () => buyAllPlayer]
+  ];
+  for (const [selector, getPlayer] of targets) {
+    const legend = $(selector);
+    if (!legend) continue;
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "legend-item";
+    item.title = "点击隐藏/显示，双击或 Shift+点击单独显示";
+    item.setAttribute("aria-pressed", "true");
+    if (domain) item.dataset.playerKey = domain;
+    const swatch = document.createElement("i");
+    swatch.className = "legend-swatch";
+    swatch.style.backgroundColor = color;
+    const label = document.createElement("span");
+    label.textContent = username;
+    item.append(swatch, label);
+    if (domain) {
+      item.addEventListener("click", event => {
+        const targetPlayer = getPlayer();
+        if (event && event.shiftKey) soloLegendPlayer(targetPlayer, selector, domain);
+        else toggleLegendPlayer(targetPlayer, selector, domain);
+      });
+      item.addEventListener("dblclick", () => {
+        soloLegendPlayer(getPlayer(), selector, domain);
+      });
+    }
+    legend.appendChild(item);
+  }
 }
 
 function stat(label, value, suffix = "") {
@@ -1501,20 +2407,21 @@ function buildPlayerCard(data, username, color) {
   const stats = document.createElement("div");
   stats.className = "stats";
   const combat = data.combat_stats || {};
+  const roundCount = data.round_count ?? (Array.isArray(data.rounds) ? data.rounds.length : 0);
   stats.append(
     stat("K/D", combat.kd),
-    stat("AWP 持有率", combat.awp_rate, "%"),
-    stat("有效回合", data.round_count ?? (Array.isArray(data.rounds) ? data.rounds.length : 0))
+    stat("起狙率", combat.awp_rate, "%"),
+    stat("常规局", roundCount, " 局")
   );
   const buyLabel = document.createElement("span");
   buyLabel.className = "buy-label";
-  buyLabel.textContent = "Buy";
+  buyLabel.textContent = "常规局";
   heading.append(title, stats, buyLabel);
 
   const canvas = document.createElement("canvas");
   canvas.className = "replay-canvas";
   canvas.dataset.rtype = "Buy";
-  canvas.setAttribute("aria-label", `${username} Buy 回放`);
+  canvas.setAttribute("aria-label", `${username} 常规局回放`);
   card.append(heading, canvas);
   return { card, canvas };
 }
@@ -1523,8 +2430,6 @@ async function addPlayer(result, epoch = pollEpoch) {
   if (epoch !== pollEpoch) return;
   const domain = String(result && result.domain || "");
   if (!domain || players.has(domain) || loadingDomains.has(domain)) return;
-  // Capture the per-run loading set. resetResults() replaces the global set;
-  // an older in-flight request must not unlock or mutate the next run.
   const runLoadingDomains = loadingDomains;
   const runFetchControllers = playerFetchControllers;
   const fetchController = new AbortController();
@@ -1556,21 +2461,30 @@ async function addPlayer(result, epoch = pollEpoch) {
       side: currentSide,
       rtype: "Buy"
     });
+    if (typeof buyPlayer.setGrenadeFilter === "function") {
+      buyPlayer.setGrenadeFilter(grenadeFilterMode);
+    }
     try {
+      ensureBuyAllPlayer(data);
       ensurePistolPlayer(data);
       const cards = $("#cards");
       if (!cards) throw new Error("页面缺少玩家卡片容器");
       cards.appendChild(card);
       allPlayers.push(buyPlayer);
       sideTargets.push({ player: buyPlayer, rtype: "Buy" });
-      registerReplayView(`buy:${domain}`, username, card, buyPlayer, color, `${username} 购买局`);
+      registerReplayView(`buy:${domain}`, username, card, buyPlayer, color, `${username} 常规局`);
       players.set(domain, { data, buyPlayer, color });
 
       for (const round of data.rounds) {
-        if (round && round.rtype === "Pistol") pistolRounds.push({ ...round, color });
+        if (!round) continue;
+        if (round.rtype === "Pistol") pistolRounds.push({ ...round, color, playerKey: domain });
+        else if (round.rtype === "Buy") buyAllRounds.push({ ...round, color, playerKey: domain });
       }
-      addLegendItem(username, color);
+      addLegendItem(username, color, domain);
       uiFailures.delete(username);
+      if (prepAvailable && lastPrepData) {
+        applyPrepPanel(lastPrepData, { force: true });
+      }
       drawAll();
     } catch (error) {
       buyPlayer.destroy();
@@ -1605,9 +2519,10 @@ async function poll(epoch = pollEpoch) {
       : "";
     const manualIdleStatus = localAnalysisEnabled() &&
       !automaticMode && !analysisStatus
-      ? "输入对手用户名" : "";
+      ? "请输入对手用户名" : "";
     setStatus(manualIdleStatus || concisePlatformStatus ||
       resultStatus.message || status.message || resultStatus.status || "");
+
     const cancelling = status.phase === "cancelling" ||
       resultStatus.status === "cancelling";
     const activeAnalysis = perfectWorld
@@ -1629,7 +2544,12 @@ async function poll(epoch = pollEpoch) {
           ))
         : ["running", "cancelling"].includes(status.status));
     const running = platformRunning || Boolean(status.analysis_busy);
-    renderAnalysisProgress(resultStatus, running);
+
+    if (status.map) fiveEMapFromServer = String(status.map);
+    if (resultStatus.map) {
+      lastRunContext.map = String(resultStatus.map);
+    }
+
     if (automaticMode && (perfectWorld || localFiveE) && status.map) {
       const mapSelect = $("#map");
       if (mapSelect && availableMapNames.includes(String(status.map))) {
@@ -1640,7 +2560,7 @@ async function poll(epoch = pollEpoch) {
       const signer = status.signer && typeof status.signer === "object"
         ? status.signer : {};
       pwaSignerReady = Boolean(signer.ready);
-      pwaSignerMessage = String(signer.message || "正在检测组件…");
+      pwaSignerMessage = String(signer.message || "正在检测完美平台…");
       if (typeof status.auto_analyze === "boolean") {
         pwaAutoAnalyze = status.auto_analyze;
         pwaAutoAnalyzeSynced = true;
@@ -1661,12 +2581,15 @@ async function poll(epoch = pollEpoch) {
       updatePlatformControls();
       const emptyTitle = $("#empty-title");
       if (automaticMode && emptyTitle && status.phase === "awaiting_confirmation") {
-        emptyTitle.textContent = "确认对手";
+        emptyTitle.textContent = "已识别对手，点击开始分析";
+      } else if (emptyTitle) {
+        emptyTitle.textContent = "等待对局";
       }
     } else if (localFiveE) {
       fiveEManualFallback = automaticMode && Boolean(status.manual_fallback);
       fiveENeedsExecutable = automaticMode && Boolean(status.needs_executable);
       fiveEExecutableMessage = String(status.message || "未找到 5E 客户端");
+      fiveEConnectionCode = String(status.connection_code || "");
       fiveENeedsMap = automaticMode && Boolean(status.needs_map);
       if (typeof status.auto_analyze === "boolean") {
         fiveEAutoAnalyze = status.auto_analyze;
@@ -1684,9 +2607,11 @@ async function poll(epoch = pollEpoch) {
       updatePlatformControls();
       const emptyTitle = $("#empty-title");
       if (automaticMode && emptyTitle && status.phase === "awaiting_confirmation") {
-        emptyTitle.textContent = "确认对手";
+        emptyTitle.textContent = "已识别对手，点击开始分析";
       } else if (automaticMode && emptyTitle && status.phase === "awaiting_team_selection") {
-        emptyTitle.textContent = "选择你的队伍";
+        emptyTitle.textContent = "请在左侧选择你的队伍";
+      } else if (emptyTitle) {
+        emptyTitle.textContent = "等待对局";
       }
       const reportedMode = analysisStatus ? analysisStatus.mode : status.mode;
       if (!fiveEModeSyncPending && configVersionAtStart === fiveEConfigVersion &&
@@ -1694,10 +2619,13 @@ async function poll(epoch = pollEpoch) {
         setAnalysisMode(reportedMode);
       }
     }
+
     if (running && !lastKnownAnalysisRunning && players.size > 0) {
       resetResults();
     }
+    const wasRunning = lastKnownAnalysisRunning;
     lastKnownAnalysisRunning = running;
+
     if (!perfectWorld && !localFiveE && running &&
         (resultStatus.mode === "normal" || resultStatus.mode === "fast")) {
       setAnalysisMode(resultStatus.mode);
@@ -1706,9 +2634,17 @@ async function poll(epoch = pollEpoch) {
       cancellable: activeAnalysis && !cancelling,
       cancelling
     });
+
     serverFailures = Array.isArray(resultStatus.failed) ? resultStatus.failed : [];
-    let retryNeeded = false;
     const results = Array.isArray(resultStatus.results) ? resultStatus.results : [];
+    renderAnalysisProgress(resultStatus, running);
+
+    if (wasRunning && !running && results.length > 0 &&
+        (resultStatus.status === "done" || status.phase === "ready")) {
+      playCompletionChime();
+    }
+
+    let retryNeeded = false;
     const hasVerifyOnlyResults =
       results.some(item => item && item.verify_only) ||
       Boolean(resultStatus && resultStatus.verify_only_result);
@@ -1735,10 +2671,6 @@ async function poll(epoch = pollEpoch) {
     }
     renderFailures();
 
-    const completedLocalFiveE = localFiveE && analysisStatus && !platformRunning &&
-      ["done", "error", "cancelled"].includes(analysisStatus.status);
-    if (completedLocalFiveE) fiveEUseAnalysisStatus = false;
-
     if (running) schedulePoll(epoch, perfectWorld ? 1000 : 2000);
     else if (retryNeeded) schedulePoll(epoch, 2500);
     else if (perfectWorld) schedulePoll(epoch, status.phase === "error" ? 3000 : 1500);
@@ -1752,8 +2684,42 @@ async function poll(epoch = pollEpoch) {
   }
 }
 
+function applySavedPrefsOnBoot() {
+  const prefs = loadPrefs();
+  if (localAnalysisEnabled()) {
+    if (prefs.platform === "5e" || prefs.platform === "perfectworld") {
+      activePlatform = prefs.platform;
+    }
+    if (prefs.scoutModeByPlatform && typeof prefs.scoutModeByPlatform === "object") {
+      for (const p of ["5e", "perfectworld"]) {
+        if (prefs.scoutModeByPlatform[p] === "auto" || prefs.scoutModeByPlatform[p] === "manual") {
+          scoutModeByPlatform[p] = prefs.scoutModeByPlatform[p];
+        }
+      }
+    }
+    if (prefs.analysisMode === "normal" || prefs.analysisMode === "fast") {
+      analysisMode = prefs.analysisMode;
+    } else {
+      analysisMode = "fast";
+    }
+  } else if (prefs.analysisMode === "normal" || prefs.analysisMode === "fast") {
+    analysisMode = prefs.analysisMode;
+  }
+  if (PLAYBACK_SPEEDS.includes(Number(prefs.playbackSpeed))) {
+    clock.speed = Number(prefs.playbackSpeed);
+  }
+  if (typeof prefs.soundAlert === "boolean") {
+    soundAlertEnabled = prefs.soundAlert;
+  }
+  const depthInput = $("#depth");
+  if (depthInput && Number.isFinite(Number(prefs.maxDemos))) {
+    const clamped = Math.max(1, Math.min(10, Math.round(Number(prefs.maxDemos))));
+    depthInput.value = String(clamped);
+  }
+}
+
 function boot() {
-  // Optional controls are isolated so a stale template cannot block core startup.
+  applySavedPrefsOnBoot();
   try { wireControls(); } catch (error) { console.error("Control setup failed", error); }
   const runButton = $("#run");
   const keyInput = $("#key");
@@ -1769,26 +2735,26 @@ function boot() {
   }
   if (depthInput) {
     depthInput.addEventListener("change", () => {
+      savePrefs();
+      updateSettingsSummary();
       if (!automaticScoutMode()) return;
       if (activePlatform === "perfectworld") void configurePerfectWorld();
       else if (activePlatform === "5e") void configureFiveE();
     });
   }
-  // Viewing current progress and the latest completed replay is public. The
-  // access key is only read when the visitor starts a new analysis.
   publicMonitoringEnabled = true;
   void (async () => {
     await loadMaps();
-    if (activePlatform === "5e" && automaticScoutMode()) {
-      fiveEManualFallback = false;
+    if (localAnalysisEnabled() && automaticScoutMode()) {
       updatePlatformControls();
-      setStatus("正在连接…");
+      setStatus("正在连接客户端…");
       try {
-        await configureFiveE();
-      } catch (error) {
-        fiveEManualFallback = true;
+        if (activePlatform === "perfectworld") await configurePerfectWorld();
+        else await configureFiveE();
+      } catch (_error) {
+        if (activePlatform === "5e") fiveEManualFallback = true;
         updatePlatformControls();
-        setStatus("自动连接失败，请切换手动模式");
+        setStatus("自动连接失败，可切换手动模式");
       }
     }
     void poll(pollEpoch);
@@ -1809,10 +2775,14 @@ if (typeof module !== "undefined") {
     runAnalysis, cancelAnalysis,
     connectWithEnteredKey, setPlatform, setScoutMode, updatePlatformControls,
     showPerfectWorldTargets, showAutomaticTargets, runPerfectWorldAnalysis,
+    handlePrepMapStart, applyPrepMap,
     selectPerfectWorldDirectory, selectFiveEExecutable,
     runFiveEAutomaticAnalysis, renderFiveETeamOptions,
     progressForStep, progressFromMessage, renderAnalysisProgress,
-    // renderPrepPanel itself lives in static/prep.js and stays global here.
     applyPrepPanel, refreshPrepPanel,
+    setGrenadeFilter, toggleLegendPlayer, soloLegendPlayer,
+    handleManualPaste, handleGlobalKeydown, friendlyStatusMessage,
+    buildRetryFailedPayload, retryFailedPlayers, loadPrefs, savePrefs,
+    clearDemoCache, checkAppUpdate, requestServerShutdown
   };
 }

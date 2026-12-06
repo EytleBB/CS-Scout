@@ -77,6 +77,8 @@ class ReplayPlayer {
     this.side = options.side || "CT";
     this.rtype = options.rtype || "Buy";
     this.disabled = new Set();
+    this.hiddenPlayers = new Set();
+    this.grenadeFilter = "all";
     this.destroyed = false;
     this.imgReady = false;
     this.imgFailed = false;
@@ -114,14 +116,54 @@ class ReplayPlayer {
     return finiteNumber(px) && finiteNumber(py) ? [px, py] : null;
   }
 
-  _rounds() {
+  _unfilteredRounds() {
     return this.allRounds.filter(round => round && round.side === this.side &&
       round.rtype === this.rtype && !this.disabled.has(round.round_id));
+  }
+
+  _rounds() {
+    return this._unfilteredRounds().filter(
+      round => !round.playerKey || !this.hiddenPlayers.has(round.playerKey)
+    );
   }
 
   setFilter(side, rtype) {
     this.side = side;
     this.rtype = rtype;
+  }
+
+  setGrenadeFilter(mode) {
+    if (mode === "all" || mode === "utility" || mode === "none") {
+      this.grenadeFilter = mode;
+    }
+  }
+
+  setPlayerVisible(playerKey, visible) {
+    const key = String(playerKey || "");
+    if (!key) return;
+    if (visible) this.hiddenPlayers.delete(key);
+    else this.hiddenPlayers.add(key);
+  }
+
+  showAllPlayers() {
+    this.hiddenPlayers.clear();
+  }
+
+  setSoloPlayer(playerKey) {
+    const key = String(playerKey || "");
+    if (!key) return null;
+    const keys = new Set();
+    for (const round of this.allRounds) {
+      if (round && round.playerKey) keys.add(String(round.playerKey));
+    }
+    const others = [...keys].filter(candidate => candidate !== key);
+    const alreadySolo = !this.hiddenPlayers.has(key) &&
+      others.length > 0 &&
+      others.every(candidate => this.hiddenPlayers.has(candidate));
+    this.hiddenPlayers.clear();
+    if (alreadySolo) return null;
+    for (const other of others) this.hiddenPlayers.add(other);
+    return key;
   }
 
   toggleRound(roundId, enabled) {
@@ -212,7 +254,17 @@ class ReplayPlayer {
       }
     }
 
-    for (const round of this._rounds()) {
+    const activeRounds = this._rounds();
+    if (activeRounds.length === 0 && this.imgReady) {
+      const unfilteredCount = this._unfilteredRounds().length;
+      const hint = unfilteredCount > 0
+        ? "已隐藏全部玩家，点击上方名字恢复"
+        : `当前阵营（${this.side}）暂无${this.rtype === "Pistol" ? "手枪局" : "常规局"}数据`;
+      this._drawEmptyHint(hint);
+      return;
+    }
+
+    for (const round of activeRounds) {
       const color = typeof round.color === "string" && round.color ?
         round.color : (SIDE_COLOR[this.side] || SIDE_COLOR.CT);
       for (const grenade of (Array.isArray(round.grenades) ? round.grenades : [])) {
@@ -259,7 +311,9 @@ class ReplayPlayer {
 
   _drawGrenade(grenade, gameTime) {
     if (!grenade || !finiteNumber(grenade.throw_t) || !finiteNumber(grenade.land_t)) return;
+    if (this.grenadeFilter === "none") return;
     const type = grenade.type;
+    if (this.grenadeFilter === "utility" && type !== "smoke" && type !== "molotov") return;
     const color = NADE_COLOR[type] || "#ffffff";
     if (gameTime >= grenade.throw_t && gameTime < grenade.land_t) {
       const arc = Array.isArray(grenade.arc) ? grenade.arc : [];
@@ -387,6 +441,33 @@ class ReplayPlayer {
     ctx.moveTo(point[0] + size, point[1] - size);
     ctx.lineTo(point[0] - size, point[1] + size);
     ctx.stroke();
+    ctx.restore();
+  }
+
+  _drawEmptyHint(message) {
+    const ctx = this.ctx;
+    if (!ctx || typeof ctx.fillText !== "function") return;
+    const cx = this.cv.width / 2;
+    const cy = this.cv.height / 2;
+    ctx.save();
+    ctx.font = "600 18px 'Microsoft YaHei', system-ui, sans-serif";
+    const measured = typeof ctx.measureText === "function"
+      ? ctx.measureText(message).width
+      : message.length * 16;
+    const boxW = Math.min(this.cv.width - 40, measured + 40);
+    const boxH = 44;
+    ctx.fillStyle = "rgba(18, 18, 18, 0.82)";
+    ctx.beginPath();
+    if (typeof ctx.roundRect === "function") {
+      ctx.roundRect(cx - boxW / 2, cy - boxH / 2, boxW, boxH, 10);
+    } else {
+      ctx.rect(cx - boxW / 2, cy - boxH / 2, boxW, boxH);
+    }
+    ctx.fill();
+    ctx.fillStyle = "#e6e6e6";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(message, cx, cy);
     ctx.restore();
   }
 }

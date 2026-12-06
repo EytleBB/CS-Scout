@@ -1,7 +1,9 @@
 import copy
+import functools
 import json
 import os, sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -371,6 +373,7 @@ def test_index_contains_unified_replay_layout():
     r = c.get("/")
     assert r.status_code == 200
     html = r.get_data(as_text=True)
+    assert "/static/style.css" in html
     assert 'id="speed-1"' in html
     assert 'id="speed-2"' in html
     assert 'id="speed-4"' in html
@@ -382,10 +385,13 @@ def test_index_contains_unified_replay_layout():
     assert 'id="view-switcher"' in html
     assert 'id="view-toolbar"' in html
     assert 'role="group" aria-label="回放视图选择"' in html
+    assert 'id="buy-all"' in html
+    assert 'id="buy-all-canvas"' in html
     assert 'id="pistol"' in html
     assert 'id="pistol-canvas"' in html
     assert 'class="replay-canvas"' in html
     assert 'id="cards"' in html
+    assert 'id="settings-drawer"' in html
     assert 'id="mode-normal"' in html
     assert 'id="mode-fast"' in html
     normal_start = html.index('<button id="mode-normal"')
@@ -393,8 +399,11 @@ def test_index_contains_unified_replay_layout():
     assert 'data-analysis-mode="normal"' in normal_tag
     assert 'class="active"' in normal_tag
     assert 'aria-pressed="true"' in normal_tag
-    assert html.index('id="mode-normal"') < html.index('id="run"')
-    assert "max-height: min(72dvh, calc(100dvh - var(--header-height) - 190px), 760px)" in html
+    assert html.index('id="run"') < html.index('id="settings-drawer"')
+    css_resp = c.get("/static/style.css")
+    assert css_resp.status_code == 200
+    css = css_resp.get_data(as_text=True)
+    assert "max-height: min(72dvh, calc(100dvh - var(--header-height) - 190px), 760px)" in css
     assert "<h2>扫描设置</h2>" not in html
     assert "<h1>对手回放分析</h1>" not in html
     assert "20 秒战术窗口" not in html
@@ -429,10 +438,16 @@ def test_index_places_platform_switch_above_shared_map_controls(monkeypatch):
     assert 'id="platform-actions"' in html
     assert 'data-five-e-only' in html
     assert 'id="pwa-hint"' not in html
-    assert '<label id="player-input-label" for="u0">对手</label>' in html
+    assert 'id="player-input-label"' in html and '>对手</label>' in html
     assert '<button id="run" type="button">开始分析</button>' in html
-    assert '<strong id="empty-title">等待分析</strong>' in html
-    assert 'id="empty-description"' not in html
+    assert '<strong id="empty-title">等待对局</strong>' in html
+    assert 'id="settings-drawer"' in html
+    assert 'id="cache-clear-btn"' in html
+    assert 'id="check-update-btn"' in html
+    assert 'id="shutdown-server-btn"' in html
+    fast_start = html.index('<button id="mode-fast"')
+    fast_tag = html[fast_start:html.index(">", fast_start)]
+    assert 'aria-pressed="true"' in fast_tag
     assert 'class="sidebar-scroll"' in html
     assert 'id="progress-panel"' in html
     assert 'id="progress-track"' in html
@@ -960,10 +975,11 @@ def test_frontend_registers_button_switched_replay_views():
     response = c.get("/static/app.js")
     assert response.status_code == 200
     source = response.get_data(as_text=True)
+    assert 'registerReplayView("buy-all", "常规局（全员）"' in source
     assert 'registerReplayView("pistol", "手枪局（全员）"' in source
-    assert 'registerReplayView(`buy:${domain}`, username, card, buyPlayer, color, `${username} 购买局`)' in source
+    assert 'registerReplayView(`buy:${domain}`, username, card, buyPlayer, color, `${username} 常规局`)' in source
     assert 'button.setAttribute("aria-pressed", String(active))' in source
-    assert 'const activeView = replayViews.get(activeViewKey)' in source
+    assert 'replayViews.get(activeViewKey)' in source
     assert 'clock = { elapsed: 0, playing: true, speed: 2' in source
     assert 'requestProtectedJSON("/api/analyze"' in source
     assert 'requestJSON("/api/status")' in source
@@ -1641,3 +1657,230 @@ def test_pwa_auth_routes_and_verify_only_config_are_local_only(
     assert qr["qr_image_data_url"].startswith("data:image/svg+xml;base64,")
     assert client.post("/api/pwa/auth/cancel").status_code == 200
     assert client.post("/api/pwa/auth/clear").status_code == 200
+
+
+def test_pwa_pregame_map_route_forwards_to_service(monkeypatch):
+    calls = []
+
+    class FakeService:
+        def choose_pregame_map(self, map_name, *, start=True):
+            calls.append((map_name, start))
+            if map_name == "not_a_map":
+                return {"error": "不支持的地图"}, 400
+            return {"accepted": True, "map": map_name, "start": start}, 200
+
+    monkeypatch.setattr(web_server, "_pwa_service", FakeService())
+    monkeypatch.setattr(web_server.config, "LOCAL_MODE", True)
+    monkeypatch.setattr(web_server.config, "HOST", "127.0.0.1")
+    client = web_server.app.test_client()
+
+    response = client.post(
+        "/api/pwa/pregame-map",
+        json={"map": "de_dust2", "start": True},
+    )
+    assert response.status_code == 200
+    assert response.get_json() == {
+        "accepted": True, "map": "de_dust2", "start": True
+    }
+    assert response.headers["Cache-Control"] == "no-store"
+    assert calls == [("de_dust2", True)]
+
+    rejected = client.post(
+        "/api/pwa/pregame-map", json={"map": "not_a_map"}
+    )
+    assert rejected.status_code == 400
+
+    assert client.post(
+        "/api/pwa/pregame-map", json={"map": 123}
+    ).status_code == 400
+    assert client.post(
+        "/api/pwa/pregame-map", json={"map": "de_dust2", "start": "yes"}
+    ).status_code == 400
+
+
+def test_version_and_update_check_routes(monkeypatch):
+    c = web_server.app.test_client()
+    ver = c.get("/api/version")
+    assert ver.status_code == 200
+    assert ver.headers["Cache-Control"] == "no-store"
+    assert ver.get_json()["version"] == web_server.config.APP_VERSION
+
+    monkeypatch.setattr(web_server.config, "LOCAL_MODE", False)
+    assert c.get("/api/update-check").status_code == 404
+
+    monkeypatch.setattr(web_server.config, "LOCAL_MODE", True)
+    monkeypatch.setattr(web_server.config, "HOST", "127.0.0.1")
+
+    class FakeResp:
+        status_code = 200
+        def json(self):
+            return {
+                "tag_name": "v9.9.9",
+                "html_url": "https://github.com/EytleBB/CS-Scout/releases/tag/v9.9.9",
+            }
+
+    monkeypatch.setattr(web_server.requests, "get", lambda *a, **kw: FakeResp())
+    up = c.get("/api/update-check?force=1")
+    assert up.status_code == 200
+    data = up.get_json()
+    assert data["checked"] is True
+    assert data["has_update"] is True
+    assert data["latest"] == "9.9.9"
+
+    def fail_get(*a, **kw):
+        raise OSError("offline")
+
+    monkeypatch.setattr(web_server.requests, "get", fail_get)
+    down = c.get("/api/update-check?force=1")
+    assert down.status_code == 200
+    assert down.get_json()["checked"] is False
+    assert down.get_json()["has_update"] is False
+    assert down.get_json()["error"]
+
+
+def test_local_cache_inspection_and_clear(monkeypatch, tmp_path, isolated_web_state):
+    demo_dir = tmp_path / "demos_5e"
+    pwa_dir = tmp_path / "demos_pwa"
+    (demo_dir / "alpha").mkdir(parents=True)
+    (pwa_dir / "shared").mkdir(parents=True)
+    (demo_dir / "alpha" / "match1.dem").write_bytes(b"a" * 1024)
+    (demo_dir / ".demo_index.json").write_text("{}", encoding="utf-8")
+    (pwa_dir / "shared" / "match2.dem").write_bytes(b"b" * 2048)
+    (demo_dir / "keep.txt").write_text("do-not-delete", encoding="utf-8")
+
+    monkeypatch.setattr(web_server.config, "LOCAL_MODE", False)
+    client = web_server.app.test_client()
+    assert client.get("/api/local/cache").status_code == 404
+
+    monkeypatch.setattr(web_server.config, "LOCAL_MODE", True)
+    monkeypatch.setattr(web_server.config, "HOST", "127.0.0.1")
+    monkeypatch.setattr(web_server.config, "DEMO_DIR", str(demo_dir))
+    monkeypatch.setenv("CS_SCOUT_PWA_DEMO_DIR", str(pwa_dir))
+
+    info = client.get("/api/local/cache").get_json()
+    assert info["demo_bytes"] == 3072
+    assert info["file_count"] == 2
+    assert info["busy"] is False
+
+    assert client.post("/api/local/cache/clear").status_code == 403
+
+    with web_server.state_lock:
+        web_server.state["status"] = "running"
+    assert client.post(
+        "/api/local/cache/clear", headers={"X-CS-Scout-Request": "1"}
+    ).status_code == 409
+
+    with web_server.state_lock:
+        web_server.state["status"] = "idle"
+    cleared = client.post(
+        "/api/local/cache/clear", headers={"X-CS-Scout-Request": "1"}
+    )
+    assert cleared.status_code == 200
+    body = cleared.get_json()
+    assert body["cleared_files"] == 3
+    assert body["freed_bytes"] == 3072
+    assert body["remaining_bytes"] == 0
+    assert (demo_dir / "keep.txt").is_file()
+
+
+def test_local_shutdown_requires_local_marker_and_idle(monkeypatch, isolated_web_state):
+    monkeypatch.setattr(web_server.config, "LOCAL_MODE", True)
+    monkeypatch.setattr(web_server.config, "HOST", "127.0.0.1")
+    stopped = []
+
+    class FakeServer:
+        def shutdown(self):
+            stopped.append(True)
+
+    monkeypatch.setattr(web_server, "_active_server", FakeServer())
+    client = web_server.app.test_client()
+    assert client.post("/api/local/shutdown").status_code == 403
+
+    with web_server.state_lock:
+        web_server.state["status"] = "running"
+    assert client.post(
+        "/api/local/shutdown", headers={"X-CS-Scout-Request": "1"}
+    ).status_code == 409
+
+    with web_server.state_lock:
+        web_server.state["status"] = "idle"
+    resp = client.post("/api/local/shutdown", headers={"X-CS-Scout-Request": "1"})
+    assert resp.status_code == 200
+    assert resp.get_json()["status"] == "shutting_down"
+    deadline = time.monotonic() + 2.0
+    while not stopped and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert stopped == [True]
+
+
+def test_fivee_analyze_forwards_priority_players(monkeypatch, isolated_web_state):
+    monkeypatch.setattr(web_server.config, "LOCAL_MODE", True)
+    monkeypatch.setattr(web_server.config, "HOST", "127.0.0.1")
+    monkeypatch.setattr(web_server.maps, "available_maps", lambda: ["de_mirage"])
+
+    class FakeService:
+        def analysis_payload(self, *, map_override=""):
+            targets = [{
+                "username": f"Opp{i}",
+                "domain": f"opp-{i}",
+                "steamid": f"7656119800000000{i}",
+            } for i in range(5)]
+            return {
+                "usernames": [t["username"] for t in targets],
+                "player_hints": targets,
+                "map": map_override or "de_mirage",
+                "max_demos": 4,
+                "mode": "fast",
+            }
+        def apply_selected_map(self, _m): pass
+        def mark_analysis_started(self, _id): pass
+        def mark_analysis_start_failed(self): pass
+
+    captured = []
+    class FakeThread:
+        def __init__(self, target, args=(), daemon=None):
+            captured.append((target, args))
+        def start(self): pass
+
+    monkeypatch.setattr(web_server, "_fivee_service", FakeService())
+    monkeypatch.setattr(web_server, "threading", SimpleNamespace(Thread=FakeThread))
+    client = web_server.app.test_client()
+    res = client.post("/api/5e/analyze", json={
+        "map": "de_mirage",
+        "priority_players": ["76561198000000003"],
+    })
+    assert res.status_code == 200
+    assert len(captured) == 1
+    target_fn, _args = captured[0]
+    assert isinstance(target_fn, functools.partial)
+    assert target_fn.keywords["player_priorities"] == [0.0, 0.0, 0.0, 100.0, 0.0]
+
+
+def test_pwa_analyze_forwards_priority_players(monkeypatch, isolated_web_state):
+    monkeypatch.setattr(web_server.config, "LOCAL_MODE", True)
+    monkeypatch.setattr(web_server.config, "HOST", "127.0.0.1")
+    calls = []
+
+    class FakeService:
+        def request_analysis(self, *, priority_players=None):
+            calls.append(priority_players)
+            return {"accepted": True, "phase": "queued"}
+
+        def snapshot(self):
+            return {"phase": "ready"}
+
+    monkeypatch.setattr(web_server, "_pwa_service", FakeService())
+    client = web_server.app.test_client()
+
+    r1 = client.post("/api/pwa/analyze", json={"priority_players": ["76561198000000001"]})
+    assert r1.status_code == 200
+    assert calls == [["76561198000000001"]]
+
+    # Wait briefly for ownership monitor thread to release token before empty-body test
+    deadline = time.monotonic() + 2.0
+    while web_server._pwa_analysis_token is not None and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+    r2 = client.post("/api/pwa/analyze")
+    assert r2.status_code == 200
+    assert calls == [["76561198000000001"], None]
