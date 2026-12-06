@@ -312,3 +312,25 @@ command live in `reference/README.md`.
 | Directory | Upstream | Notes |
 |-----------|----------|-------|
 | `reference/cs-match-helper/` | `Bamlax/cs-match-helper` | Tauri 2 + Vue 3 desktop app (CS 匹配助手): 5E / Perfect World warmup match data, player stats, radar compare, DeepSeek pre-match analysis |
+
+---
+
+## Repository Layout & File Placement (简洁存放规范)
+
+Keep the repository root minimal and self-explanatory. Every new file must go into its designated directory instead of accumulating in the root:
+
+| Directory / Root | Allowed Contents |
+|---|---|
+| Repo root | Only top-level metadata & entrypoints: `README.md`, `CLAUDE.md`, `LICENSE`, `SECURITY.md`, `THIRD_PARTY_NOTICES.md`, `VERSION`, `.gitignore`, `.gitattributes`, `.env.example`. Do **not** place scripts, release notes, logs, temp outputs, or duplicate assets at root. |
+| `server/` | Flask web server (`web_server.py`), 5E monitor/prep, demo parsers, static assets (`static/`), templates (`templates/`), and tests (`tests/`). |
+| `perfectworld_experiment/` | Perfect World adapter, auth/IPC cache/WatchStage client, `native/`, and tests (`tests/`). |
+| `windows/` | Windows player packaging, installer, launcher, diagnostics, and package verification scripts. |
+| `tools/` | Standalone debugging, diagnostic, and legacy 1.0 offline scripts (e.g. `debug_api_diagnose.py`, `watch_5e_live.py`). |
+| `docs/` | Release notes (`docs/release-notes/`), known issues (`docs/KNOWN_ISSUES.md`), specs and plans (`docs/superpowers/`). |
+| `radar/`, `deploy/`, `reference/` | Static grenade SVGs (`radar/icons/`), VPS deploy files, and read-only third-party study checkouts. |
+
+### Hygiene Rules
+
+1. **No duplicate assets**: Keep each static asset in one canonical path (e.g. `server/static/logo.webp`), never keep backup copies at root.
+2. **Generated / temporary files stay untracked and cleaned**: Virtual environments (`.venv/`, `.venv-*/`), pytest temp dirs (`.pytest-tmp*`, `.pytest_cache/`), generated maps (`server/data/maps/`), downloaded demos (`*.dem`, `*.zip`), logs (`*.log`), and build outputs (`dist/`) must never be committed. Run pytest with a disposable `--basetemp` (or system temp) and remove temporary directories afterward.
+3. **Branch hygiene**: Delete remote feature/release branches once merged into `main` or superseded; keep `origin` clean with `main` and version tags (`v*`).

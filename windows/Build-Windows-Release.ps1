@@ -641,7 +641,6 @@ try {
     $requiredFiles = @(
         "LICENSE",
         "README.md",
-        "RELEASE_NOTES_v2.1.1.md",
         "SECURITY.md",
         "THIRD_PARTY_NOTICES.md",
         "VERSION",

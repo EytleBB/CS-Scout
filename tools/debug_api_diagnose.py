@@ -1,7 +1,13 @@
 """诊断 5E 玩家在指定地图上是否有可下载 demo；不会下载文件。"""
 
 import argparse
+from pathlib import Path
 import sys
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+for entry in (REPO_ROOT, REPO_ROOT / "server"):
+    if str(entry) not in sys.path:
+        sys.path.insert(0, str(entry))
 
 from server.api_client import DemoLookupError, get_demos_by_domain, search_player
 

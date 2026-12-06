@@ -5,6 +5,7 @@ __pycache__/
 *.pyd
 venv/
 .venv/
+.venv-*/
 .pwa-venv/
 *.egg-info/
 .pytest_cache/
