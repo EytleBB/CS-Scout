@@ -101,7 +101,7 @@ foreach ($fileName in @("Install-CS-Scout.cmd", "Start-CS-Scout.cmd")) {
 }
 
 foreach ($fileName in @(
-    "Install-CS-Scout.ps1", "Start-CS-Scout.ps1",
+    "Install-CS-Scout.ps1", "Start-CS-Scout.ps1", "Collect-Diagnostics.ps1",
     "Windows-Privilege.ps1", "Verify-Windows-Package.ps1"
 )) {
     $tokens = $null

@@ -359,7 +359,7 @@ function Assert-StagedRuntimeIntegrity([string]$PackageRoot, [string]$ArchiveNam
     }
 
     $powerShellFiles = @(Get-ChildItem -LiteralPath (Join-Path $PackageRoot "windows") -Filter "*.ps1" -File)
-    Assert-True ($powerShellFiles.Count -eq 4) "The staged Windows workflow must contain exactly four packaged PowerShell scripts."
+    Assert-True ($powerShellFiles.Count -eq 5) "The staged Windows workflow must contain exactly five packaged PowerShell scripts."
     foreach ($scriptFile in $powerShellFiles) {
         $tokens = $null
         $parseErrors = $null
@@ -379,7 +379,7 @@ function Assert-StagedRuntimeIntegrity([string]$PackageRoot, [string]$ArchiveNam
         & $pythonCmd.Source -c $probeScript 2>$null
         if ($LASTEXITCODE -eq 0) {
             $smokeScript = "import os, sys; root = os.path.abspath(sys.argv[1]); srv = os.path.join(root, 'server'); cwd = os.path.abspath(os.getcwd()); sys.path = [root, srv] + [p for p in sys.path if p and os.path.abspath(p) not in (cwd, root, srv)]; import web_server, fivee_monitor, fivee_prep, perfectworld_experiment.web_server, perfectworld_experiment.ipc_cache, perfectworld_experiment.pwa_auth, perfectworld_experiment.pwa_web_api, perfectworld_experiment.watch_stage; print('Staged package imports: OK')"
-            & $pythonCmd.Source -c $smokeScript $PackageRoot
+            & $pythonCmd.Source -B -c $smokeScript $PackageRoot
             Assert-True ($LASTEXITCODE -eq 0) "Staged package import smoke check failed."
         }
     }
