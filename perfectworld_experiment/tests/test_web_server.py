@@ -955,6 +955,17 @@ def test_ipc_pregame_shows_10_players_immediately_and_uses_watch_stage_signal_fo
         service.stop()
 
 
+def _install_fake_maps(monkeypatch, tmp_path, *map_names):
+    """Provide temporary map metadata so CI passes without generated map assets."""
+    maps_dir = tmp_path / "maps"
+    for name in map_names:
+        meta = maps_dir / name / "meta.json"
+        meta.parent.mkdir(parents=True, exist_ok=True)
+        meta.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr("perfectworld_experiment.web_server.MAPS_DIR", maps_dir)
+    return maps_dir
+
+
 def _ipc_pregame_service(
     monkeypatch,
     tmp_path,
@@ -972,6 +983,7 @@ def _ipc_pregame_service(
     from perfectworld_experiment.player_stats import PlayerStats
     from perfectworld_experiment.pwa_auth import PerfectWorldAuthManager
 
+    _install_fake_maps(monkeypatch, tmp_path, "de_dust2")
     monkeypatch.setattr(
         "perfectworld_experiment.native_signer.get_dll_status",
         lambda **_kwargs: {
@@ -1444,11 +1456,16 @@ def test_age_stale_ipc_roster_is_recovered_when_watch_stage_players_match(
         service.stop()
 
 
-def test_choose_pregame_map_validates_map_and_wait_state():
+def test_choose_pregame_map_validates_map_and_wait_state(monkeypatch, tmp_path):
+    _install_fake_maps(monkeypatch, tmp_path, "de_dust2")
     service = AutoScoutService(max_demos=3)
     body, status = service.choose_pregame_map("not_a_map", start=True)
     assert status == 400
     assert "地图" in body["error"]
+
+    body, status = service.choose_pregame_map("de_mirage", start=True)
+    assert status == 400
+    assert "地图资源不存在" in body["error"]
 
     body, status = service.choose_pregame_map("de_dust2", start=True)
     assert status == 409
