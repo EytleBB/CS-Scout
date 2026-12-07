@@ -1,4 +1,5 @@
 """CSAI 2.0 pipeline — parse opponent demos into per-player replay JSON."""
+import inspect
 import json
 import logging
 import math
@@ -43,6 +44,27 @@ class AnalysisCancelled(RuntimeError):
 def _raise_if_cancelled(cancel_event):
     if cancel_event is not None and cancel_event.is_set():
         raise AnalysisCancelled("分析已取消")
+
+
+def _accepts_window_kwargs(fn):
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return "window_start_s" in sig.parameters and "window_end_s" in sig.parameters
+
+
+def _call_with_window(fn, *args, window_start_s=0.0, window_end_s=None):
+    if _accepts_window_kwargs(fn):
+        return fn(
+            *args,
+            window_start_s=window_start_s,
+            window_end_s=window_end_s,
+        )
+    return fn(*args)
 
 
 def _path_is_within(base_dir, path):
@@ -736,7 +758,11 @@ def _validated_player_hint(username, hint):
 def _run_normal(
     usernames, map_name, max_demos=10, progress_cb=None, result_cb=None,
     player_hints=None, cancel_event=None,
+    window_start_s=0.0, window_end_s=None,
 ):
+    window_start_s, window_end_s = config.normalize_time_window(
+        window_start_s, window_end_s
+    )
     total = len(usernames)
     dl_queue = Queue(maxsize=10)
 
@@ -896,7 +922,13 @@ def _run_normal(
             demf[i].append(item["dem_file"])
             cb(4, f"解析 demo {len(demf[i])}...")
             try:
-                records = parse.parse_demo(item["dem_file"], item["steamid"])
+                records = _call_with_window(
+                    parse.parse_demo,
+                    item["dem_file"],
+                    item["steamid"],
+                    window_start_s=window_start_s,
+                    window_end_s=window_end_s,
+                )
                 records = assemble_round_offset(records or [], item["dem_idx"])
             except Exception:
                 log.exception("Demo parse failed unexpectedly: %s", item["dem_file"])
@@ -928,8 +960,13 @@ def _run_normal(
             cstats = cstats or DEFAULT_COMBAT_STATS.copy()
 
             try:
-                pj = player_json.build(name, item["domain"], item["steamid"],
-                                       map_name, rounds, cstats)
+                pj = _call_with_window(
+                    player_json.build,
+                    name, item["domain"], item["steamid"],
+                    map_name, rounds, cstats,
+                    window_start_s=window_start_s,
+                    window_end_s=window_end_s,
+                )
                 pj["demos_found"] = item["demos_found"]
                 os.makedirs(config.OUTPUT_DIR, exist_ok=True)
                 jpath = _safe_join(
@@ -959,6 +996,7 @@ def _run_normal(
 
     os.makedirs(config.OUTPUT_DIR, exist_ok=True)
     summary = {"map":map_name,"max_demos":max_demos,"mode":"normal",
+               "window_start_s":window_start_s,"window_end_s":window_end_s,
                "failed":failed,"results":results}
     summary_path = _safe_join(config.OUTPUT_DIR, "analysis_summary.json")
     _write_json_atomic(
@@ -971,8 +1009,12 @@ def _run_normal(
 def run(
     usernames, map_name, max_demos=10, progress_cb=None, result_cb=None,
     player_hints=None, cancel_event=None,
+    window_start_s=0.0, window_end_s=None,
 ):
     """Run the stable pipeline within one bounded demo-storage task."""
+    window_start_s, window_end_s = config.normalize_time_window(
+        window_start_s, window_end_s
+    )
     budget = _begin_task_storage()
     try:
         return _run_normal(
@@ -980,6 +1022,8 @@ def run(
             progress_cb=progress_cb, result_cb=result_cb,
             player_hints=player_hints,
             cancel_event=cancel_event,
+            window_start_s=window_start_s,
+            window_end_s=window_end_s,
         )
     finally:
         _finish_task_storage(budget)
@@ -1187,24 +1231,41 @@ def _group_parse_targets(states, parse_covered, context, demo_order, dem_files):
     return groups
 
 
-def _parse_fast_demo_group_worker(dem_file, targets):
+def _parse_fast_demo_group_worker(
+    dem_file, targets, window_start_s=0.0, window_end_s=None
+):
     """Parse one demo once for every player who shares it.
 
     ``targets`` holds ``(player_index, steamid, demo_order, file_order)`` tuples.
     A single target delegates to the original single-player worker so the
     all-solo case keeps exactly the previous behaviour and cost.
     """
+    window_start_s, window_end_s = config.normalize_time_window(
+        window_start_s, window_end_s
+    )
     if len(targets) == 1:
         player_index, steamid, demo_order, file_order, _dem_file = targets[0]
-        entry = _parse_fast_demo_worker(steamid, demo_order, file_order, dem_file)
+        entry = _call_with_window(
+            _parse_fast_demo_worker,
+            steamid,
+            demo_order,
+            file_order,
+            dem_file,
+            window_start_s=window_start_s,
+            window_end_s=window_end_s,
+        )
         return [{**entry, "player_index": player_index}]
 
     steamids = [steamid for _index, steamid, _order, _file, _path in targets]
     records_by = {}
     stats_by = {}
     try:
-        records_by, parser, events, classified_by = parse.parse_demo_multi(
-            dem_file, steamids
+        records_by, parser, events, classified_by = _call_with_window(
+            parse.parse_demo_multi,
+            dem_file,
+            steamids,
+            window_start_s=window_start_s,
+            window_end_s=window_end_s,
         )
     except Exception:
         log.exception("Shared demo parse failed unexpectedly: %s", dem_file)
@@ -1234,14 +1295,24 @@ def _parse_fast_demo_group_worker(dem_file, targets):
     ]
 
 
-def _parse_fast_demo_worker(steamid, demo_order, file_order, dem_file):
+def _parse_fast_demo_worker(
+    steamid, demo_order, file_order, dem_file,
+    window_start_s=0.0, window_end_s=None,
+):
     """Process-safe CPU task; all arguments and results are picklable."""
+    window_start_s, window_end_s = config.normalize_time_window(
+        window_start_s, window_end_s
+    )
     parser = None
     events = None
     classified = None
     try:
-        records, parser, events, classified = parse.parse_demo_with_context(
-            dem_file, steamid
+        records, parser, events, classified = _call_with_window(
+            parse.parse_demo_with_context,
+            dem_file,
+            steamid,
+            window_start_s=window_start_s,
+            window_end_s=window_end_s,
         )
         records = records or []
     except Exception:
@@ -1265,8 +1336,13 @@ def _parse_fast_demo_worker(steamid, demo_order, file_order, dem_file):
     }
 
 
-def _build_fast_result(context, entries, map_name):
+def _build_fast_result(
+    context, entries, map_name, window_start_s=0.0, window_end_s=None
+):
     """Assemble completed demo work in original list/member order."""
+    window_start_s, window_end_s = config.normalize_time_window(
+        window_start_s, window_end_s
+    )
     rounds = []
     parsed_stats = []
     for dem_idx, entry in enumerate(sorted(
@@ -1292,9 +1368,12 @@ def _build_fast_result(context, entries, map_name):
     cstats = cstats or DEFAULT_COMBAT_STATS.copy()
 
     try:
-        pj = player_json.build(
+        pj = _call_with_window(
+            player_json.build,
             context["username"], context["domain"], context["steamid"],
             map_name, rounds, cstats,
+            window_start_s=window_start_s,
+            window_end_s=window_end_s,
         )
         pj["demos_found"] = context["demos_found"]
         os.makedirs(config.OUTPUT_DIR, exist_ok=True)
@@ -1489,6 +1568,7 @@ def _run_fast(
     usernames, map_name, max_demos=10, progress_cb=None, result_cb=None,
     download_workers=None, parse_workers=None, player_hints=None,
     cancel_event=None, player_priorities=None,
+    window_start_s=0.0, window_end_s=None,
 ):
     """Run discovery, downloads and parsing concurrently.
 
@@ -1501,6 +1581,9 @@ def _run_fast(
     even though progress and incremental results may finish out of order.
     """
     _raise_if_cancelled(cancel_event)
+    window_start_s, window_end_s = config.normalize_time_window(
+        window_start_s, window_end_s
+    )
     total = len(usernames)
     download_order = _priority_download_order(usernames, player_priorities)
     priority_rank = {
@@ -1564,7 +1647,11 @@ def _run_fast(
         emit_progress(i, context["username"], 5, "生成回放数据...")
         try:
             result, reason = _build_fast_result(
-                context, state["entries"], map_name
+                context,
+                state["entries"],
+                map_name,
+                window_start_s=window_start_s,
+                window_end_s=window_end_s,
             )
         except Exception as exc:
             log.exception(
@@ -1784,7 +1871,11 @@ def _run_fast(
                             states[target_index]["parse_pending"] += 1
                         try:
                             parse_future = parse_pool.submit(
-                                _parse_fast_demo_group_worker, dem_file, targets,
+                                _parse_fast_demo_group_worker,
+                                dem_file,
+                                targets,
+                                window_start_s,
+                                window_end_s,
                             )
                         except Exception:
                             # A crashed/broken process pool rejects new work.
@@ -1830,6 +1921,8 @@ def _run_fast(
         "map": map_name,
         "max_demos": max_demos,
         "mode": "fast",
+        "window_start_s": window_start_s,
+        "window_end_s": window_end_s,
         "failed": failed,
         "results": results,
     }
@@ -1848,8 +1941,12 @@ def run_fast(
     usernames, map_name, max_demos=10, progress_cb=None, result_cb=None,
     download_workers=None, parse_workers=None, player_hints=None,
     cancel_event=None, player_priorities=None,
+    window_start_s=0.0, window_end_s=None,
 ):
     """Run the fast pipeline within one bounded demo-storage task."""
+    window_start_s, window_end_s = config.normalize_time_window(
+        window_start_s, window_end_s
+    )
     budget = _begin_task_storage()
     try:
         return _run_fast(
@@ -1859,6 +1956,8 @@ def run_fast(
             player_hints=player_hints,
             cancel_event=cancel_event,
             player_priorities=player_priorities,
+            window_start_s=window_start_s,
+            window_end_s=window_end_s,
         )
     finally:
         _finish_task_storage(budget)

@@ -1485,3 +1485,33 @@ def test_choose_pregame_map_validates_map_and_wait_state(monkeypatch, tmp_path):
         assert service._manual_start_match_key is None
     finally:
         service._clear_pregame_map_wait("pending:de_dust2:test")
+
+
+def test_auto_scout_service_configure_and_request_analysis_time_window(monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(
+        "perfectworld_experiment.web_server.native_signer.get_dll_status",
+        lambda force=False: {"ready": True, "code": "ready", "message": "ok", "path": None, "source": None},
+    )
+    service = AutoScoutService(max_demos=3)
+    assert service.snapshot()["window_start_s"] == 0.0
+    assert service.snapshot()["window_end_s"] == 20.0
+
+    configured = service.configure(max_demos=4, window_start_s=15, window_end_s=45)
+    assert configured == {
+        "max_demos": 4,
+        "busy": False,
+        "window_start_s": 15.0,
+        "window_end_s": 45.0,
+    }
+    assert service.snapshot()["window_start_s"] == 15.0
+    assert service.snapshot()["window_end_s"] == 45.0
+
+    service._update(phase="awaiting_confirmation")
+    queued = service.request_analysis(window_start_s=10, window_end_s=40)
+    assert queued["accepted"] is True
+    assert service._pending_window == (10.0, 40.0)
+
+    with pytest.raises(ValueError):
+        service.configure(max_demos=4, window_start_s=45, window_end_s=15)

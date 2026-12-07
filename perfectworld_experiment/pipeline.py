@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+import inspect
 import json
 import multiprocessing
 import os
@@ -61,6 +62,39 @@ def _load_cs_scout_modules():
     import player_json
 
     return combat, maps, parse, player_json
+
+
+def _normalize_time_window(
+    window_start_s: float | None = 0.0,
+    window_end_s: float | None = None,
+) -> tuple[float, float]:
+    server_path = str(SERVER_DIR)
+    if server_path not in sys.path:
+        sys.path.insert(0, server_path)
+    import config
+
+    return config.normalize_time_window(window_start_s, window_end_s)
+
+
+def _accepts_window_kwargs(fn) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return "window_start_s" in sig.parameters and "window_end_s" in sig.parameters
+
+
+def _call_with_window(fn, *args, window_start_s: float, window_end_s: float):
+    if _accepts_window_kwargs(fn):
+        return fn(
+            *args,
+            window_start_s=window_start_s,
+            window_end_s=window_end_s,
+        )
+    return fn(*args)
 
 
 def _write_json_atomic(path: Path, payload: object) -> None:
@@ -138,8 +172,11 @@ def _parse_player_output(
     normalized_map: str,
     result_dir: str,
     demos_found: int,
+    window_start_s: float = 0.0,
+    window_end_s: float | None = None,
 ) -> tuple[int, dict[str, object] | None, dict[str, str] | None]:
     """Picklable worker: parse one player's demos and write its final JSON."""
+    start_s, end_s = _normalize_time_window(window_start_s, window_end_s)
     combat, _maps, parse, player_json = _load_cs_scout_modules()
     rounds: list[dict] = []
     parsed_stats: list[dict] = []
@@ -151,8 +188,12 @@ def _parse_player_output(
                 combat, "parse_combat_stats_from_context"
             ):
                 try:
-                    records, parser, events, classified = parse.parse_demo_with_context(
-                        dem_file, player.steamid
+                    records, parser, events, classified = _call_with_window(
+                        parse.parse_demo_with_context,
+                        dem_file,
+                        player.steamid,
+                        window_start_s=start_s,
+                        window_end_s=end_s,
                     )
                 except Exception:
                     records, parser, events, classified = [], None, None, None
@@ -168,7 +209,13 @@ def _parse_player_output(
                     stats = None
             else:
                 try:
-                    records = parse.parse_demo(dem_file, player.steamid) or []
+                    records = _call_with_window(
+                        parse.parse_demo,
+                        dem_file,
+                        player.steamid,
+                        window_start_s=start_s,
+                        window_end_s=end_s,
+                    ) or []
                 except Exception:
                     records = []
                 try:
@@ -192,13 +239,16 @@ def _parse_player_output(
 
     cstats = combat.aggregate_combat_stats(parsed_stats) or DEFAULT_COMBAT_STATS.copy()
     domain = f"pwa_{player.steamid}"
-    payload = player_json.build(
+    payload = _call_with_window(
+        player_json.build,
         player.nickname,
         domain,
         player.steamid,
         normalized_map,
         rounds,
         cstats,
+        window_start_s=start_s,
+        window_end_s=end_s,
     )
     payload["platform"] = "perfectworld"
     payload["demos_found"] = demos_found
@@ -246,6 +296,8 @@ def run(
     downloader: Callable[..., list[str]] = download_and_extract,
     require_public_dns: bool = True,
     progress: Callable[[str], None] | None = None,
+    window_start_s: float = 0.0,
+    window_end_s: float | None = None,
 ) -> dict[str, object]:
     safe_steamid = validate_steamid(steamid)
     normalized_map = normalize_map_name(map_name)
@@ -253,6 +305,7 @@ def run(
         raise ValueError(f"不支持的地图：{map_name}")
     if not 1 <= int(max_demos) <= 10:
         raise ValueError("max_demos 必须在 1 到 10 之间")
+    start_s, end_s = _normalize_time_window(window_start_s, window_end_s)
 
     combat, maps, parse, player_json = _load_cs_scout_modules()
     maps.load_map(normalized_map)
@@ -286,7 +339,13 @@ def run(
         for dem_file in dem_files:
             emit(f"正在解析 Demo {demo_index + 1}/{len(demos)}…")
             try:
-                records = parse.parse_demo(dem_file, safe_steamid) or []
+                records = _call_with_window(
+                    parse.parse_demo,
+                    dem_file,
+                    safe_steamid,
+                    window_start_s=start_s,
+                    window_end_s=end_s,
+                ) or []
             except Exception:
                 records = []
             try:
@@ -308,13 +367,16 @@ def run(
     cstats = combat.aggregate_combat_stats(parsed_stats) or DEFAULT_COMBAT_STATS.copy()
     domain = f"pwa_{safe_steamid}"
     display_name = (player_name or safe_steamid).strip() or safe_steamid
-    payload = player_json.build(
+    payload = _call_with_window(
+        player_json.build,
         display_name,
         domain,
         safe_steamid,
         normalized_map,
         rounds,
         cstats,
+        window_start_s=start_s,
+        window_end_s=end_s,
     )
     payload["platform"] = "perfectworld"
     payload["demos_found"] = len(demos)
@@ -326,6 +388,8 @@ def run(
         "platform": "perfectworld",
         "map": normalized_map,
         "max_demos": int(max_demos),
+        "window_start_s": start_s,
+        "window_end_s": end_s,
         "failed_matches": failed_matches,
         "results": [
             {
@@ -366,6 +430,8 @@ def run_roster(
     download_workers: int | None = None,
     parse_workers: int | None = None,
     cancel_event=None,
+    window_start_s: float = 0.0,
+    window_end_s: float | None = None,
 ) -> dict[str, object]:
     """Analyze a resolved roster with shared Demo downloads."""
     _raise_if_cancelled(cancel_event)
@@ -376,6 +442,7 @@ def run_roster(
         raise ValueError(f"不支持的地图：{map_name}")
     if not 1 <= int(max_demos) <= 10:
         raise ValueError("max_demos 必须在 1 到 10 之间")
+    start_s, end_s = _normalize_time_window(window_start_s, window_end_s)
 
     ordered_players: list[PerfectWorldPlayer] = []
     seen_players: set[str] = set()
@@ -714,6 +781,7 @@ def run_roster(
             accept_parse_result(_parse_player_output(
                 index, player, demos_and_files, normalized_map,
                 str(result_dir), demos_found,
+                start_s, end_s,
             ))
     elif parse_jobs:
         with ProcessPoolExecutor(
@@ -729,6 +797,8 @@ def run_roster(
                     normalized_map,
                     str(result_dir),
                     demos_found,
+                    start_s,
+                    end_s,
                 ): (index, player)
                 for index, player, demos_and_files, demos_found in parse_jobs
             }
@@ -759,6 +829,8 @@ def run_roster(
         "target_scope": target_scope,
         "map": normalized_map,
         "max_demos": int(max_demos),
+        "window_start_s": start_s,
+        "window_end_s": end_s,
         "targets_detected": len(ordered_players),
         "unique_demos_downloaded": len(download_cache),
         "workers": {

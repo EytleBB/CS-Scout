@@ -119,18 +119,37 @@ def classify_rounds_from_frame(rounds, df, target_sids):
     return result
 
 
-def parse_positions(parser, classified, target_steamid):
-    """Sample target's X/Y every SAMPLE_EVERY ticks across [fe, fe+WINDOW_S]
-    for each kept classified round. Returns per-round path lists."""
+def _resolve_window(window_start_s=0.0, window_end_s=None):
+    """Return validated (start_s, end_s, start_off_ticks, end_off_ticks)."""
+    start_s, end_s = config.normalize_time_window(window_start_s, window_end_s)
+    start_off = int(round(start_s * config.TICK_RATE))
+    end_off = int(round(end_s * config.TICK_RATE))
+    return start_s, end_s, start_off, end_off
+
+
+def parse_positions(
+    parser, classified, target_steamid, window_start_s=0.0, window_end_s=None
+):
+    """Sample target's X/Y every SAMPLE_EVERY ticks across
+    [fe + window_start_s, min(fe + window_end_s, end_tick)] for each kept
+    classified round. Returns per-round path lists with timestamps relative
+    to round_freeze_end."""
     sid = str(target_steamid)
     active = [r for r in classified if r.get("side") and r.get("rtype")]
+    _start_s, _end_s, start_off, end_off = _resolve_window(
+        window_start_s, window_end_s
+    )
     if not active:
         return []
-    span = config.WINDOW_S * config.TICK_RATE
     sample_ticks, tick_round = [], {}
     for r in active:
-        for t in range(r["fe_tick"], min(r["fe_tick"] + span, r["end_tick"]), config.SAMPLE_EVERY):
-            sample_ticks.append(t); tick_round[t] = r["official_num"]
+        lo = r["fe_tick"] + start_off
+        hi = min(r["fe_tick"] + end_off, r["end_tick"])
+        if lo >= hi:
+            continue
+        for t in range(lo, hi, config.SAMPLE_EVERY):
+            sample_ticks.append(t)
+            tick_round[t] = r["official_num"]
     if not sample_ticks:
         return []
     df = parser.parse_ticks(["X", "Y", "yaw", "steamid"], ticks=sample_ticks)
@@ -196,33 +215,53 @@ def load_grenade_frame(parser):
     return g
 
 
-def parse_grenades_for_rounds(parser, classified, target_steamid):
-    return grenades_from_frame(load_grenade_frame(parser), classified, target_steamid)
+def parse_grenades_for_rounds(
+    parser, classified, target_steamid, window_start_s=0.0, window_end_s=None
+):
+    return grenades_from_frame(
+        load_grenade_frame(parser),
+        classified,
+        target_steamid,
+        window_start_s=window_start_s,
+        window_end_s=window_end_s,
+    )
 
 
-def grenades_from_frame(g, classified, target_steamid):
-    """Select one target's grenades from an already decoded projectile frame."""
+def grenades_from_frame(
+    g, classified, target_steamid, window_start_s=0.0, window_end_s=None
+):
+    """Select one target's grenades from an already decoded projectile frame.
+
+    Always slices projectile rows from ``fe_tick`` (not ``fe_tick + start_off``)
+    up to ``min(fe_tick + end_off, end_tick)`` so ``_landing_index``,
+    ``throw_t``, ``land_t``, and ``expire_t`` remain exact, then keeps grenades
+    whose active lifespan overlaps ``[window_start_s, window_end_s)``.
+    """
     sid = str(target_steamid)
     active = [r for r in classified if r.get("side") and r.get("rtype")]
+    start_s, end_s, start_off, end_off = _resolve_window(
+        window_start_s, window_end_s
+    )
     if not active or g is None:
         return {}
     g = g[(g["steamid"] == sid) & g["grenade_type"].isin(_PROJ_TYPE.keys())
           & np.isfinite(g["tick"]) & np.isfinite(g["x"]) & np.isfinite(g["y"])]
     if g.empty:
         return {}
-    span = config.WINDOW_S * config.TICK_RATE
     out = {r["official_num"]: [] for r in active}
     # assign each projectile-tick row to a round window, then group per entity
     for r in active:
-        lo = r["fe_tick"]
-        hi = min(lo + span, r["end_tick"])
-        win = g[(g["tick"] >= lo) & (g["tick"] < hi)]
+        fe = r["fe_tick"]
+        hi = min(fe + end_off, r["end_tick"])
+        if fe + start_off >= hi:
+            continue
+        win = g[(g["tick"] >= fe) & (g["tick"] < hi)]
         if win.empty:
             continue
         for eid, grp in win.groupby("grenade_entity_id"):
             grp = grp.sort_values("tick")
             gtype = _PROJ_TYPE[grp["grenade_type"].iloc[0]]
-            arc = [[round((int(t) - lo) / config.TICK_RATE, 3), float(x), float(y)]
+            arc = [[round((int(t) - fe) / config.TICK_RATE, 3), float(x), float(y)]
                    for t, x, y in zip(grp["tick"], grp["x"], grp["y"])]
             # Projectile entities keep reporting their resting position long after
             # they land (smoke ~18s, decoy while beeping). Trim that stationary
@@ -232,17 +271,25 @@ def grenades_from_frame(g, classified, target_steamid):
             throw_t, land_t = arc[0][0], arc[-1][0]
             land = [arc[-1][1], arc[-1][2]]
             expire_t = round(land_t + _DUR[gtype], 3)
+            if expire_t < start_s or throw_t >= end_s:
+                continue
             out[r["official_num"]].append(
                 {"type": gtype, "throw_t": throw_t, "land_t": land_t,
                  "arc": arc, "land": land, "expire_t": expire_t})
     return out
 
-def parse_deaths_for_rounds(evts, classified, target_steamid):
-    """Per-round death time of the target (seconds from freeze_end), in-window
-    only. Dead players keep reporting a frozen position to the window end, so
-    death must come from player_death events. Returns {official_num: death_t}."""
+
+def _parse_death_records(
+    evts, classified, target_steamid, window_start_s=0.0, window_end_s=None
+):
+    """Return ``{official_num: (death_t, death_tick)}`` scanning from freeze_end
+    up to ``min(fe_tick + end_off, end_tick)`` so players killed before
+    ``window_start_s`` are still flagged as dead."""
     sid = str(target_steamid)
     active = [r for r in classified if r.get("side") and r.get("rtype")]
+    _start_s, _end_s, start_off, end_off = _resolve_window(
+        window_start_s, window_end_s
+    )
     out = {}
     if not active or not hasattr(evts, "get"):
         return out
@@ -263,15 +310,82 @@ def parse_deaths_for_rounds(evts, classified, target_steamid):
     dd = dd[np.isfinite(dd["tick"])]
     if dd.empty:
         return out
-    span = config.WINDOW_S * config.TICK_RATE
     for r in active:
-        lo = r["fe_tick"]
-        hi = min(lo + span, r["end_tick"])
+        fe = r["fe_tick"]
+        hi = min(fe + end_off, r["end_tick"])
+        if fe + start_off >= hi:
+            continue
         d = dd[(dd["user_steamid"] == sid) &
-               (dd["tick"] >= lo) & (dd["tick"] < hi)]
+               (dd["tick"] >= fe) & (dd["tick"] < hi)]
         if not d.empty:
-            out[r["official_num"]] = round((int(d["tick"].min()) - lo) / config.TICK_RATE, 3)
+            death_tick = int(d["tick"].min())
+            death_t = round((death_tick - fe) / config.TICK_RATE, 3)
+            out[r["official_num"]] = (death_t, death_tick)
     return out
+
+
+def parse_deaths_for_rounds(
+    evts, classified, target_steamid, window_start_s=0.0, window_end_s=None
+):
+    """Per-round death time of the target (seconds from freeze_end), scanning
+    from freeze_end up to window_end_s. Dead players keep reporting a frozen
+    position to the window end, so death must come from player_death events.
+    Returns {official_num: death_t}."""
+    records = _parse_death_records(
+        evts,
+        classified,
+        target_steamid,
+        window_start_s=window_start_s,
+        window_end_s=window_end_s,
+    )
+    return {num: dt for num, (dt, _tick) in records.items()}
+
+
+def _extract_death_positions(parser, pre_window_ticks_by_sid):
+    """Fetch ``[round(x, 1), round(y, 1)]`` at death ticks occurring prior to
+    ``window_start_s`` so replay can render an ``X`` marker even when
+    ``death_t < path[0][0]``."""
+    ticks = sorted({
+        int(tick)
+        for rounds_map in pre_window_ticks_by_sid.values()
+        for tick in rounds_map.values()
+    })
+    if not ticks:
+        return {}
+    try:
+        df = parser.parse_ticks(["X", "Y", "steamid"], ticks=ticks)
+    except Exception as exc:
+        log.warning("Could not sample pre-window death ticks: %s", exc)
+        return {}
+    if not isinstance(df, pd.DataFrame):
+        df = pd.DataFrame(df)
+    required = {"tick", "steamid", "X", "Y"}
+    if df.empty or not required.issubset(df.columns):
+        return {}
+    df = df.copy()
+    df["steamid"] = df["steamid"].astype(str)
+    df["tick"] = pd.to_numeric(df["tick"], errors="coerce")
+    df["X"] = pd.to_numeric(df["X"], errors="coerce")
+    df["Y"] = pd.to_numeric(df["Y"], errors="coerce")
+    df = df[
+        np.isfinite(df["tick"]) & np.isfinite(df["X"]) & np.isfinite(df["Y"])
+    ]
+    if df.empty:
+        return {}
+    coords = {}
+    for sid, tick, x, y in zip(df["steamid"], df["tick"], df["X"], df["Y"]):
+        coords[(sid, int(tick))] = [round(float(x), 1), round(float(y), 1)]
+    out = {}
+    for sid, rounds_map in pre_window_ticks_by_sid.items():
+        per_round = {}
+        for num, tick in rounds_map.items():
+            pos = coords.get((sid, int(tick)))
+            if pos is not None:
+                per_round[num] = pos
+        if per_round:
+            out[sid] = per_round
+    return out
+
 
 def _landing_index(arc):
     """Index of the projectile's resting point — the last sample where it still
@@ -285,10 +399,80 @@ def _landing_index(arc):
             last_moving = i
     return last_moving
 
-def parse_demo_with_context(path, target_steamid):
+
+def _merge_records(
+    positions,
+    nades,
+    deaths,
+    *,
+    death_positions=None,
+    classified=None,
+    start_off=0,
+    end_off=None,
+):
+    death_positions = death_positions or {}
+    out = []
+    seen_nums = set()
+    for r in positions:
+        num = r["official_num"]
+        seen_nums.add(num)
+        death_t = deaths.get(num)
+        entry = {
+            "side": r["side"],
+            "rtype": r["rtype"],
+            "official_num": num,
+            "path": r["path"],
+            "grenades": nades.get(num, []),
+            "death_t": death_t,
+        }
+        death_pos = death_positions.get(num)
+        if (
+            death_pos is None
+            and death_t is not None
+            and r["path"]
+            and death_t < r["path"][0][0]
+        ):
+            death_pos = [round(float(r["path"][0][1]), 1), round(float(r["path"][0][2]), 1)]
+        if death_pos is not None:
+            entry["death_pos"] = death_pos
+        out.append(entry)
+
+    # Include active rounds where the player died before window_start_s and
+    # has a known death_pos even if no post-death position ticks were present.
+    if classified and death_positions:
+        for r in classified:
+            if not (r.get("side") and r.get("rtype")):
+                continue
+            num = int(r["official_num"])
+            if num in seen_nums or num not in death_positions:
+                continue
+            fe = r["fe_tick"]
+            hi = min(fe + end_off, r["end_tick"]) if end_off is not None else r["end_tick"]
+            if fe + start_off >= hi:
+                continue
+            out.append({
+                "side": r["side"],
+                "rtype": r["rtype"],
+                "official_num": num,
+                "path": [],
+                "grenades": nades.get(num, []),
+                "death_t": deaths.get(num),
+                "death_pos": death_positions[num],
+            })
+        out.sort(key=lambda item: item["official_num"])
+    return out
+
+
+def parse_demo_with_context(
+    path, target_steamid, window_start_s=0.0, window_end_s=None
+):
     """Parse replay data and retain context reusable by combat statistics."""
     from demoparser2 import DemoParser
 
+    start_s, end_s, start_off, end_off = _resolve_window(
+        window_start_s, window_end_s
+    )
+    sid = str(target_steamid)
     p = DemoParser(path)
     evts = dict(p.parse_events(
         ["round_freeze_end", "round_announce_match_start", "round_end", "player_death"],
@@ -298,24 +482,46 @@ def parse_demo_with_context(path, target_steamid):
     if not rounds:
         log.warning("parse_demo failed %s: no valid round table", path)
         return [], p, evts, []
-    classified = classify_rounds(p, rounds, {str(target_steamid)})
-    positions = parse_positions(p, classified, target_steamid)
-    nades = parse_grenades_for_rounds(p, classified, target_steamid)
-    deaths = parse_deaths_for_rounds(evts, classified, target_steamid)
-    out = []
-    for r in positions:
-        out.append({"side": r["side"], "rtype": r["rtype"],
-                    "official_num": r["official_num"], "path": r["path"],
-                    "grenades": nades.get(r["official_num"], []),
-                    "death_t": deaths.get(r["official_num"])})
+    classified = classify_rounds(p, rounds, {sid})
+    positions = parse_positions(
+        p, classified, sid, window_start_s=start_s, window_end_s=end_s
+    )
+    nades = parse_grenades_for_rounds(
+        p, classified, sid, window_start_s=start_s, window_end_s=end_s
+    )
+    death_records = _parse_death_records(
+        evts, classified, sid, window_start_s=start_s, window_end_s=end_s
+    )
+    deaths = {num: dt for num, (dt, _tick) in death_records.items()}
+    pre_window_ticks = {
+        num: tick for num, (dt, tick) in death_records.items() if dt < start_s
+    }
+    death_positions = (
+        _extract_death_positions(p, {sid: pre_window_ticks}).get(sid, {})
+        if pre_window_ticks
+        else {}
+    )
+    out = _merge_records(
+        positions,
+        nades,
+        deaths,
+        death_positions=death_positions,
+        classified=classified,
+        start_off=start_off,
+        end_off=end_off,
+    )
     return out, p, evts, classified
 
 
-def parse_demo(path, target_steamid):
+def parse_demo(path, target_steamid, window_start_s=0.0, window_end_s=None):
     """Full single-demo parse: returns merged per-round dicts with path+grenades."""
+    start_s, end_s = config.normalize_time_window(window_start_s, window_end_s)
     try:
         records, _parser, _events, _classified = parse_demo_with_context(
-            path, target_steamid
+            path,
+            target_steamid,
+            window_start_s=start_s,
+            window_end_s=end_s,
         )
         return records
     except Exception as exc:
@@ -324,17 +530,7 @@ def parse_demo(path, target_steamid):
         return []
 
 
-def _merge_records(positions, nades, deaths):
-    return [
-        {"side": r["side"], "rtype": r["rtype"],
-         "official_num": r["official_num"], "path": r["path"],
-         "grenades": nades.get(r["official_num"], []),
-         "death_t": deaths.get(r["official_num"])}
-        for r in positions
-    ]
-
-
-def parse_demo_multi(path, steamids):
+def parse_demo_multi(path, steamids, window_start_s=0.0, window_end_s=None):
     """Parse one demo for several targets in a single decode pass.
 
     Several opponents frequently appear in the same match, so decoding the same
@@ -344,6 +540,9 @@ def parse_demo_multi(path, steamids):
     """
     from demoparser2 import DemoParser
 
+    start_s, end_s, start_off, end_off = _resolve_window(
+        window_start_s, window_end_s
+    )
     targets = [str(sid) for sid in dict.fromkeys(steamids)]
     p = DemoParser(path)
     evts = dict(p.parse_events(
@@ -361,13 +560,49 @@ def parse_demo_multi(path, steamids):
     )
     grenade_frame = load_grenade_frame(p)
 
-    results: dict[str, list] = {}
+    positions_by: dict[str, list] = {}
+    nades_by: dict[str, dict] = {}
+    deaths_by: dict[str, dict] = {}
     classified_by: dict[str, list] = {}
+    pre_window_ticks_by_sid: dict[str, dict[int, int]] = {}
     for sid in targets:
         classified = classify_rounds_from_frame(rounds, equip_frame, {sid})
         classified_by[sid] = classified
-        positions = parse_positions(p, classified, sid)
-        nades = grenades_from_frame(grenade_frame, classified, sid)
-        deaths = parse_deaths_for_rounds(evts, classified, sid)
-        results[sid] = _merge_records(positions, nades, deaths)
+        positions_by[sid] = parse_positions(
+            p, classified, sid, window_start_s=start_s, window_end_s=end_s
+        )
+        nades_by[sid] = grenades_from_frame(
+            grenade_frame,
+            classified,
+            sid,
+            window_start_s=start_s,
+            window_end_s=end_s,
+        )
+        death_records = _parse_death_records(
+            evts, classified, sid, window_start_s=start_s, window_end_s=end_s
+        )
+        deaths_by[sid] = {num: dt for num, (dt, _tick) in death_records.items()}
+        pre_ticks = {
+            num: tick for num, (dt, tick) in death_records.items() if dt < start_s
+        }
+        if pre_ticks:
+            pre_window_ticks_by_sid[sid] = pre_ticks
+
+    death_positions_by_sid = (
+        _extract_death_positions(p, pre_window_ticks_by_sid)
+        if pre_window_ticks_by_sid
+        else {}
+    )
+
+    results: dict[str, list] = {}
+    for sid in targets:
+        results[sid] = _merge_records(
+            positions_by[sid],
+            nades_by[sid],
+            deaths_by[sid],
+            death_positions=death_positions_by_sid.get(sid, {}),
+            classified=classified_by[sid],
+            start_off=start_off,
+            end_off=end_off,
+        )
     return results, p, evts, classified_by

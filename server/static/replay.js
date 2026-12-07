@@ -273,7 +273,15 @@ class ReplayPlayer {
 
       const path = Array.isArray(round.path) ? round.path : [];
       if (finiteNumber(round.death_t) && gameTime >= round.death_t) {
-        const death = this._interp(path, round.death_t, true);
+        let death = this._interp(path, round.death_t, true);
+        if (!death && Array.isArray(round.death_pos) && round.death_pos.length >= 2 &&
+            finiteNumber(round.death_pos[0]) && finiteNumber(round.death_pos[1])) {
+          death = [round.death_pos[0], round.death_pos[1]];
+        }
+        if (!death) {
+          const firstValid = path.find(validSample);
+          if (firstValid) death = [firstValid[1], firstValid[2]];
+        }
         const deathPixel = death && this.g2p(death[0], death[1]);
         if (deathPixel) this._drawX(deathPixel, color);
         continue;

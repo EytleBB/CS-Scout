@@ -21,14 +21,20 @@ def configured_analysis_secret(monkeypatch):
         previous_pwa_token = web_server._pwa_analysis_token
         previous_cancel_event = web_server._analysis_cancel_event
         previous_cancel_id = web_server._analysis_cancel_id
+        previous_local_sid = web_server._active_local_session_id
+        previous_local_aid = web_server._active_local_session_analysis_id
         web_server._pwa_analysis_token = None
         web_server._analysis_cancel_event = None
         web_server._analysis_cancel_id = None
+        web_server._active_local_session_id = None
+        web_server._active_local_session_analysis_id = None
     yield
     with web_server.state_lock:
         web_server._pwa_analysis_token = previous_pwa_token
         web_server._analysis_cancel_event = previous_cancel_event
         web_server._analysis_cancel_id = previous_cancel_id
+        web_server._active_local_session_id = previous_local_sid
+        web_server._active_local_session_analysis_id = previous_local_aid
 
 
 @pytest.fixture
@@ -47,6 +53,8 @@ def isolated_web_state():
             "max_demos": 10,
             "map": "",
             "mode": "normal",
+            "window_start_s": float(web_server.config.WINDOW_START_DEFAULT_S),
+            "window_end_s": float(web_server.config.WINDOW_END_DEFAULT_S),
             "analysis_id": None,
         })
     try:
@@ -1755,6 +1763,7 @@ def test_local_cache_inspection_and_clear(monkeypatch, tmp_path, isolated_web_st
     monkeypatch.setattr(web_server.config, "LOCAL_MODE", True)
     monkeypatch.setattr(web_server.config, "HOST", "127.0.0.1")
     monkeypatch.setattr(web_server.config, "DEMO_DIR", str(demo_dir))
+    monkeypatch.setattr(web_server.config, "LOCAL_DEMO_DIR", str(tmp_path / "local_sessions"))
     monkeypatch.setenv("CS_SCOUT_PWA_DEMO_DIR", str(pwa_dir))
 
     info = client.get("/api/local/cache").get_json()
@@ -1884,3 +1893,318 @@ def test_pwa_analyze_forwards_priority_players(monkeypatch, isolated_web_state):
     r2 = client.post("/api/pwa/analyze")
     assert r2.status_code == 200
     assert calls == [["76561198000000001"], None]
+
+
+def test_status_exposes_default_and_restored_time_window(
+    monkeypatch, tmp_path, isolated_web_state
+):
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    monkeypatch.setattr(web_server.config, "OUTPUT_DIR", str(output_dir))
+    client = web_server.app.test_client()
+
+    idle_body = client.get("/api/status").get_json()
+    assert idle_body["window_start_s"] == 0.0
+    assert idle_body["window_end_s"] == 20.0
+
+    (output_dir / "analysis_summary.json").write_text(
+        json.dumps({
+            "results": [{"username": "Alpha", "domain": "alpha-1"}],
+            "failed": [],
+            "map": "de_mirage",
+            "max_demos": 3,
+            "mode": "fast",
+            "window_start_s": 15.0,
+            "window_end_s": 45.0,
+        }),
+        encoding="utf-8",
+    )
+    restored = client.get("/api/status").get_json()
+    assert restored["status"] == "done"
+    assert restored["window_start_s"] == 15.0
+    assert restored["window_end_s"] == 45.0
+
+
+def test_analyze_validates_and_forwards_custom_time_window(
+    monkeypatch, isolated_web_state
+):
+    monkeypatch.setattr(web_server.maps, "available_maps", lambda: ["de_mirage"])
+    launched = []
+
+    class CapturedThread:
+        def __init__(self, target, args=(), daemon=None):
+            self.target = target
+            self.args = args
+
+        def start(self):
+            launched.append((self.target, self.args))
+
+    monkeypatch.setattr(web_server, "threading", SimpleNamespace(Thread=CapturedThread))
+    client = web_server.app.test_client()
+    base = {
+        "usernames": ["Alpha"],
+        "map": "de_mirage",
+        "max_demos": 2,
+        "key": web_server.config.SECRET_KEY,
+    }
+
+    for bad in (
+        {"window_start_s": -1, "window_end_s": 20},
+        {"window_start_s": 0, "window_end_s": 116},
+        {"window_start_s": 30, "window_end_s": 20},
+        {"window_start_s": 10, "window_end_s": 10.5},
+        {"window_start_s": True, "window_end_s": 20},
+        {"window_start_s": "abc", "window_end_s": 20},
+    ):
+        resp = client.post("/api/analyze", json={**base, **bad})
+        assert resp.status_code == 400
+        assert resp.get_json().get("error")
+
+    ok = client.post(
+        "/api/analyze",
+        json={**base, "mode": "fast", "window_start_s": 15, "window_end_s": 45},
+    )
+    assert ok.status_code == 200
+    assert len(launched) == 1
+    target_fn, _args = launched[0]
+    assert isinstance(target_fn, functools.partial)
+    assert target_fn.keywords["window_start_s"] == 15.0
+    assert target_fn.keywords["window_end_s"] == 45.0
+
+    status_body = client.get("/api/status").get_json()
+    assert status_body["window_start_s"] == 15.0
+    assert status_body["window_end_s"] == 45.0
+
+    # Verify _run_analysis forwards window_start_s / window_end_s to real-signature pipeline.
+    forwarded = []
+
+    def fake_run_fast(
+        usernames,
+        map_name,
+        max_demos=10,
+        progress_cb=None,
+        result_cb=None,
+        window_start_s=0.0,
+        window_end_s=None,
+        **_extra,
+    ):
+        forwarded.append((window_start_s, window_end_s))
+        return [], []
+
+    monkeypatch.setattr(web_server.pipeline, "run_fast", fake_run_fast)
+    web_server._run_analysis(
+        ["Alpha"],
+        "de_mirage",
+        max_demos=2,
+        mode="fast",
+        window_start_s=15.0,
+        window_end_s=45.0,
+    )
+    assert forwarded == [(15.0, 45.0)]
+
+
+def test_fivee_and_pwa_config_and_analyze_validate_and_forward_time_window(
+    monkeypatch, isolated_web_state
+):
+    monkeypatch.setattr(web_server.config, "LOCAL_MODE", True)
+    monkeypatch.setattr(web_server.config, "HOST", "127.0.0.1")
+    monkeypatch.setattr(web_server.maps, "available_maps", lambda: ["de_mirage"])
+
+    fivee_calls = []
+
+    class FakeFiveEService:
+        def start(self):
+            pass
+
+        def configure(self, **kwargs):
+            fivee_calls.append(kwargs)
+            return {**kwargs, "busy": False}
+
+        def analysis_payload(self, *, map_override=""):
+            targets = [{
+                "username": f"Opp{i}",
+                "domain": f"opp-{i}",
+                "steamid": f"7656119800000000{i}",
+            } for i in range(5)]
+            return {
+                "usernames": [t["username"] for t in targets],
+                "player_hints": targets,
+                "map": map_override or "de_mirage",
+                "max_demos": 4,
+                "mode": "fast",
+                "window_start_s": 5.0,
+                "window_end_s": 35.0,
+            }
+
+        def apply_selected_map(self, _m):
+            pass
+
+        def mark_analysis_started(self, _id):
+            pass
+
+        def mark_analysis_start_failed(self):
+            pass
+
+    pwa_config_calls = []
+    pwa_analyze_calls = []
+
+    class FakePwaService:
+        def start(self):
+            pass
+
+        def snapshot(self):
+            return {"phase": "ready", "signer": {"ready": True}}
+
+        def configure(self, **kwargs):
+            pwa_config_calls.append(kwargs)
+            return {**kwargs, "busy": False}
+
+        def request_analysis(self, **kwargs):
+            pwa_analyze_calls.append(kwargs)
+            return {"accepted": True, "phase": "queued"}
+
+    launched = []
+
+    class FakeThread:
+        def __init__(self, target, args=(), daemon=None):
+            launched.append((target, args))
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(web_server, "_fivee_service", FakeFiveEService())
+    monkeypatch.setattr(web_server, "_pwa_service", FakePwaService())
+    monkeypatch.setattr(web_server, "threading", SimpleNamespace(Thread=FakeThread))
+    client = web_server.app.test_client()
+
+    # /api/5e/config invalid -> 400; valid -> forwarded
+    assert client.post(
+        "/api/5e/config",
+        json={"max_demos": 4, "mode": "fast", "window_start_s": 50, "window_end_s": 20},
+    ).status_code == 400
+    fivee_cfg = client.post(
+        "/api/5e/config",
+        json={"max_demos": 4, "mode": "fast", "window_start_s": 5, "window_end_s": 35},
+    )
+    assert fivee_cfg.status_code == 200
+    assert fivee_calls[-1]["window_start_s"] == 5.0
+    assert fivee_calls[-1]["window_end_s"] == 35.0
+
+    # /api/5e/analyze invalid -> 400; valid -> forwarded
+    assert client.post(
+        "/api/5e/analyze",
+        json={"map": "de_mirage", "window_start_s": 0, "window_end_s": 200},
+    ).status_code == 400
+    fivee_run = client.post(
+        "/api/5e/analyze",
+        json={"map": "de_mirage", "window_start_s": 10, "window_end_s": 40},
+    )
+    assert fivee_run.status_code == 200
+    target_fn, _args = launched[-1]
+    assert isinstance(target_fn, functools.partial)
+    assert target_fn.keywords["window_start_s"] == 10.0
+    assert target_fn.keywords["window_end_s"] == 40.0
+    with web_server.state_lock:
+        assert web_server.state["window_start_s"] == 10.0
+        assert web_server.state["window_end_s"] == 40.0
+        web_server.state["status"] = "idle"
+
+    # /api/pwa/config invalid -> 400; valid -> forwarded
+    assert client.post(
+        "/api/pwa/config",
+        json={"max_demos": 4, "window_start_s": -5, "window_end_s": 20},
+    ).status_code == 400
+    pwa_cfg = client.post(
+        "/api/pwa/config",
+        json={"max_demos": 4, "window_start_s": 12, "window_end_s": 60},
+    )
+    assert pwa_cfg.status_code == 200
+    assert pwa_config_calls[-1]["window_start_s"] == 12.0
+    assert pwa_config_calls[-1]["window_end_s"] == 60.0
+
+    # /api/pwa/analyze invalid -> 400; valid -> forwarded
+    assert client.post(
+        "/api/pwa/analyze",
+        json={"window_start_s": 25, "window_end_s": 25},
+    ).status_code == 400
+    pwa_run = client.post(
+        "/api/pwa/analyze",
+        json={"window_start_s": 12, "window_end_s": 60},
+    )
+    assert pwa_run.status_code == 200
+    assert pwa_analyze_calls[-1] == {"window_start_s": 12.0, "window_end_s": 60.0}
+    with web_server.state_lock:
+        assert web_server.state["window_start_s"] == 12.0
+        assert web_server.state["window_end_s"] == 60.0
+        web_server._pwa_analysis_token = None
+
+    # /api/pwa/manual/analyze invalid -> 400; valid -> forwarded
+    assert client.post(
+        "/api/pwa/manual/analyze",
+        json={
+            "usernames": ["Alpha"],
+            "map": "de_mirage",
+            "max_demos": 2,
+            "window_start_s": 0,
+            "window_end_s": 0.5,
+        },
+    ).status_code == 400
+    pwa_manual = client.post(
+        "/api/pwa/manual/analyze",
+        json={
+            "usernames": ["Alpha"],
+            "map": "de_mirage",
+            "max_demos": 2,
+            "window_start_s": 15,
+            "window_end_s": 50,
+        },
+    )
+    assert pwa_manual.status_code == 200
+    manual_target, manual_args = launched[-1]
+    assert manual_target is web_server._run_pwa_manual_analysis
+    assert manual_args[-2:] == (15.0, 50.0)
+
+
+def test_fivee_config_validates_and_forwards_retry_launch(
+    monkeypatch, isolated_web_state
+):
+    monkeypatch.setattr(web_server.config, "LOCAL_MODE", True)
+    monkeypatch.setattr(web_server.config, "HOST", "127.0.0.1")
+    calls = []
+
+    class FakeFiveEService:
+        def configure(self, **kwargs):
+            calls.append(kwargs)
+            return {
+                "max_demos": kwargs["max_demos"],
+                "mode": kwargs["mode"],
+                "busy": False,
+            }
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(web_server, "_fivee_service", FakeFiveEService())
+    client = web_server.app.test_client()
+
+    bad = client.post(
+        "/api/5e/config",
+        json={"max_demos": 6, "mode": "fast", "retry_launch": "yes"},
+    )
+    assert bad.status_code == 400
+
+    ok_no_retry = client.post(
+        "/api/5e/config",
+        json={"max_demos": 6, "mode": "fast", "retry_launch": False},
+    )
+    assert ok_no_retry.status_code == 200
+    assert calls[-1]["retry_launch"] is False
+
+    ok_retry = client.post(
+        "/api/5e/config",
+        json={"max_demos": 6, "mode": "fast", "retry_launch": True},
+    )
+    assert ok_retry.status_code == 200
+    assert calls[-1]["retry_launch"] is True
+
+

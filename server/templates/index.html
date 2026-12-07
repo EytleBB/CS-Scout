@@ -39,6 +39,7 @@
        <button id="platform-5e" type="button" data-platform="5e" class="active" aria-pressed="true">5E</button>
        {% if local_mode %}
        <button id="platform-perfectworld" type="button" data-platform="perfectworld" aria-pressed="false">完美平台</button>
+       <button id="platform-local-demos" type="button" data-platform="localdemos" aria-pressed="false">本地 Demo</button>
        {% endif %}
       </div>
      </div>
@@ -84,12 +85,39 @@
 
     <div id="connection-guide" class="action-banner" hidden>
      <span id="connection-guide-text"></span>
-     <div class="action-banner-row">
+     <div class="action-banner-row action-banner-actions">
+      <button id="connection-guide-retry" type="button" hidden>重试启动 5E</button>
       <button id="connection-guide-manual" type="button">改用手动模式</button>
      </div>
     </div>
 
     <div id="fivee-team-choice" class="fivee-team-choice" role="group" aria-label="选择本人所在队伍" hidden></div>
+
+    <div id="local-demo-controls" class="local-demo-controls" hidden>
+     <div id="local-demo-dropzone" class="local-demo-dropzone" role="button" tabindex="0" aria-label="拖入或点击选择本地 .dem 文件">
+      <input id="local-demo-files" type="file" accept=".dem" multiple hidden>
+      <div class="local-demo-dropzone-title">拖入 .dem 文件，或点击选择</div>
+      <div class="local-demo-dropzone-hint">支持同时选择多个 Demo（多地图可切换选择）</div>
+     </div>
+     <div id="local-demo-status" class="local-demo-status" role="status" aria-live="polite" hidden></div>
+     <div id="local-demo-session-box" class="local-demo-session-box" hidden>
+      <div class="local-demo-files-head">
+       <span id="local-demo-map" class="local-demo-map-badge" hidden></span>
+       <select id="local-demo-map-select" class="local-demo-map-select" aria-label="选择本地 Demo 地图" hidden></select>
+       <button id="local-demo-clear" type="button" class="link-btn">清空</button>
+      </div>
+      <div id="local-demo-file-list" class="local-demo-file-list"></div>
+      <div class="local-demo-players-head">
+       <span class="field-label">选择玩家</span>
+       <div class="local-demo-player-actions">
+        <button id="local-demo-select-all" type="button" class="link-btn">全选</button>
+        <button id="local-demo-select-common" type="button" class="link-btn">共同</button>
+        <button id="local-demo-select-none" type="button" class="link-btn">清空</button>
+       </div>
+      </div>
+      <div id="local-demo-players" class="local-demo-players" role="group" aria-label="本地 Demo 玩家多选"></div>
+     </div>
+    </div>
     {% endif %}
 
     <div id="manual-form-section" class="manual-form-section">
@@ -128,9 +156,25 @@
       <span id="settings-summary" class="settings-summary"></span>
      </summary>
      <div class="settings-body">
-      <div class="settings-inline-field">
+      <div id="depth-field" class="settings-inline-field">
        <label for="depth">每人分析场数</label>
        <input id="depth" type="number" min="1" max="10" value="6">
+      </div>
+      <div id="window-field" class="field-group window-field">
+       <span class="field-label">分析时间段 (秒)</span>
+       <div class="window-presets" role="group" aria-label="快捷时间段">
+        <button type="button" data-window-preset="0-20" data-window-start="0" data-window-end="20" class="active" aria-pressed="true">0–20s</button>
+        <button type="button" data-window-preset="0-40" data-window-start="0" data-window-end="40" aria-pressed="false">0–40s</button>
+        <button type="button" data-window-preset="15-45" data-window-start="15" data-window-end="45" aria-pressed="false">15–45s</button>
+        <button type="button" data-window-preset="0-90" data-window-start="0" data-window-end="90" aria-pressed="false">0–90s</button>
+       </div>
+       <div class="window-inputs">
+        <input id="window-start" type="number" min="0" max="114" step="1" value="0" aria-label="开始秒数">
+        <span class="window-sep" aria-hidden="true">–</span>
+        <input id="window-end" type="number" min="1" max="115" step="1" value="20" aria-label="结束秒数">
+        <span class="window-unit" aria-hidden="true">s</span>
+       </div>
+       <div id="window-error" class="window-error" role="alert" hidden></div>
       </div>
       <div class="field-group" data-five-e-only>
        <span class="field-label">分析速度</span>

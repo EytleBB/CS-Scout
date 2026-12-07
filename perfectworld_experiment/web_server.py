@@ -25,7 +25,7 @@ from .current_match import (
     wait_for_current_match,
 )
 from .ipc_cache import DEFAULT_DB_DIR, IpcCacheWatcher, IpcMatchRoster
-from .pipeline import AnalysisCancelled, DEFAULT_OUTPUT_DIR
+from .pipeline import AnalysisCancelled, DEFAULT_OUTPUT_DIR, _normalize_time_window
 from .player_stats import PlayerStats
 from .prep_panel import build_prep_panel
 from .pwa_auth import PerfectWorldAuthManager
@@ -252,6 +252,8 @@ class AutoScoutService:
         *,
         max_demos: int = 3,
         all_players: bool = False,
+        window_start_s: float = 0.0,
+        window_end_s: float | None = None,
         log_dir: str | os.PathLike[str] | None = None,
         ipc_db_dir: str | os.PathLike[str] | None = None,
         ipc_watcher: IpcCacheWatcher | None = None,
@@ -269,6 +271,9 @@ class AutoScoutService:
     ):
         self.max_demos = max_demos
         self.all_players = all_players
+        self.window_start_s, self.window_end_s = _normalize_time_window(
+            window_start_s, window_end_s
+        )
         self.auto_analyze = bool(auto_analyze)
         self.verify_only = bool(verify_only)
         self._claim_analysis_slot = claim_analysis_slot
@@ -297,6 +302,7 @@ class AutoScoutService:
         self._analysis_requested = threading.Event()
         self._analysis_cancel = threading.Event()
         self._priority_players: list[str] = []
+        self._pending_window: tuple[float, float] | None = None
         self._thread: threading.Thread | None = None
         self._last_match_id: str | None = None
         self._retry_match_id: str | None = None
@@ -326,6 +332,8 @@ class AutoScoutService:
             "phase": "waiting",
             "message": "等待进入完美平台对局…",
             "max_demos": max_demos,
+            "window_start_s": self.window_start_s,
+            "window_end_s": self.window_end_s,
             "auto_analyze": self.auto_analyze,
             "verify_only": self.verify_only,
             "map": None,
@@ -452,6 +460,8 @@ class AutoScoutService:
         max_demos: int,
         auto_analyze: bool | None = None,
         verify_only: bool | None = None,
+        window_start_s: float | None = None,
+        window_end_s: float | None = None,
     ) -> dict[str, object]:
         """Update settings used by the next detected match.
 
@@ -459,6 +469,13 @@ class AutoScoutService:
         sidebar cannot produce a mixed-depth result midway through a player.
         """
         max_demos = max(1, min(10, int(max_demos)))
+        window_supplied = window_start_s is not None or window_end_s is not None
+        next_window = None
+        if window_supplied:
+            next_window = _normalize_time_window(
+                self.window_start_s if window_start_s is None else window_start_s,
+                self.window_end_s if window_end_s is None else window_end_s,
+            )
         with self._lock:
             busy = self._state.get("phase") in {
                 "detected", "queued", "analyzing", "cancelling"
@@ -472,6 +489,10 @@ class AutoScoutService:
                 if verify_only is not None:
                     self.verify_only = bool(verify_only)
                     self._state["verify_only"] = self.verify_only
+                if next_window is not None:
+                    self.window_start_s, self.window_end_s = next_window
+                    self._state["window_start_s"] = self.window_start_s
+                    self._state["window_end_s"] = self.window_end_s
                 self._state["updated_at"] = time.time()
             response: dict[str, object] = {
                 "max_demos": self.max_demos,
@@ -481,14 +502,25 @@ class AutoScoutService:
                 response["auto_analyze"] = self.auto_analyze
             if verify_only is not None:
                 response["verify_only"] = self.verify_only
+            if window_supplied:
+                response["window_start_s"] = self.window_start_s
+                response["window_end_s"] = self.window_end_s
             return response
 
     def request_analysis(
         self,
         *,
         priority_players: list[str] | tuple[str, ...] | None = None,
+        window_start_s: float | None = None,
+        window_end_s: float | None = None,
     ) -> dict[str, object]:
         """Queue analysis only after the detected target list is confirmed."""
+        override_window = None
+        if window_start_s is not None or window_end_s is not None:
+            override_window = _normalize_time_window(
+                self.window_start_s if window_start_s is None else window_start_s,
+                self.window_end_s if window_end_s is None else window_end_s,
+            )
         signer = self.refresh_signer_status(force=True)
         if not signer["ready"]:
             return {
@@ -506,6 +538,7 @@ class AutoScoutService:
             accepted = self._state.get("phase") == "awaiting_confirmation"
             if accepted:
                 self._priority_players = cleaned_priorities
+                self._pending_window = override_window
                 self._analysis_cancel.clear()
                 self._state["phase"] = "queued"
                 self._state["message"] = (
@@ -2077,6 +2110,12 @@ class AutoScoutService:
                         verify_only_flag = self.verify_only
                         priority_keys = list(self._priority_players)
                         self._priority_players = []
+                        window_start_s, window_end_s = (
+                            self._pending_window
+                            if self._pending_window is not None
+                            else (self.window_start_s, self.window_end_s)
+                        )
+                        self._pending_window = None
                     effective_targets = targets
                     if priority_keys and hasattr(targets, "players"):
                         priority_set = set(priority_keys)
@@ -2100,6 +2139,8 @@ class AutoScoutService:
                         "targets": effective_targets,
                         "progress": progress,
                         "cancel_event": self._analysis_cancel,
+                        "window_start_s": window_start_s,
+                        "window_end_s": window_end_s,
                     }
                     # Reuse the client whose match-list page cache was warmed
                     # while waiting for the map, so discovery skips those GETs.

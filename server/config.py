@@ -2,6 +2,7 @@
 CSAI Server Configuration
 """
 
+import math
 import os
 from pathlib import Path
 
@@ -19,7 +20,7 @@ def _load_app_version():
             return text
     except OSError:
         pass
-    return "2.5.0-alpha.2"
+    return "2.5.0-alpha.3"
 
 
 APP_VERSION = _load_app_version()
@@ -60,9 +61,90 @@ MAPS_DIR = _absolute_path_env(
 # Analysis parameters
 TICK_RATE = 64
 WINDOW_S = 20          # per-round capture window (seconds from freeze_end)
+WINDOW_START_DEFAULT_S = 0
+WINDOW_END_DEFAULT_S = WINDOW_S
+WINDOW_MAX_S = 115
+WINDOW_MIN_SPAN_S = 1
 SAMPLE_EVERY = 8       # downsample stride in ticks (~8Hz)
 EQ_FULL_BUY = 3800     # legacy team-average threshold; retained for compatibility
 EQ_BUY_MIN = 2000      # personal equip floor for keeping a non-pistol Buy round
+
+
+def _parse_window_bound(value, name):
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a number, not a boolean")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be a finite number") from exc
+    if not math.isfinite(parsed):
+        raise ValueError(f"{name} must be a finite number")
+    return parsed
+
+
+def normalize_time_window(start_s=None, end_s=None):
+    """Validate and normalize a round-internal [start_s, end_s] window in seconds.
+
+    Defaults to ``(0.0, float(WINDOW_S))`` when omitted so existing callers and
+    persisted 20-second contracts remain unchanged.
+    """
+    start = (
+        float(WINDOW_START_DEFAULT_S)
+        if start_s is None
+        else _parse_window_bound(start_s, "window_start_s")
+    )
+    end = (
+        float(WINDOW_S)
+        if end_s is None
+        else _parse_window_bound(end_s, "window_end_s")
+    )
+    if start < 0:
+        raise ValueError("window_start_s must be >= 0")
+    if end > WINDOW_MAX_S:
+        raise ValueError(f"window_end_s must be <= {WINDOW_MAX_S}")
+    if end <= start:
+        raise ValueError("window_end_s must be greater than window_start_s")
+    if (end - start) < WINDOW_MIN_SPAN_S:
+        raise ValueError(
+            f"time window span must be at least {WINDOW_MIN_SPAN_S}s"
+        )
+    return start, end
+
+
+def _bounded_int_env(name, default, *, min_value=1, max_value=None):
+    """Read a bounded integer environment variable without breaking startup."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        value = int(default)
+    else:
+        try:
+            value = int(raw.strip())
+        except (TypeError, ValueError, OverflowError):
+            value = int(default)
+    if min_value is not None:
+        value = max(int(min_value), value)
+    if max_value is not None:
+        value = min(int(max_value), value)
+    return value
+
+
+# Local demo upload/analysis session storage (kept outside DEMO_DIR so 5E cache
+# eviction never deletes active uploaded sessions).
+LOCAL_DEMO_DIR = _absolute_path_env(
+    "CS_SCOUT_LOCAL_DEMO_DIR", os.path.join(BASE_DIR, "local_sessions")
+)
+LOCAL_DEMO_MAX_FILES = _bounded_int_env(
+    "CS_SCOUT_LOCAL_DEMO_MAX_FILES", 0, min_value=0, max_value=None
+)
+LOCAL_DEMO_MAX_FILE_BYTES = _bounded_int_env(
+    "CS_SCOUT_LOCAL_DEMO_MAX_FILE_BYTES", 1024 * 1024 * 1024, min_value=1024 * 1024
+)
+LOCAL_DEMO_MAX_TOTAL_BYTES = _bounded_int_env(
+    "CS_SCOUT_LOCAL_DEMO_MAX_TOTAL_BYTES", 0, min_value=0, max_value=None
+)
+LOCAL_DEMO_SESSION_TTL_SECONDS = _bounded_int_env(
+    "CS_SCOUT_LOCAL_DEMO_SESSION_TTL_SECONDS", 24 * 3600, min_value=60
+)
 
 # Server. Hosted deployments require a secret. The Windows launcher opts into
 # LOCAL_MODE while binding to loopback, which removes unnecessary local auth.

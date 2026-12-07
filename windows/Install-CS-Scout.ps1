@@ -108,7 +108,7 @@ function Assert-WebpFile([string]$Path, [string]$RelativePath) {
 function Assert-Package([string]$Root) {
     $runtimePython = @(
         "api_client.py", "combat.py", "config.py", "fivee_capture.py",
-        "fivee_monitor.py", "fivee_prep.py", "maps.py",
+        "fivee_monitor.py", "fivee_prep.py", "local_demo_pipeline.py", "maps.py",
         "parse.py", "pipeline.py", "player_json.py", "web_server.py"
     )
     foreach ($fileName in $runtimePython) {
@@ -532,7 +532,7 @@ try {
     Write-Step "正在校验安装完整性"
     & $venvPython -m pip check
     Assert-LastExitCode "Checking installed dependencies"
-    & $venvPython -c "import sys; sys.path.insert(0, sys.argv[1]); sys.path.insert(0, sys.argv[2]); import cryptography, flask, requests, pandas, numpy, demoparser2, websocket, fivee_monitor, fivee_prep, web_server, perfectworld_experiment.web_server, perfectworld_experiment.ipc_cache, perfectworld_experiment.pwa_auth, perfectworld_experiment.pwa_web_api, perfectworld_experiment.watch_stage; print('Runtime imports: OK')" $projectRoot (Join-Path $projectRoot "server")
+    & $venvPython -c "import sys; sys.path.insert(0, sys.argv[1]); sys.path.insert(0, sys.argv[2]); import cryptography, flask, requests, pandas, numpy, demoparser2, websocket, fivee_monitor, fivee_prep, local_demo_pipeline, web_server, perfectworld_experiment.web_server, perfectworld_experiment.ipc_cache, perfectworld_experiment.pwa_auth, perfectworld_experiment.pwa_web_api, perfectworld_experiment.watch_stage; print('Runtime imports: OK')" $projectRoot (Join-Path $projectRoot "server")
     Assert-LastExitCode "Importing runtime packages"
 
     Write-Host "`n安装完成！" -ForegroundColor Green

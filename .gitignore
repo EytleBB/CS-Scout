@@ -23,6 +23,7 @@ demos_analysis/
 
 # Output images & summaries (generated)
 server/output/
+server/local_sessions/
 perfectworld_experiment/demos/
 perfectworld_experiment/output/
 perfectworld_experiment/native/bin/

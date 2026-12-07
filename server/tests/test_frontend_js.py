@@ -338,6 +338,7 @@ global.fetch = async (url, options = {{}}) => {{
     assert result.returncode == 0, result.stderr or result.stdout
 
 
+
 def test_running_button_cancels_and_unlocks_for_retry():
     script = f"""
 const {{ setAnalysisBusy, runAnalysis }} = require({json.dumps(os.path.abspath(APP_JS))});
@@ -2023,6 +2024,7 @@ if (!drawnTexts.some(t => t.includes("已隐藏全部玩家"))) {{
     )
     assert result.returncode == 0, result.stderr or result.stdout
 
+
 def test_global_shortcuts_and_manual_bulk_paste():
     script = f"""
 const {{
@@ -2132,6 +2134,7 @@ if (!ok || !pastePrevented || elements["#u0"].value !== "Alice" ||
         [NODE, "-e", script], capture_output=True, text=True, timeout=15, check=False
     )
     assert result.returncode == 0, result.stderr or result.stdout
+
 
 def test_progress_players_retry_payload_prefs_and_prep_share():
     script = f"""
@@ -2255,3 +2258,735 @@ if (!share.includes("Mirage · 荒漠迷城") || !share.includes("AWPer") || !sh
         [NODE, "-e", script], capture_output=True, text=True, timeout=15, check=False
     )
     assert result.returncode == 0, result.stderr or result.stdout
+
+
+
+def test_replay_pre_window_death_draws_x_and_no_live_dot():
+    script = f"""
+global.Image = class FakeImage {{
+  constructor() {{ this.complete = true; this.naturalWidth = 100; this.naturalHeight = 100; }}
+  set src(v) {{ this._src = v; }}
+}};
+const {{ ReplayPlayer, PLAYBACK_S, WINDOW_S }} = require({json.dumps(os.path.abspath(REPLAY_JS))});
+if (PLAYBACK_S !== 10 || WINDOW_S !== 20) {{
+  throw new Error(`PLAYBACK_S/WINDOW_S exports altered: ${{PLAYBACK_S}}/${{WINDOW_S}}`);
+}}
+const ops = {{ strokes: [], arcs: [], moves: [], lines: [] }};
+const ctx = {{
+  clearRect() {{}}, fillRect() {{}}, drawImage() {{}}, save() {{}}, restore() {{}},
+  beginPath() {{}}, closePath() {{}}, fill() {{}}, translate() {{}}, rotate() {{}},
+  moveTo(x, y) {{ ops.moves.push([x, y]); }},
+  lineTo(x, y) {{ ops.lines.push([x, y]); }},
+  stroke() {{ ops.strokes.push([ops.moves[ops.moves.length - 1], ops.lines[ops.lines.length - 1]]); }},
+  arc(x, y, r) {{ ops.arcs.push([x, y, r]); }},
+  fillText() {{}}
+}};
+const canvas = {{ width: 400, height: 400, getContext() {{ return ctx; }} }};
+
+// Case 1: death_t < path[0][0] with explicit death_pos
+const rounds1 = [{{
+  side: "CT", rtype: "Buy", round_id: 1,
+  death_t: 8.5,
+  death_pos: [120, -40],
+  path: [[15, 200, -100], [20, 200, -100]],
+  grenades: []
+}}];
+const player1 = new ReplayPlayer(canvas, {{
+  radar: "/maps/de_mirage/radar.png",
+  transform: {{ pos_x: 0, pos_y: 100, scale: 1 }},
+  rounds: rounds1,
+  side: "CT",
+  rtype: "Buy"
+}});
+player1.imgReady = true;
+player1.drawAt(16);
+if (ops.arcs.length !== 0) {{
+  throw new Error(`pre-window death drew a live dot: ${{JSON.stringify(ops.arcs)}}`);
+}}
+if (ops.strokes.length !== 1) {{
+  throw new Error(`pre-window death with death_pos did not draw X: ${{JSON.stringify(ops.strokes)}}`);
+}}
+const lastMove1 = ops.moves[ops.moves.length - 1];
+const lastLine1 = ops.lines[ops.lines.length - 1];
+const midX1 = (lastMove1[0] + lastLine1[0]) / 2;
+const midY1 = (lastMove1[1] + lastLine1[1]) / 2;
+if (Math.abs(midX1 - 120) > 0.01 || Math.abs(midY1 - 140) > 0.01) {{
+  throw new Error(`death_pos X drawn at wrong coordinates: (${{midX1}}, ${{midY1}})`);
+}}
+
+// Case 2: death_t < path[0][0] without death_pos -> falls back to path[0]
+ops.strokes.length = 0;
+ops.arcs.length = 0;
+ops.moves.length = 0;
+ops.lines.length = 0;
+const rounds2 = [{{
+  side: "CT", rtype: "Buy", round_id: 2,
+  death_t: 6.0,
+  path: [[15, 50, 20], [25, 50, 20]],
+  grenades: []
+}}];
+const player2 = new ReplayPlayer(canvas, {{
+  radar: "/maps/de_mirage/radar.png",
+  transform: {{ pos_x: 0, pos_y: 100, scale: 1 }},
+  rounds: rounds2,
+  side: "CT",
+  rtype: "Buy"
+}});
+player2.imgReady = true;
+player2.drawAt(20);
+if (ops.arcs.length !== 0) {{
+  throw new Error(`fallback pre-window death drew a live dot: ${{JSON.stringify(ops.arcs)}}`);
+}}
+if (ops.strokes.length !== 1) {{
+  throw new Error("fallback pre-window death did not draw X");
+}}
+const lastMove2 = ops.moves[ops.moves.length - 1];
+const lastLine2 = ops.lines[ops.lines.length - 1];
+const midX2 = (lastMove2[0] + lastLine2[0]) / 2;
+const midY2 = (lastMove2[1] + lastLine2[1]) / 2;
+if (Math.abs(midX2 - 50) > 0.01 || Math.abs(midY2 - 80) > 0.01) {{
+  throw new Error(`path[0] fallback X drawn at wrong coordinates: (${{midX2}}, ${{midY2}})`);
+}}
+"""
+    result = subprocess.run(
+        [NODE, "-e", script], capture_output=True, text=True, timeout=15, check=False
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+
+def test_custom_time_window_helpers_playback_bounds_and_summary():
+    script = f"""
+const storage = new Map();
+global.localStorage = {{
+  getItem(k) {{ return storage.has(k) ? storage.get(k) : null; }},
+  setItem(k, v) {{ storage.set(k, v); }}
+}};
+const {{
+  normalizeWindow, playbackElapsedDelta, currentGameTime,
+  setActivePlaybackWindow, setConfiguredWindow, updateSettingsSummary,
+  registerReplayView, handleGlobalKeydown, wireControls,
+  setAnalysisMode, setPlatform, loadPrefs
+}} = require({json.dumps(os.path.abspath(APP_JS))});
+
+function el(id = "", overrides = {{}}) {{
+  const classes = new Set();
+  return Object.assign({{
+    id, hidden: false, value: "", textContent: "", disabled: false, readOnly: false,
+    children: [], dataset: {{}}, attributes: {{}}, listeners: {{}}, style: {{ setProperty(n, v) {{ this[n] = v; }} }},
+    classList: {{
+      toggle(n, en) {{ if (en) classes.add(n); else classes.delete(n); }},
+      contains(n) {{ return classes.has(n); }}
+    }},
+    setAttribute(n, v) {{ this.attributes[n] = String(v); }},
+    addEventListener(n, h) {{ this.listeners[n] = h; }},
+    appendChild(c) {{ this.children.push(c); }},
+    replaceChildren(...nodes) {{ this.children = nodes; }},
+    click() {{ if (this.listeners.click) this.listeners.click(); }}
+  }}, overrides);
+}}
+
+const presets = [
+  el("p1", {{ dataset: {{ windowPreset: "0-20", windowStart: "0", windowEnd: "20" }} }}),
+  el("p2", {{ dataset: {{ windowPreset: "0-40", windowStart: "0", windowEnd: "40" }} }}),
+  el("p3", {{ dataset: {{ windowPreset: "15-45", windowStart: "15", windowEnd: "45" }} }}),
+  el("p4", {{ dataset: {{ windowPreset: "0-90", windowStart: "0", windowEnd: "90" }} }}),
+];
+const elements = {{
+  "#depth": el("depth", {{ value: "6" }}),
+  "#window-start": el("window-start", {{ value: "0" }}),
+  "#window-end": el("window-end", {{ value: "20" }}),
+  "#window-error": el("window-error", {{ hidden: true }}),
+  "#settings-summary": el("settings-summary"),
+  "#view-switcher": el("view-switcher"),
+  "#view-toolbar": el("view-toolbar"),
+  "#empty-state": el("empty-state"),
+  "#global-controls": el("global-controls", {{ hidden: true }}),
+  "#scrub": el("scrub", {{ value: "0" }}),
+  "#timelbl": el("timelbl"),
+  "#playpause": el("playpause"),
+  "#status": el("status"),
+  "#failed": el("failed"),
+  "#run": el("run"),
+}};
+global.document = {{
+  activeElement: null,
+  body: {{ dataset: {{ localAnalysis: "true" }} }},
+  querySelector(sel) {{ return elements[sel] || null; }},
+  querySelectorAll(sel) {{
+    if (sel === "[data-window-preset]") return presets;
+    return [];
+  }},
+  addEventListener() {{}},
+  createElement(tag) {{ return el(tag); }}
+}};
+global.fetch = async (url) => {{
+  if (url === "/api/status") {{
+    return {{ ok: true, status: 200, async json() {{ return {{ status: "idle", platform: "localdemos", results: [], failed: [] }}; }} }};
+  }}
+  throw new Error(`unexpected URL: ${{url}}`);
+}};
+
+// 1. normalizeWindow validation
+if (!normalizeWindow(0, 20).ok) throw new Error("default [0, 20] failed");
+if (!normalizeWindow(15, 45).ok) throw new Error("[15, 45] failed");
+if (normalizeWindow(-1, 20).ok) throw new Error("negative start accepted");
+if (normalizeWindow(20, 20).ok) throw new Error("zero span accepted");
+if (normalizeWindow(30, 10).ok) throw new Error("start > end accepted");
+if (normalizeWindow(0, 116).ok) throw new Error("end > 115 accepted");
+if (normalizeWindow("abc", 20).ok) throw new Error("NaN start accepted");
+
+// 2. playbackElapsedDelta backward compatibility + custom spans
+const defaultDeltas = [1, 2, 4].map(s => playbackElapsedDelta(1, s));
+if (JSON.stringify(defaultDeltas) !== "[0.5,1,2]") {{
+  throw new Error(`default deltas broken: ${{JSON.stringify(defaultDeltas)}}`);
+}}
+const custom40 = playbackElapsedDelta(1, 2, 0, 40);
+if (Math.abs(custom40 - 0.5) > 1e-9) {{
+  throw new Error(`expected 0.5 for [0,40] @ 2x, got ${{custom40}}`);
+}}
+const custom15_45 = playbackElapsedDelta(1, 2, 15, 45);
+if (Math.abs(custom15_45 - (2 / 3)) > 1e-9) {{
+  throw new Error(`expected 2/3 for [15,45] @ 2x, got ${{custom15_45}}`);
+}}
+
+// 3. Settings summary & persistence across 5E and localdemos
+wireControls();
+setAnalysisMode("fast");
+setConfiguredWindow(0, 20, {{ persist: true }});
+if (elements["#settings-summary"].textContent !== "6 场 · 0–20s · 快速") {{
+  throw new Error(`unexpected 5E summary: ${{elements["#settings-summary"].textContent}}`);
+}}
+presets[2].listeners.click();
+if (elements["#window-start"].value !== "15" || elements["#window-end"].value !== "45") {{
+  throw new Error("preset 15-45 did not update inputs");
+}}
+if (elements["#settings-summary"].textContent !== "6 场 · 15–45s · 快速") {{
+  throw new Error(`unexpected updated 5E summary: ${{elements["#settings-summary"].textContent}}`);
+}}
+const saved = loadPrefs();
+if (saved.windowStartS !== 15 || saved.windowEndS !== 45) {{
+  throw new Error(`window prefs not persisted: ${{JSON.stringify(saved)}}`);
+}}
+
+// 4. Active playback window, currentGameTime, timelbl, and ArrowLeft/ArrowRight clamping
+const drawn = [];
+registerReplayView("buy-all", "常规局（全员）", el("buy-all"), {{ drawAt(t) {{ drawn.push(t); }} }}, "#5d86ff");
+setActivePlaybackWindow(15, 45);
+if (Math.abs(currentGameTime() - 15) > 1e-9) {{
+  throw new Error(`expected start gameTime 15, got ${{currentGameTime()}}`);
+}}
+if (elements["#timelbl"].textContent !== "15.0s / 15–45s") {{
+  throw new Error(`wrong custom timelbl: ${{elements["#timelbl"].textContent}}`);
+}}
+handleGlobalKeydown({{ key: "ArrowLeft", target: {{ tagName: "BODY" }}, preventDefault() {{}} }});
+if (Math.abs(currentGameTime() - 15) > 1e-9) {{
+  throw new Error(`ArrowLeft went below activeWindowStart: ${{currentGameTime()}}`);
+}}
+handleGlobalKeydown({{ key: "ArrowRight", target: {{ tagName: "BODY" }}, preventDefault() {{}} }});
+if (Math.abs(currentGameTime() - 16) > 1e-9 || elements["#timelbl"].textContent !== "16.0s / 15–45s") {{
+  throw new Error(`ArrowRight did not advance to 16: ${{currentGameTime()}} / ${{elements["#timelbl"].textContent}}`);
+}}
+elements["#scrub"].listeners.input({{ target: {{ value: "1000" }} }});
+if (Math.abs(currentGameTime() - 45) > 1e-9) {{
+  throw new Error(`scrub 1000 did not reach 45s: ${{currentGameTime()}}`);
+}}
+handleGlobalKeydown({{ key: "ArrowRight", target: {{ tagName: "BODY" }}, preventDefault() {{}} }});
+if (Math.abs(currentGameTime() - 45) > 1e-9) {{
+  throw new Error(`ArrowRight exceeded activeWindowEnd: ${{currentGameTime()}}`);
+}}
+
+(async () => {{
+  await setPlatform("localdemos");
+  if (elements["#settings-summary"].textContent !== "15–45s") {{
+    throw new Error(`unexpected localdemos summary: ${{elements["#settings-summary"].textContent}}`);
+  }}
+}})().catch(error => {{ console.error(error); process.exitCode = 1; }});
+"""
+    result = subprocess.run(
+        [NODE, "-e", script], capture_output=True, text=True, timeout=15, check=False
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+
+def test_local_demos_platform_selection_run_gating_and_colors():
+    script = f"""
+global.setTimeout = () => 0;
+global.clearTimeout = () => {{}};
+const {{
+  PLAYER_COLORS, wireControls, setPlatform, prepSupportedForActivePlatform,
+  applyLocalDemoInspectResponse, selectLocalDemoPlayers,
+  clearLocalDemoSession, runAnalysis, getLocalDemoState, setConfiguredWindow
+}} = require({json.dumps(os.path.abspath(APP_JS))});
+
+if (!Array.isArray(PLAYER_COLORS) || PLAYER_COLORS.length < 10) {{
+  throw new Error(`expected >= 10 PLAYER_COLORS, got ${{PLAYER_COLORS && PLAYER_COLORS.length}}`);
+}}
+if (new Set(PLAYER_COLORS).size !== PLAYER_COLORS.length) {{
+  throw new Error("PLAYER_COLORS contains duplicate entries");
+}}
+
+function el(id = "", overrides = {{}}) {{
+  const classes = new Set();
+  return Object.assign({{
+    id, hidden: false, value: "", checked: false, disabled: false, textContent: "",
+    title: "", className: "", children: [], dataset: {{}}, attributes: {{}}, listeners: {{}},
+    style: {{ setProperty(n, v) {{ this[n] = v; }} }},
+    classList: {{
+      toggle(n, en) {{ if (en) classes.add(n); else classes.delete(n); }},
+      contains(n) {{ return classes.has(n); }}
+    }},
+    setAttribute(n, v) {{ this.attributes[n] = String(v); }},
+    addEventListener(n, h) {{ this.listeners[n] = h; }},
+    append(...nodes) {{ for (const c of nodes) this.children.push(c); }},
+    appendChild(c) {{ this.children.push(c); }},
+    replaceChildren(...nodes) {{ this.children = nodes; }},
+    get childElementCount() {{ return this.children.length; }}
+  }}, overrides);
+}}
+
+const platformBtns = [
+  el("platform-5e", {{ dataset: {{ platform: "5e" }} }}),
+  el("platform-perfectworld", {{ dataset: {{ platform: "perfectworld" }} }}),
+  el("platform-local-demos", {{ dataset: {{ platform: "localdemos" }} }}),
+];
+const fiveEOnly = [el("mode-group")];
+const elements = {{
+  ".scout-mode-picker": el("scout-mode-picker"),
+  "#manual-form-section": el("manual-form-section"),
+  "#depth-field": el("depth-field"),
+  "#settings-clients-group": el("settings-clients-group"),
+  "#local-demo-controls": el("local-demo-controls", {{ hidden: true }}),
+  "#local-demo-dropzone": el("local-demo-dropzone"),
+  "#local-demo-files": el("local-demo-files"),
+  "#local-demo-status": el("local-demo-status", {{ hidden: true }}),
+  "#local-demo-session-box": el("local-demo-session-box", {{ hidden: true }}),
+  "#local-demo-map": el("local-demo-map", {{ hidden: true }}),
+  "#local-demo-file-list": el("local-demo-file-list"),
+  "#local-demo-players": el("local-demo-players"),
+  "#local-demo-clear": el("local-demo-clear"),
+  "#local-demo-select-all": el("local-demo-select-all"),
+  "#local-demo-select-common": el("local-demo-select-common"),
+  "#local-demo-select-none": el("local-demo-select-none"),
+  "#prep-panel": el("prep-panel", {{ hidden: true }}),
+  "#empty-state": el("empty-state"),
+  "#empty-title": el("empty-title"),
+  "#empty-hint": el("empty-hint"),
+  "#run": el("run"),
+  "#status": el("status"),
+  "#failed": el("failed"),
+  "#settings-summary": el("settings-summary"),
+}};
+global.document = {{
+  activeElement: null,
+  body: {{ dataset: {{ localAnalysis: "true" }} }},
+  querySelector(sel) {{ return elements[sel] || null; }},
+  querySelectorAll(sel) {{
+    if (sel === "[data-platform]") return platformBtns;
+    if (sel === "[data-five-e-only]") return fiveEOnly;
+    return [];
+  }},
+  addEventListener() {{}},
+  createElement(tag) {{ return el(tag); }}
+}};
+
+const requests = [];
+global.fetch = async (url, options = {{}}) => {{
+  requests.push([url, options]);
+  if (url === "/api/status") {{
+    return {{
+      ok: true, status: 200,
+      async json() {{
+        return {{
+          status: "done", platform: "5e", message: "5E stale",
+          results: [{{ username: "Stale5E", domain: "stale_5e" }}],
+          failed: [{{ username: "StaleFail", reason: "nope" }}]
+        }};
+      }}
+    }};
+  }}
+  if (url === "/api/local-demos/analyze") {{
+    return {{ ok: true, status: 200, async json() {{ return {{ status: "started" }}; }} }};
+  }}
+  if (url.startsWith("/api/local-demos/session/")) {{
+    return {{ ok: true, status: 200, async json() {{ return {{ deleted: true }}; }} }};
+  }}
+  throw new Error(`unexpected URL: ${{url}}`);
+}};
+
+(async () => {{
+  wireControls();
+  await setPlatform("localdemos");
+  if (prepSupportedForActivePlatform()) {{
+    throw new Error("prepSupportedForActivePlatform must be false for localdemos");
+  }}
+  if (elements["#local-demo-controls"].hidden) {{
+    throw new Error("#local-demo-controls stayed hidden on localdemos platform");
+  }}
+  if (!elements[".scout-mode-picker"].hidden || !elements["#manual-form-section"].hidden ||
+      !fiveEOnly[0].hidden || !elements["#depth-field"].hidden ||
+      !elements["#settings-clients-group"].hidden) {{
+    throw new Error("5E/PW controls were not hidden on localdemos platform");
+  }}
+  if (!elements["#run"].disabled) {{
+    throw new Error("#run must be disabled before uploading local demos");
+  }}
+  if (elements["#failed"].children.length !== 0) {{
+    throw new Error("stale 5E failures bled into localdemos tab");
+  }}
+
+  applyLocalDemoInspectResponse({{
+    session_id: "sess_abc123",
+    map: "de_dust2",
+    files: [
+      {{ name: "match1.dem", size_bytes: 157286400 }},
+      {{ name: "match2.dem", size_bytes: 209715200 }}
+    ],
+    players: [
+      {{ steamid: "76561198000000001", username: "CommonA", appearances: 2 }},
+      {{ steamid: "76561198000000002", username: "CommonB", appearances: 2 }},
+      {{ steamid: "76561198000000003", username: "OnceOnly", appearances: 1 }}
+    ]
+  }});
+  if (elements["#local-demo-session-box"].hidden || elements["#local-demo-map"].hidden) {{
+    throw new Error("session box or map badge stayed hidden after inspect");
+  }}
+  if (elements["#local-demo-file-list"].children.length !== 2) {{
+    throw new Error("file list did not render 2 files");
+  }}
+  const state = getLocalDemoState();
+  if (JSON.stringify(state.selected.sort()) !== JSON.stringify(["76561198000000001", "76561198000000002"])) {{
+    throw new Error(`common players were not default-selected: ${{JSON.stringify(state.selected)}}`);
+  }}
+  if (elements["#run"].disabled) {{
+    throw new Error("#run stayed disabled with valid session and checked players");
+  }}
+
+  selectLocalDemoPlayers("none");
+  if (!elements["#run"].disabled || getLocalDemoState().selected.length !== 0) {{
+    throw new Error("select none did not clear selection and disable #run");
+  }}
+  selectLocalDemoPlayers("all");
+  if (elements["#run"].disabled || getLocalDemoState().selected.length !== 3) {{
+    throw new Error("select all did not select all 3 players");
+  }}
+  selectLocalDemoPlayers("common");
+  if (getLocalDemoState().selected.length !== 2) {{
+    throw new Error("select common did not select 2 common players");
+  }}
+
+  setConfiguredWindow(15, 45);
+  await runAnalysis();
+  const analyzeReq = requests.find(r => r[0] === "/api/local-demos/analyze");
+  if (!analyzeReq) throw new Error("POST /api/local-demos/analyze was not called");
+  if (!analyzeReq[1].headers || analyzeReq[1].headers["X-CS-Scout-Request"] !== "1") {{
+    throw new Error("missing X-CS-Scout-Request header on local-demos analyze");
+  }}
+  const analyzeBody = JSON.parse(analyzeReq[1].body);
+  if (analyzeBody.session_id !== "sess_abc123" ||
+      analyzeBody.window_start_s !== 15 || analyzeBody.window_end_s !== 45 ||
+      analyzeBody.steamids.length !== 2) {{
+    throw new Error(`wrong local-demos analyze body: ${{analyzeReq[1].body}}`);
+  }}
+  if (getLocalDemoState().sessionId !== "sess_abc123") {{
+    throw new Error("local demo session was cleared prematurely after analyze");
+  }}
+
+  await clearLocalDemoSession();
+  const deleteReq = requests.find(r => r[0] === "/api/local-demos/session/sess_abc123");
+  if (!deleteReq || deleteReq[1].method !== "DELETE" ||
+      deleteReq[1].headers["X-CS-Scout-Request"] !== "1") {{
+    throw new Error("clearLocalDemoSession did not send authenticated DELETE");
+  }}
+  if (getLocalDemoState().sessionId !== "" || !elements["#run"].disabled) {{
+    throw new Error("clearLocalDemoSession did not reset state and disable #run");
+  }}
+}})().catch(error => {{ console.error(error); process.exitCode = 1; }});
+"""
+    result = subprocess.run(
+        [NODE, "-e", script], capture_output=True, text=True, timeout=15, check=False
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+
+def test_local_demos_multimap_selector_and_round_count_sort():
+    script = f"""
+global.setTimeout = () => 0;
+global.clearTimeout = () => {{}};
+const {{
+  wireControls, setPlatform, applyLocalDemoInspectResponse,
+  selectLocalDemoMap, runAnalysis, getLocalDemoState
+}} = require({json.dumps(os.path.abspath(APP_JS))});
+
+function el(id = "", overrides = {{}}) {{
+  const classes = new Set();
+  return Object.assign({{
+    id, hidden: false, value: "", checked: false, disabled: false, textContent: "",
+    title: "", className: "", children: [], dataset: {{}}, attributes: {{}}, listeners: {{}},
+    style: {{ setProperty(n, v) {{ this[n] = v; }} }},
+    classList: {{
+      toggle(n, en) {{ if (en) classes.add(n); else classes.delete(n); }},
+      contains(n) {{ return classes.has(n); }}
+    }},
+    setAttribute(n, v) {{ this.attributes[n] = String(v); }},
+    addEventListener(n, h) {{ this.listeners[n] = h; }},
+    append(...nodes) {{ for (const c of nodes) this.children.push(c); }},
+    appendChild(c) {{ this.children.push(c); }},
+    replaceChildren(...nodes) {{ this.children = nodes; }},
+    get childElementCount() {{ return this.children.length; }}
+  }}, overrides);
+}}
+
+const elements = {{
+  "#local-demo-controls": el("local-demo-controls", {{ hidden: true }}),
+  "#local-demo-status": el("local-demo-status", {{ hidden: true }}),
+  "#local-demo-session-box": el("local-demo-session-box", {{ hidden: true }}),
+  "#local-demo-map": el("local-demo-map", {{ hidden: true }}),
+  "#local-demo-map-select": el("local-demo-map-select", {{ hidden: true }}),
+  "#local-demo-file-list": el("local-demo-file-list"),
+  "#local-demo-players": el("local-demo-players"),
+  "#local-demo-clear": el("local-demo-clear"),
+  "#local-demo-select-all": el("local-demo-select-all"),
+  "#local-demo-select-common": el("local-demo-select-common"),
+  "#local-demo-select-none": el("local-demo-select-none"),
+  "#run": el("run"),
+  "#status": el("status"),
+  "#failed": el("failed"),
+  "#settings-summary": el("settings-summary"),
+}};
+global.document = {{
+  activeElement: null,
+  body: {{ dataset: {{ localAnalysis: "true" }} }},
+  querySelector(sel) {{ return elements[sel] || null; }},
+  querySelectorAll() {{ return []; }},
+  addEventListener() {{}},
+  createElement(tag) {{ return el(tag); }}
+}};
+
+const requests = [];
+global.fetch = async (url, options = {{}}) => {{
+  requests.push([url, options]);
+  if (url === "/api/status") {{
+    return {{ ok: true, status: 200, async json() {{ return {{ status: "idle", platform: "localdemos", results: [], failed: [] }}; }} }};
+  }}
+  if (url === "/api/local-demos/analyze") {{
+    return {{ ok: true, status: 200, async json() {{ return {{ status: "started" }}; }} }};
+  }}
+  throw new Error(`unexpected URL: ${{url}}`);
+}};
+
+(async () => {{
+  wireControls();
+  await setPlatform("localdemos");
+
+  // Multi-map inspect response with intentionally unsorted players to test defensive sorting
+  applyLocalDemoInspectResponse({{
+    session_id: "sess_multi",
+    map: "de_dust2",
+    total_files: 3,
+    maps: [
+      {{
+        map: "de_dust2",
+        files: [
+          {{ name: "d2_a.dem", size_bytes: 150000000, rounds: 24 }},
+          {{ name: "d2_b.dem", size_bytes: 160000000, rounds: 20 }}
+        ],
+        players: [
+          {{ steamid: "p_low", username: "LowRounds", rounds: 18, appearances: 1 }},
+          {{ steamid: "p_top", username: "TopRounds", rounds: 44, appearances: 2 }},
+          {{ steamid: "p_mid", username: "MidRounds", rounds: 30, appearances: 2 }}
+        ]
+      }},
+      {{
+        map: "de_mirage",
+        files: [
+          {{ name: "mir_1.dem", size_bytes: 170000000, rounds: 22 }}
+        ],
+        players: [
+          {{ steamid: "m_b", username: "MirB", rounds: 10, appearances: 1 }},
+          {{ steamid: "m_a", username: "MirA", rounds: 22, appearances: 1 }}
+        ]
+      }}
+    ]
+  }});
+
+  if (!elements["#local-demo-map"].hidden || elements["#local-demo-map-select"].hidden) {{
+    throw new Error("multi-map inspect should show #local-demo-map-select and hide #local-demo-map");
+  }}
+  if (elements["#local-demo-map-select"].children.length !== 2) {{
+    throw new Error("expected 2 map options in #local-demo-map-select");
+  }}
+  const d2Order = getLocalDemoState().players.map(p => p.username);
+  if (JSON.stringify(d2Order) !== JSON.stringify(["TopRounds", "MidRounds", "LowRounds"])) {{
+    throw new Error(`dust2 players not sorted by rounds desc: ${{JSON.stringify(d2Order)}}`);
+  }}
+  const firstBadge = elements["#local-demo-players"].children[0].children[2].textContent;
+  if (firstBadge !== "44 局 · 2/2") {{
+    throw new Error(`wrong multi-demo round badge: ${{firstBadge}}`);
+  }}
+
+  // Switch to de_mirage via select change event
+  elements["#local-demo-map-select"].value = "de_mirage";
+  elements["#local-demo-map-select"].listeners.change({{ target: elements["#local-demo-map-select"] }});
+  if (getLocalDemoState().map !== "de_mirage") {{
+    throw new Error("map select change did not switch active map to de_mirage");
+  }}
+  if (elements["#local-demo-file-list"].children.length !== 1) {{
+    throw new Error("switching map did not update file list");
+  }}
+  const mirOrder = getLocalDemoState().players.map(p => p.username);
+  if (JSON.stringify(mirOrder) !== JSON.stringify(["MirA", "MirB"])) {{
+    throw new Error(`mirage players not sorted by rounds desc: ${{JSON.stringify(mirOrder)}}`);
+  }}
+  const mirBadge = elements["#local-demo-players"].children[0].children[2].textContent;
+  if (mirBadge !== "22 局") {{
+    throw new Error(`wrong single-demo round badge: ${{mirBadge}}`);
+  }}
+
+  // Analyze posts selected map alongside session_id & steamids
+  await runAnalysis();
+  const analyzeReq = requests.find(r => r[0] === "/api/local-demos/analyze");
+  if (!analyzeReq) throw new Error("POST /api/local-demos/analyze not called");
+  const body = JSON.parse(analyzeReq[1].body);
+  if (body.session_id !== "sess_multi" || body.map !== "de_mirage" || body.steamids.length !== 2) {{
+    throw new Error(`wrong multi-map analyze payload: ${{analyzeReq[1].body}}`);
+  }}
+}})().catch(error => {{ console.error(error); process.exitCode = 1; }});
+"""
+    result = subprocess.run(
+        [NODE, "-e", script], capture_output=True, text=True, timeout=15, check=False
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_fivee_connection_guide_retry_and_status_dedup():
+    script = f"""
+const {{ wireControls, poll }} = require({json.dumps(os.path.abspath(APP_JS))});
+
+function el(id, extra = {{}}) {{
+  const classes = new Set();
+  return {{
+    id, value: "", textContent: "", hidden: false, disabled: false, checked: false,
+    dataset: {{}}, listeners: {{}}, attributes: {{}}, children: [],
+    classList: {{
+      toggle(name, enabled) {{ if (enabled) classes.add(name); else classes.delete(name); }},
+      contains(name) {{ return classes.has(name); }}
+    }},
+    setAttribute(name, value) {{ this.attributes[name] = String(value); }},
+    addEventListener(name, handler) {{ this.listeners[name] = handler; }},
+    replaceChildren(...items) {{ this.children = items; }},
+    ...extra
+  }};
+}}
+
+const elements = {{
+  "#depth": el("depth", {{ value: "6" }}),
+  "#run": el("run"),
+  "#status": el("status"),
+  "#failed": el("failed"),
+  "#fivee-component": el("fivee-component", {{ hidden: true }}),
+  "#fivee-component-status": el("fivee-component-status"),
+  "#fivee-select-executable": el("fivee-select-executable"),
+  "#connection-guide": el("connection-guide", {{ hidden: true }}),
+  "#connection-guide-text": el("connection-guide-text"),
+  "#connection-guide-retry": el("connection-guide-retry", {{ hidden: true }}),
+  "#connection-guide-manual": el("connection-guide-manual"),
+  "#empty-title": el("empty-title")
+}};
+
+global.document = {{
+  activeElement: null,
+  body: {{ dataset: {{ localAnalysis: "true" }} }},
+  querySelector(selector) {{ return elements[selector] || null; }},
+  querySelectorAll() {{ return []; }},
+  createElement() {{ return el(); }},
+  addEventListener() {{}}
+}};
+
+let statusPayload = {{
+  platform: "fivee",
+  phase: "manual",
+  connection_code: "launch_cancelled",
+  message: "未确认 5E 管理员权限，可重试启动或切换手动模式",
+  manual_fallback: true,
+  needs_executable: false,
+  executable_found: true,
+  mode: "fast",
+  max_demos: 6
+}};
+const configCalls = [];
+global.fetch = async (url, options = {{}}) => {{
+  if (url === "/api/5e/status") {{
+    return {{ ok: true, status: 200, async json() {{ return statusPayload; }} }};
+  }}
+  if (url === "/api/5e/config") {{
+    const body = JSON.parse(options.body);
+    configCalls.push(body);
+    return {{ ok: true, status: 200, async json() {{ return {{ ...body, busy: false }}; }} }};
+  }}
+  throw new Error(`unexpected URL: ${{url}}`);
+}};
+
+(async () => {{
+  wireControls();
+  await poll(0);
+  if (!elements["#fivee-component"].hidden) {{
+    throw new Error("#fivee-component should stay hidden when needs_executable is false");
+  }}
+  if (elements["#connection-guide"].hidden) {{
+    throw new Error("#connection-guide should be visible on launch_cancelled");
+  }}
+  if (elements["#connection-guide-retry"].hidden) {{
+    throw new Error("#connection-guide-retry should be visible on launch_cancelled");
+  }}
+  if (elements["#status"].textContent === elements["#connection-guide-text"].textContent) {{
+    throw new Error("footer #status should not duplicate the full #connection-guide banner text");
+  }}
+  if (elements["#status"].textContent !== "未确认 5E 启动权限") {{
+    throw new Error(`unexpected concise status: ${{elements["#status"].textContent}}`);
+  }}
+
+  // Clicking retry sends retry_launch: true
+  statusPayload = {{
+    ...statusPayload,
+    phase: "connecting",
+    connection_code: "launching",
+    message: "正在启动 5E，请确认 Windows 权限提示…",
+    manual_fallback: false
+  }};
+  elements["#connection-guide-retry"].listeners.click();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  if (configCalls.length !== 1 || configCalls[0].retry_launch !== true) {{
+    throw new Error(`retry button should POST retry_launch=true: ${{JSON.stringify(configCalls)}}`);
+  }}
+
+  // Running client without CDP shows running-client message and hides retry button
+  statusPayload = {{
+    ...statusPayload,
+    phase: "manual",
+    connection_code: "client_running_without_cdp",
+    message: "5E 已启动但未开放自动侦察，请完全退出 5E；CS-Scout 随后会自动启动它",
+    manual_fallback: true,
+    needs_executable: false
+  }};
+  await poll(0);
+  if (elements["#connection-guide"].hidden) {{
+    throw new Error("#connection-guide should be visible on client_running_without_cdp");
+  }}
+  if (!elements["#connection-guide-retry"].hidden) {{
+    throw new Error("#connection-guide-retry should be hidden when 5E is already running");
+  }}
+  if (!elements["#connection-guide-text"].textContent.includes("完全退出 5E")) {{
+    throw new Error(`unexpected running-client guide text: ${{elements["#connection-guide-text"].textContent}}`);
+  }}
+}})().catch(error => {{ console.error(error); process.exitCode = 1; }});
+"""
+    result = subprocess.run(
+        [NODE, "-e", script], capture_output=True, text=True, timeout=15, check=False
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+

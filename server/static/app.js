@@ -1,8 +1,23 @@
 "use strict";
 
 const $ = selector => document.querySelector(selector);
-const PLAYER_COLORS = ["#ef6aa8", "#55c8ff", "#ffd166", "#63d297", "#b59cff"];
+const PLAYER_COLORS = [
+  "#ef6aa8",
+  "#55c8ff",
+  "#ffd166",
+  "#63d297",
+  "#b59cff",
+  "#ff7b47",
+  "#2ee6d6",
+  "#c3f05c",
+  "#ff5964",
+  "#7aa2ff"
+];
 const PREFS_STORAGE_KEY = "cs_scout_prefs_v1";
+const WINDOW_DEFAULT_START_S = 0;
+const WINDOW_DEFAULT_END_S = 20;
+const WINDOW_MAX_S = 115;
+const WINDOW_MIN_SPAN_S = 1;
 const GRENADE_FILTER_MODES = ["all", "utility", "none"];
 const GRENADE_FILTER_LABELS = {
   all: "道具：全部",
@@ -73,6 +88,21 @@ let analysisCancellable = false;
 let analysisCancelling = false;
 let fiveEModeSyncPending = null;
 let fiveEConfigVersion = 0;
+let windowStartS = WINDOW_DEFAULT_START_S;
+let windowEndS = WINDOW_DEFAULT_END_S;
+let windowConfigVersion = 0;
+let activeWindowStart = WINDOW_DEFAULT_START_S;
+let activeWindowEnd = WINDOW_DEFAULT_END_S;
+let localDemoSessionId = "";
+let localDemoMaps = [];
+let localDemoTotalFiles = 0;
+let localDemoMap = "";
+let localDemoFiles = [];
+let localDemoPlayers = [];
+let localDemoSelected = new Set();
+let localDemoInspecting = false;
+let localDemoStatusText = "";
+let localDemoStatusKind = "info";
 let publicMonitoringEnabled = false;
 // The app keeps this only in page memory and never writes it to browser
 // storage.
@@ -122,6 +152,8 @@ function savePrefs(patch = {}) {
       analysisMode,
       playbackSpeed: clock.speed,
       soundAlert: soundAlertEnabled,
+      windowStartS,
+      windowEndS,
       ...(Number.isFinite(depthVal) && depthVal >= 1 && depthVal <= 10 ? { maxDemos: depthVal } : {}),
       ...patch
     };
@@ -132,7 +164,7 @@ function savePrefs(patch = {}) {
 }
 
 function currentScoutMode() {
-  if (!localAnalysisEnabled()) return "manual";
+  if (!localAnalysisEnabled() || activePlatform === "localdemos") return "manual";
   return scoutModeByPlatform[activePlatform] === "manual" ? "manual" : "auto";
 }
 
@@ -145,18 +177,191 @@ function playbackSeconds() {
 }
 
 function windowSeconds() {
-  return typeof WINDOW_S === "number" && WINDOW_S > 0 ? WINDOW_S : 20;
+  return typeof WINDOW_S === "number" && WINDOW_S > 0 ? WINDOW_S : WINDOW_DEFAULT_END_S;
+}
+
+function formatWindowNumber(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return "0";
+  return Number.isInteger(num) ? String(num) : String(Number(num.toFixed(1)));
+}
+
+function formatWindowRange(start = windowStartS, end = windowEndS) {
+  return `${formatWindowNumber(start)}–${formatWindowNumber(end)}s`;
+}
+
+function normalizeWindow(startVal, endVal) {
+  const fallbackEnd = windowSeconds();
+  const rawStart = startVal === "" || startVal === null || startVal === undefined ? NaN : Number(startVal);
+  const rawEnd = endVal === "" || endVal === null || endVal === undefined ? NaN : Number(endVal);
+  if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) {
+    return {
+      ok: false,
+      start: WINDOW_DEFAULT_START_S,
+      end: fallbackEnd,
+      error: `请输入有效的时间段（0–${WINDOW_MAX_S} 秒）`
+    };
+  }
+  if (rawStart < 0) {
+    return {
+      ok: false,
+      start: WINDOW_DEFAULT_START_S,
+      end: fallbackEnd,
+      error: "开始时间不能小于 0 秒"
+    };
+  }
+  if (rawEnd > WINDOW_MAX_S) {
+    return {
+      ok: false,
+      start: WINDOW_DEFAULT_START_S,
+      end: fallbackEnd,
+      error: `结束时间不能超过 ${WINDOW_MAX_S} 秒`
+    };
+  }
+  if (rawEnd <= rawStart || rawEnd - rawStart < WINDOW_MIN_SPAN_S) {
+    return {
+      ok: false,
+      start: WINDOW_DEFAULT_START_S,
+      end: fallbackEnd,
+      error: `结束时间需至少大于开始时间 ${WINDOW_MIN_SPAN_S} 秒`
+    };
+  }
+  return { ok: true, start: rawStart, end: rawEnd, error: "" };
+}
+
+function activeWindowSpan(start = activeWindowStart, end = activeWindowEnd) {
+  const s = Number(start);
+  const e = Number(end);
+  if (Number.isFinite(s) && Number.isFinite(e) && e > s) return e - s;
+  return windowSeconds();
+}
+
+function setActivePlaybackWindow(startS, endS) {
+  const parsedStart = startS === undefined || startS === null ? WINDOW_DEFAULT_START_S : Number(startS);
+  const parsedEnd = endS === undefined || endS === null ? windowSeconds() : Number(endS);
+  if (Number.isFinite(parsedStart) && Number.isFinite(parsedEnd) &&
+      parsedStart >= 0 && parsedEnd > parsedStart && parsedEnd <= WINDOW_MAX_S) {
+    activeWindowStart = parsedStart;
+    activeWindowEnd = parsedEnd;
+  } else {
+    activeWindowStart = WINDOW_DEFAULT_START_S;
+    activeWindowEnd = windowSeconds();
+  }
+  updateClockControls();
 }
 
 function currentGameTime() {
-  return clock.elapsed / playbackSeconds() * windowSeconds();
+  return activeWindowStart + (clock.elapsed / playbackSeconds()) * activeWindowSpan();
 }
 
-function playbackElapsedDelta(realSeconds, speed = clock.speed) {
+function formatTimeLabel(gameTime, start = activeWindowStart, end = activeWindowEnd) {
+  if (start > 0) {
+    return `${gameTime.toFixed(1)}s / ${formatWindowRange(start, end)}`;
+  }
+  return `${gameTime.toFixed(1)} / ${end.toFixed(1)}s`;
+}
+
+function playbackElapsedDelta(realSeconds, speed = clock.speed, startS, endS) {
   const seconds = Number(realSeconds);
   const rate = Number(speed);
   if (!Number.isFinite(seconds) || seconds < 0 || !PLAYBACK_SPEEDS.includes(rate)) return 0;
-  return seconds * rate * playbackSeconds() / windowSeconds();
+  let span;
+  if (startS !== undefined || endS !== undefined) {
+    const s = startS === undefined ? WINDOW_DEFAULT_START_S : Number(startS);
+    const e = endS === undefined ? windowSeconds() : Number(endS);
+    if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) return 0;
+    span = e - s;
+  } else {
+    span = activeWindowSpan();
+  }
+  return seconds * rate * playbackSeconds() / span;
+}
+
+function setWindowError(message) {
+  const errEl = $("#window-error");
+  if (!errEl) return;
+  const text = String(message || "");
+  errEl.textContent = text;
+  errEl.hidden = !text;
+}
+
+function syncWindowPresetButtons(start = windowStartS, end = windowEndS) {
+  for (const button of document.querySelectorAll("[data-window-preset]")) {
+    const pStart = Number(button.dataset.windowStart);
+    const pEnd = Number(button.dataset.windowEnd);
+    const active = pStart === start && pEnd === end;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+  }
+}
+
+function readConfiguredWindow() {
+  const startEl = $("#window-start");
+  const endEl = $("#window-end");
+  if (startEl && endEl) {
+    return normalizeWindow(startEl.value, endEl.value);
+  }
+  return normalizeWindow(windowStartS, windowEndS);
+}
+
+function setConfiguredWindow(start, end, { persist = false, syncInputs = true } = {}) {
+  const checked = normalizeWindow(start, end);
+  if (!checked.ok) {
+    setWindowError(checked.error);
+    return checked;
+  }
+  windowStartS = checked.start;
+  windowEndS = checked.end;
+  if (syncInputs) {
+    const startEl = $("#window-start");
+    const endEl = $("#window-end");
+    if (startEl) startEl.value = formatWindowNumber(windowStartS);
+    if (endEl) endEl.value = formatWindowNumber(windowEndS);
+  }
+  setWindowError("");
+  syncWindowPresetButtons(windowStartS, windowEndS);
+  updateSettingsSummary();
+  if (persist) savePrefs();
+  return checked;
+}
+
+function syncWindowFromServerStatus(status, versionAtStart) {
+  if (!status || typeof status !== "object") return;
+  if (versionAtStart !== windowConfigVersion) return;
+  const hasStart = typeof status.window_start_s === "number" && Number.isFinite(status.window_start_s);
+  const hasEnd = typeof status.window_end_s === "number" && Number.isFinite(status.window_end_s);
+  if (!hasStart && !hasEnd) return;
+  const startEl = $("#window-start");
+  const endEl = $("#window-end");
+  const errEl = $("#window-error");
+  if ((startEl && document.activeElement === startEl) ||
+      (endEl && document.activeElement === endEl) ||
+      (errEl && !errEl.hidden)) {
+    return;
+  }
+  const checked = normalizeWindow(
+    hasStart ? status.window_start_s : windowStartS,
+    hasEnd ? status.window_end_s : windowEndS
+  );
+  if (checked.ok) {
+    setConfiguredWindow(checked.start, checked.end, { persist: false, syncInputs: true });
+  }
+}
+
+function applyWindowInputs({ persist = false, syncServer = false } = {}) {
+  windowConfigVersion += 1;
+  const checked = readConfiguredWindow();
+  if (!checked.ok) {
+    setWindowError(checked.error);
+    syncWindowPresetButtons(NaN, NaN);
+    return checked;
+  }
+  setConfiguredWindow(checked.start, checked.end, { persist, syncInputs: false });
+  if (syncServer && automaticScoutMode()) {
+    if (activePlatform === "perfectworld") void configurePerfectWorld();
+    else if (activePlatform === "5e") void configureFiveE();
+  }
+  return checked;
 }
 
 function activeReplayView() {
@@ -173,9 +378,14 @@ function updateGlobalControlsVisibility() {
 function updateSettingsSummary() {
   const summary = $("#settings-summary");
   if (!summary) return;
+  const windowText = formatWindowRange(windowStartS, windowEndS);
+  if (activePlatform === "localdemos") {
+    summary.textContent = windowText;
+    return;
+  }
   const depthEl = $("#depth");
   const depth = depthEl && depthEl.value ? Number(depthEl.value) : 6;
-  const parts = [`${Number.isFinite(depth) ? depth : 6} 场`];
+  const parts = [`${Number.isFinite(depth) ? depth : 6} 场`, windowText];
   if (activePlatform === "5e") {
     parts.push(analysisMode === "fast" ? "快速" : "普通");
   }
@@ -247,7 +457,10 @@ function friendlyStatusMessage(raw) {
 function updateRunButton() {
   const runButton = $("#run");
   if (!runButton) return;
+  const localDemoUnavailable = activePlatform === "localdemos" &&
+    (!localDemoSessionId || localDemoInspecting || localDemoSelected.size === 0);
   const unavailable =
+    localDemoUnavailable ||
     (activePlatform === "perfectworld" &&
       (automaticScoutMode() ? !pwaCanAnalyze : !pwaSignerReady)) ||
     (activePlatform === "5e" && automaticScoutMode() &&
@@ -281,8 +494,26 @@ function setAnalysisBusy(busy, options = {}) {
   for (const button of document.querySelectorAll("[data-scout-mode]")) {
     button.disabled = disabled;
   }
+  for (const button of document.querySelectorAll("[data-window-preset]")) {
+    button.disabled = disabled;
+  }
   for (const button of document.querySelectorAll("#fivee-team-choice button")) {
     button.disabled = disabled;
+  }
+  const localDemoLocked = disabled || localDemoInspecting;
+  for (const checkbox of document.querySelectorAll("#local-demo-players input[type=\"checkbox\"]")) {
+    checkbox.disabled = localDemoLocked;
+  }
+  for (const selector of [
+    "#local-demo-clear",
+    "#local-demo-select-all",
+    "#local-demo-select-common",
+    "#local-demo-select-none",
+    "#local-demo-map-select",
+    "#local-demo-files"
+  ]) {
+    const el = $(selector);
+    if (el) el.disabled = localDemoLocked;
   }
   for (const selector of [
     "#pwa-select-directory",
@@ -291,8 +522,12 @@ function setAnalysisBusy(busy, options = {}) {
     "#pwa-verify-only",
     "#fivee-select-executable",
     "#settings-fivee-exe-btn",
+    "#connection-guide-retry",
+    "#connection-guide-manual",
     "#fivee-auto-analyze",
     "#depth",
+    "#window-start",
+    "#window-end",
     "#manual-clear",
     "#retry-failed",
     "#cache-clear-btn",
@@ -303,29 +538,52 @@ function setAnalysisBusy(busy, options = {}) {
   }
 }
 
+const FIVEE_RETRYABLE_CODES = new Set([
+  "launch_cancelled",
+  "launch_timeout",
+  "launch_failed",
+  "relaunch_failed",
+  "monitor_error"
+]);
+
 function updateConnectionGuide() {
   const guide = $("#connection-guide");
   const guideText = $("#connection-guide-text");
+  const retryBtn = $("#connection-guide-retry");
   if (!guide || !guideText) return;
   const automaticFiveE = activePlatform === "5e" && localAnalysisEnabled() && automaticScoutMode();
   if (!automaticFiveE) {
     guide.hidden = true;
     guideText.textContent = "";
+    if (retryBtn) retryBtn.hidden = true;
     return;
   }
   if (fiveEManualFallback && !fiveENeedsExecutable) {
-    guideText.textContent = fiveEConnectionCode === "existing_client_without_cdp"
-      ? "检测到 5E 正在运行，请先完全退出 5E 再由本工具重启，或直接切到手动输入。"
-      : "5E 自动识别暂不可用，可直接切到手动输入对手昵称分析。";
+    const messages = {
+      client_running_without_cdp: "检测到 5E 正在运行，请先完全退出 5E 再由本工具自动启动，或直接切到手动输入。",
+      existing_client_without_cdp: "检测到 5E 正在运行，请先完全退出 5E 再由本工具自动启动，或直接切到手动输入。",
+      launch_cancelled: "未确认 5E 管理员权限，可重试启动或直接切到手动模式。",
+      launch_timeout: "5E 在 30 秒内未能启动，可重试启动或直接切到手动模式。",
+      launch_failed: "无法启动 5E，可重试启动或直接切到手动模式。",
+      relaunch_failed: "5E 自动重启未成功，可重试启动或直接切到手动模式。"
+    };
+    guideText.textContent = messages[fiveEConnectionCode] ||
+      "5E 自动识别暂不可用，可直接切到手动输入对手昵称分析。";
+    if (retryBtn) {
+      retryBtn.hidden = !FIVEE_RETRYABLE_CODES.has(fiveEConnectionCode);
+      retryBtn.disabled = analysisBusy;
+    }
     guide.hidden = false;
     return;
   }
   guide.hidden = true;
   guideText.textContent = "";
+  if (retryBtn) retryBtn.hidden = true;
 }
 
 function updatePlatformControls() {
   const perfectWorld = activePlatform === "perfectworld";
+  const localDemos = activePlatform === "localdemos";
   const localFiveE = activePlatform === "5e" && localAnalysisEnabled();
   const automaticPlatform = automaticScoutMode();
   const automaticFiveE = localFiveE && automaticPlatform;
@@ -336,8 +594,15 @@ function updatePlatformControls() {
     button.setAttribute("aria-pressed", String(active));
   }
   for (const section of document.querySelectorAll("[data-five-e-only]")) {
-    section.hidden = perfectWorld;
+    section.hidden = perfectWorld || localDemos;
   }
+  const scoutPicker = $(".scout-mode-picker");
+  if (scoutPicker) scoutPicker.hidden = localDemos;
+  const localDemoControls = $("#local-demo-controls");
+  if (localDemoControls) localDemoControls.hidden = !localDemos;
+  const depthField = $("#depth-field");
+  if (depthField) depthField.hidden = localDemos;
+
   for (const button of document.querySelectorAll("[data-scout-mode]")) {
     const active = button.dataset.scoutMode === currentScoutMode();
     button.classList.toggle("active", active);
@@ -349,13 +614,13 @@ function updatePlatformControls() {
   const mapField = $("#map-field");
   const playerList = $("#platform-player-list");
   if (manualSection) {
-    manualSection.hidden = automaticPlatform && !(automaticFiveE && fiveENeedsMap);
+    manualSection.hidden = localDemos || (automaticPlatform && !(automaticFiveE && fiveENeedsMap));
   }
   if (mapField) {
-    mapField.hidden = automaticPlatform && !(automaticFiveE && fiveENeedsMap);
+    mapField.hidden = localDemos || (automaticPlatform && !(automaticFiveE && fiveENeedsMap));
   }
   if (playerList) {
-    playerList.hidden = automaticPlatform;
+    playerList.hidden = localDemos || automaticPlatform;
   }
 
   // Progressive disclosure for Perfect World component & login:
@@ -408,6 +673,8 @@ function updatePlatformControls() {
   if (fiveEExecutableButton) fiveEExecutableButton.disabled = analysisBusy;
   const settingsFiveERow = $("#settings-fivee-exe-row");
   if (settingsFiveERow) settingsFiveERow.hidden = !(localFiveE);
+  const settingsClientsGroup = $("#settings-clients-group");
+  if (settingsClientsGroup) settingsClientsGroup.hidden = localDemos;
 
   const fiveEAutoRow = $("#fivee-auto-analyze-row");
   const fiveEAutoCheckbox = $("#fivee-auto-analyze");
@@ -415,6 +682,10 @@ function updatePlatformControls() {
   if (fiveEAutoCheckbox) {
     fiveEAutoCheckbox.checked = fiveEAutoAnalyze;
     fiveEAutoCheckbox.disabled = analysisBusy;
+  }
+
+  if (localDemos) {
+    renderFiveETeamOptions([]);
   }
 
   const mapSelect = $("#map");
@@ -435,24 +706,45 @@ function updatePlatformControls() {
       ? "等待识别"
       : (index === 0 ? "输入用户名（可一次粘贴多行）" : `对手 ${index + 1}`);
   }
+  const emptyTitle = $("#empty-title");
+  if (emptyTitle && localDemos) {
+    emptyTitle.textContent = "本地 Demo 分析";
+  }
   const emptyHint = $("#empty-hint");
   if (emptyHint) {
-    emptyHint.textContent = automaticPlatform
-      ? "进入匹配后将自动识别双方名单"
-      : "选择地图并输入对手用户名即可开始分析";
+    emptyHint.textContent = localDemos
+      ? "拖入 .dem 文件到左侧或此处，即可选择玩家分析回放"
+      : (automaticPlatform
+        ? "进入匹配后将自动识别双方名单"
+        : "选择地图并输入对手用户名即可开始分析");
+  }
+  if (localDemos) {
+    renderAutoTargetsPreview([]);
   }
 
   updateConnectionGuide();
   updateSettingsSummary();
-  updateRunButton();
+  renderLocalDemoState();
 }
 
 function shortPlatformStatus(status) {
   const phase = String(status && status.phase || "");
   const message = String(status && status.message || "");
   if (status && status.platform === "fivee") {
-    if (["connecting", "manual"].includes(phase) && message) {
+    if (phase === "connecting" && message) {
       return friendlyStatusMessage(message);
+    }
+    if (phase === "manual") {
+      if (status.needs_executable) return "等待选择 5E 客户端";
+      const code = String(status.connection_code || "");
+      const manualLabels = {
+        client_running_without_cdp: "等待退出已运行的 5E",
+        launch_cancelled: "未确认 5E 启动权限",
+        launch_timeout: "5E 启动超时",
+        launch_failed: "5E 启动失败",
+        relaunch_failed: "5E 自动重启未成功"
+      };
+      return manualLabels[code] || "5E 自动连接未就绪";
     }
     const capture = status.capture && typeof status.capture === "object"
       ? status.capture : null;
@@ -706,7 +998,12 @@ function renderPwaVerifyResults(results, statusObj) {
 async function configurePerfectWorld(options = {}) {
   const depth = $("#depth");
   const maxDemos = depth ? Number(depth.value) : 6;
-  const body = { max_demos: maxDemos };
+  const win = readConfiguredWindow();
+  const body = {
+    max_demos: maxDemos,
+    window_start_s: win.ok ? win.start : windowStartS,
+    window_end_s: win.ok ? win.end : windowEndS
+  };
   const autoCheckbox = $("#pwa-auto-analyze");
   if (autoCheckbox && (pwaAutoAnalyzeSynced || options.includeAutoAnalyze)) {
     body.auto_analyze = Boolean(autoCheckbox.checked);
@@ -831,7 +1128,14 @@ async function selectFiveETeam(team) {
 async function configureFiveE(options = {}) {
   const depth = $("#depth");
   const maxDemos = depth ? Number(depth.value) : 6;
-  const body = { max_demos: maxDemos, mode: analysisMode };
+  const win = readConfiguredWindow();
+  const body = {
+    max_demos: maxDemos,
+    mode: analysisMode,
+    window_start_s: win.ok ? win.start : windowStartS,
+    window_end_s: win.ok ? win.end : windowEndS,
+    retry_launch: Boolean(options.retryLaunch)
+  };
   const autoCheckbox = $("#fivee-auto-analyze");
   if (autoCheckbox && (fiveEAutoAnalyzeSynced || options.includeAutoAnalyze)) {
     body.auto_analyze = Boolean(autoCheckbox.checked);
@@ -849,6 +1153,27 @@ async function configureFiveE(options = {}) {
     return configured;
   } catch (error) {
     if (error.status !== 409) throw error;
+  }
+}
+
+async function retryFiveELaunch() {
+  if (analysisBusy || activePlatform !== "5e" || !automaticScoutMode()) return;
+  const button = $("#connection-guide-retry");
+  if (button) button.disabled = true;
+  fiveEManualFallback = false;
+  fiveENeedsExecutable = false;
+  fiveEConnectionCode = "retrying_launch";
+  updatePlatformControls();
+  setStatus("正在尝试启动 5E…");
+  try {
+    await configureFiveE({ retryLaunch: true });
+  } catch (error) {
+    fiveEManualFallback = true;
+    updatePlatformControls();
+    setStatus(`重试启动失败：${error.message}`);
+  } finally {
+    if (button) button.disabled = analysisBusy;
+    await poll(pollEpoch);
   }
 }
 
@@ -922,7 +1247,7 @@ async function setScoutMode(mode, { preserveTargets = false } = {}) {
     setStatus("正在连接客户端…");
     try {
       if (activePlatform === "perfectworld") await configurePerfectWorld();
-      else await configureFiveE();
+      else await configureFiveE({ retryLaunch: true });
     } catch (_error) {
       if (epoch !== pollEpoch) return;
       if (activePlatform === "5e") fiveEManualFallback = true;
@@ -933,11 +1258,412 @@ async function setScoutMode(mode, { preserveTargets = false } = {}) {
   if (epoch === pollEpoch) await poll(epoch);
 }
 
+function formatLocalDemoSize(bytes) {
+  const num = Number(bytes);
+  if (!Number.isFinite(num) || num <= 0) return "0 B";
+  if (num >= 1024 * 1024 * 1024) return `${(num / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (num >= 1024 * 1024) return `${(num / (1024 * 1024)).toFixed(1)} MB`;
+  if (num >= 1024) return `${Math.round(num / 1024)} KB`;
+  return `${Math.round(num)} B`;
+}
+
+function setLocalDemoStatus(message, kind = "info") {
+  localDemoStatusText = String(message || "");
+  localDemoStatusKind = kind === "error" ? "error" : "info";
+  const statusEl = $("#local-demo-status");
+  if (!statusEl) return;
+  statusEl.textContent = localDemoStatusText;
+  statusEl.hidden = !localDemoStatusText;
+  if (statusEl.dataset) statusEl.dataset.state = localDemoStatusKind;
+}
+
+function formatLocalDemoMapLabel(mapName) {
+  const raw = String(mapName || "");
+  if (!raw) return "";
+  return typeof formatPrepMapName === "function"
+    ? (formatPrepMapName(raw) || raw)
+    : raw;
+}
+
+function sortLocalDemoPlayers(playersList) {
+  const list = Array.isArray(playersList) ? [...playersList] : [];
+  list.sort((a, b) => {
+    const aRounds = Number(a && a.rounds || 0);
+    const bRounds = Number(b && b.rounds || 0);
+    if (bRounds !== aRounds) return bRounds - aRounds;
+    const aApp = Number(a && a.appearances || 0);
+    const bApp = Number(b && b.appearances || 0);
+    if (bApp !== aApp) return bApp - aApp;
+    const aName = String(a && a.username || "").toLowerCase();
+    const bName = String(b && b.username || "").toLowerCase();
+    if (aName !== bName) return aName.localeCompare(bName);
+    return String(a && a.steamid || "").localeCompare(String(b && b.steamid || ""));
+  });
+  return list;
+}
+
+function formatLocalDemoPlayerCount(player, totalFiles) {
+  const filesCount = Math.max(1, Number(totalFiles) || 1);
+  const rounds = Number(player && player.rounds);
+  const appearances = Number(player && player.appearances || 0);
+  const hasRounds = Number.isFinite(rounds) && rounds > 0;
+  if (filesCount > 1) {
+    return hasRounds ? `${rounds} 局 · ${appearances}/${filesCount}` : `${appearances}/${filesCount}`;
+  }
+  return hasRounds ? `${rounds} 局` : `${appearances || 1}/1`;
+}
+
+function defaultLocalDemoSelection(playersList, fileCount) {
+  const list = Array.isArray(playersList) ? playersList : [];
+  const total = Math.max(1, Number(fileCount) || 1);
+  const common = list
+    .filter(item => item && item.steamid && Number(item.appearances || 0) >= total)
+    .map(item => String(item.steamid));
+  if (common.length > 0) return common;
+  return list.filter(item => item && item.steamid).map(item => String(item.steamid));
+}
+
+function getLocalDemoState() {
+  return {
+    sessionId: localDemoSessionId,
+    map: localDemoMap,
+    maps: [...localDemoMaps],
+    totalFiles: localDemoTotalFiles,
+    files: [...localDemoFiles],
+    players: [...localDemoPlayers],
+    selected: [...localDemoSelected],
+    inspecting: localDemoInspecting,
+    statusText: localDemoStatusText,
+    statusKind: localDemoStatusKind
+  };
+}
+
+function selectLocalDemoMap(mapName, { resetSelection = true } = {}) {
+  if (!localDemoMaps.length) return;
+  const target = localDemoMaps.find(group => group && group.map === mapName) || localDemoMaps[0];
+  if (!target) return;
+  localDemoMap = String(target.map || "");
+  localDemoFiles = Array.isArray(target.files) ? target.files : [];
+  localDemoPlayers = sortLocalDemoPlayers(target.players);
+  if (resetSelection) {
+    localDemoSelected = new Set(
+      defaultLocalDemoSelection(localDemoPlayers, localDemoFiles.length)
+    );
+  }
+  const mapLabel = formatLocalDemoMapLabel(localDemoMap);
+  if (localDemoMaps.length > 1) {
+    setLocalDemoStatus(
+      `已读取 ${localDemoTotalFiles} 个 Demo（${localDemoMaps.length} 张地图）· 当前 ${mapLabel}：${localDemoFiles.length} 个 Demo，共 ${localDemoPlayers.length} 名玩家`,
+      "info"
+    );
+  } else {
+    setLocalDemoStatus(
+      `已读取 ${localDemoFiles.length} 个 Demo · 共 ${localDemoPlayers.length} 名玩家`,
+      "info"
+    );
+  }
+  renderLocalDemoState();
+}
+
+function selectLocalDemoPlayers(mode) {
+  if (analysisBusy || localDemoInspecting) return;
+  const total = Math.max(1, localDemoFiles.length);
+  if (mode === "all") {
+    localDemoSelected = new Set(
+      localDemoPlayers.filter(p => p && p.steamid).map(p => String(p.steamid))
+    );
+  } else if (mode === "common") {
+    localDemoSelected = new Set(
+      localDemoPlayers
+        .filter(p => p && p.steamid && Number(p.appearances || 0) >= total)
+        .map(p => String(p.steamid))
+    );
+  } else if (mode === "none") {
+    localDemoSelected = new Set();
+  }
+  renderLocalDemoState();
+}
+
+function toggleLocalDemoPlayer(steamid, checked) {
+  const key = String(steamid || "");
+  if (!key) return;
+  if (checked) localDemoSelected.add(key);
+  else localDemoSelected.delete(key);
+  updateRunButton();
+}
+
+function renderLocalDemoState() {
+  const statusEl = $("#local-demo-status");
+  if (statusEl) {
+    statusEl.textContent = localDemoStatusText;
+    statusEl.hidden = !localDemoStatusText;
+    if (statusEl.dataset) statusEl.dataset.state = localDemoStatusKind;
+  }
+
+  const hasSession = Boolean(localDemoSessionId) || localDemoFiles.length > 0;
+  const sessionBox = $("#local-demo-session-box");
+  if (sessionBox) sessionBox.hidden = !hasSession;
+
+  const multiMap = localDemoMaps.length > 1;
+  const mapBadge = $("#local-demo-map");
+  const mapSelect = $("#local-demo-map-select");
+  if (mapBadge) {
+    if (!multiMap && localDemoMap) {
+      mapBadge.textContent = formatLocalDemoMapLabel(localDemoMap);
+      mapBadge.hidden = false;
+    } else {
+      mapBadge.textContent = "";
+      mapBadge.hidden = true;
+    }
+  }
+  if (mapSelect) {
+    if (multiMap) {
+      const options = localDemoMaps.map(group => {
+        const option = document.createElement("option");
+        option.value = String(group.map || "");
+        const count = Array.isArray(group.files) ? group.files.length : 0;
+        option.textContent = `${formatLocalDemoMapLabel(group.map)} (${count} 个 Demo)`;
+        return option;
+      });
+      mapSelect.replaceChildren(...options);
+      mapSelect.value = localDemoMap;
+      mapSelect.hidden = false;
+    } else {
+      mapSelect.replaceChildren();
+      mapSelect.hidden = true;
+    }
+  }
+
+  const fileListEl = $("#local-demo-file-list");
+  if (fileListEl) {
+    const fileNodes = localDemoFiles.map(file => {
+      const row = document.createElement("div");
+      row.className = "local-demo-file-item";
+      const name = document.createElement("span");
+      name.className = "local-demo-file-name";
+      name.textContent = String(file && file.name || "");
+      name.title = name.textContent;
+      const size = document.createElement("span");
+      size.className = "local-demo-file-size";
+      size.textContent = formatLocalDemoSize(file && file.size_bytes);
+      row.append(name, size);
+      return row;
+    });
+    fileListEl.replaceChildren(...fileNodes);
+  }
+
+  const playersEl = $("#local-demo-players");
+  const totalFiles = Math.max(1, localDemoFiles.length);
+  const locked = analysisBusy || localDemoInspecting;
+  if (playersEl) {
+    const playerNodes = localDemoPlayers.map(player => {
+      const sid = String(player && player.steamid || "");
+      const uname = String(player && player.username || sid);
+      const row = document.createElement("label");
+      row.className = "local-demo-player-row";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = localDemoSelected.has(sid);
+      cb.disabled = locked;
+      if (cb.dataset) cb.dataset.steamid = sid;
+      cb.addEventListener("change", () => {
+        toggleLocalDemoPlayer(sid, Boolean(cb.checked));
+      });
+      const name = document.createElement("span");
+      name.className = "local-demo-player-name";
+      name.textContent = uname;
+      name.title = uname;
+      const badge = document.createElement("span");
+      badge.className = "local-demo-player-count";
+      badge.textContent = formatLocalDemoPlayerCount(player, totalFiles);
+      row.append(cb, name, badge);
+      return row;
+    });
+    playersEl.replaceChildren(...playerNodes);
+  }
+
+  for (const selector of [
+    "#local-demo-clear",
+    "#local-demo-select-all",
+    "#local-demo-select-common",
+    "#local-demo-select-none",
+    "#local-demo-map-select",
+    "#local-demo-files"
+  ]) {
+    const el = $(selector);
+    if (el) el.disabled = locked;
+  }
+
+  updateRunButton();
+}
+
+function applyLocalDemoInspectResponse(data) {
+  const payload = data && typeof data === "object" ? data : {};
+  localDemoSessionId = String(payload.session_id || "");
+  const rawMaps = Array.isArray(payload.maps) && payload.maps.length > 0
+    ? payload.maps
+    : (payload.map || (Array.isArray(payload.files) && payload.files.length > 0)
+      ? [{
+          map: String(payload.map || ""),
+          files: Array.isArray(payload.files) ? payload.files : [],
+          players: Array.isArray(payload.players) ? payload.players : []
+        }]
+      : []);
+  localDemoMaps = rawMaps.map(group => ({
+    map: String(group && group.map || ""),
+    files: Array.isArray(group && group.files) ? group.files : [],
+    players: sortLocalDemoPlayers(group && group.players)
+  }));
+  const countedFiles = localDemoMaps.reduce((sum, group) => sum + group.files.length, 0);
+  localDemoTotalFiles = Number(payload.total_files) || countedFiles;
+
+  if (localDemoMaps.length > 0) {
+    const preferredMap = String(payload.map || localDemoMaps[0].map || "");
+    selectLocalDemoMap(preferredMap, { resetSelection: true });
+    return;
+  }
+  localDemoMap = "";
+  localDemoFiles = [];
+  localDemoPlayers = [];
+  localDemoSelected = new Set();
+  setLocalDemoStatus("未读取到有效 Demo", "error");
+  renderLocalDemoState();
+}
+
+async function deleteLocalDemoSession(sessionId) {
+  const id = String(sessionId || "").trim();
+  if (!id) return;
+  try {
+    await fetch(`/api/local-demos/session/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      headers: { "X-CS-Scout-Request": "1" }
+    });
+  } catch (_error) {
+    // Best-effort cleanup.
+  }
+}
+
+async function clearLocalDemoSession() {
+  if (analysisBusy || localDemoInspecting) return;
+  const previousId = localDemoSessionId;
+  localDemoSessionId = "";
+  localDemoMaps = [];
+  localDemoTotalFiles = 0;
+  localDemoMap = "";
+  localDemoFiles = [];
+  localDemoPlayers = [];
+  localDemoSelected = new Set();
+  const fileInput = $("#local-demo-files");
+  if (fileInput) fileInput.value = "";
+  setLocalDemoStatus("", "info");
+  renderLocalDemoState();
+  resetResults();
+  if (activePlatform === "localdemos") {
+    setStatus("拖入或选择本地 .dem 文件");
+  }
+  await deleteLocalDemoSession(previousId);
+}
+
+async function handleLocalDemoFiles(fileList) {
+  if (analysisBusy || localDemoInspecting) return;
+  const allFiles = Array.from(fileList || []);
+  const demFiles = allFiles.filter(file => file && typeof file.name === "string" && /\.dem$/i.test(file.name));
+  if (!demFiles.length) {
+    setLocalDemoStatus("请选择 .dem 格式的 CS2 Demo 文件", "error");
+    return;
+  }
+  const previousSessionId = localDemoSessionId;
+  const formData = new FormData();
+  for (const file of demFiles) {
+    formData.append("files", file, file.name);
+  }
+  localDemoInspecting = true;
+  setLocalDemoStatus(`正在上传并读取 ${demFiles.length} 个 Demo…`, "info");
+  renderLocalDemoState();
+  try {
+    const inspected = await requestJSON("/api/local-demos/inspect", {
+      method: "POST",
+      headers: { "X-CS-Scout-Request": "1" },
+      body: formData
+    });
+    if (previousSessionId && previousSessionId !== inspected.session_id) {
+      void deleteLocalDemoSession(previousSessionId);
+    }
+    applyLocalDemoInspectResponse(inspected);
+    setStatus("已识别本地 Demo，勾选玩家后点击开始分析");
+  } catch (error) {
+    setLocalDemoStatus(error.message || "读取 Demo 失败", "error");
+    setStatus(`读取失败：${error.message}`);
+  } finally {
+    localDemoInspecting = false;
+    const fileInput = $("#local-demo-files");
+    if (fileInput) fileInput.value = "";
+    renderLocalDemoState();
+  }
+}
+
+async function runLocalDemoAnalysis() {
+  if (!localDemoSessionId || localDemoInspecting || localDemoSelected.size === 0) {
+    setLocalDemoStatus("请先上传 Demo 并至少选择 1 名玩家", "error");
+    return;
+  }
+  const win = readConfiguredWindow();
+  if (!win.ok) {
+    setWindowError(win.error);
+    setStatus(win.error);
+    return;
+  }
+  setWindowError("");
+  setAnalysisBusy(true);
+  try {
+    lastRunContext = {
+      platform: "localdemos",
+      map: localDemoMap,
+      mode: "local",
+      max_demos: localDemoFiles.length
+    };
+    await requestJSON("/api/local-demos/analyze", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CS-Scout-Request": "1"
+      },
+      body: JSON.stringify({
+        session_id: localDemoSessionId,
+        map: localDemoMap,
+        steamids: [...localDemoSelected],
+        window_start_s: win.start,
+        window_end_s: win.end
+      })
+    });
+    lastKnownAnalysisRunning = true;
+    pollEpoch += 1;
+    clearPollTimer();
+    resetResults();
+    setStatus("本地 Demo 分析已启动…");
+    await poll(pollEpoch);
+  } catch (error) {
+    if (error.status === 409) {
+      lastKnownAnalysisRunning = true;
+      pollEpoch += 1;
+      clearPollTimer();
+      resetResults();
+      setStatus("已有分析正在运行，正在恢复进度…");
+      await poll(pollEpoch);
+      return;
+    }
+    lastKnownAnalysisRunning = false;
+    setLocalDemoStatus(error.message || "分析启动失败", "error");
+    setStatus(`错误：${error.message}`);
+    setAnalysisBusy(false);
+  }
+}
+
 async function setPlatform(platform) {
   if (analysisBusy) return;
-  if (platform !== "5e" && platform !== "perfectworld") return;
+  if (platform !== "5e" && platform !== "perfectworld" && platform !== "localdemos") return;
   if (platform === activePlatform) return;
-  if (currentScoutMode() === "manual") rememberManualTargets();
+  if (activePlatform !== "localdemos" && currentScoutMode() === "manual") rememberManualTargets();
   activePlatform = platform;
   savePrefs();
   pwaCanAnalyze = false;
@@ -950,8 +1676,10 @@ async function setPlatform(platform) {
   fiveEManualFallback = false;
   fiveEConnectionCode = "";
   renderFiveETeamOptions([]);
-  if (automaticScoutMode()) showAutomaticTargets([]);
-  else restoreManualTargets();
+  if (platform !== "localdemos") {
+    if (automaticScoutMode()) showAutomaticTargets([]);
+    else restoreManualTargets();
+  }
   pollEpoch += 1;
   const epoch = pollEpoch;
   clearPollTimer();
@@ -960,7 +1688,9 @@ async function setPlatform(platform) {
   resetResults();
   updatePlatformControls();
   setAnalysisBusy(false);
-  if (!automaticScoutMode()) {
+  if (platform === "localdemos") {
+    setStatus(localDemoSessionId ? "已加载本地 Demo，勾选玩家后点击开始分析" : "拖入或选择本地 .dem 文件");
+  } else if (!automaticScoutMode()) {
     setStatus("请输入对手用户名");
   } else if (platform === "perfectworld") {
     setStatus("正在连接客户端…");
@@ -973,7 +1703,7 @@ async function setPlatform(platform) {
   } else if (localAnalysisEnabled()) {
     setStatus("正在连接客户端…");
     try {
-      await configureFiveE();
+      await configureFiveE({ retryLaunch: true });
     } catch (_error) {
       if (epoch !== pollEpoch) return;
       fiveEManualFallback = true;
@@ -985,19 +1715,28 @@ async function setPlatform(platform) {
 }
 
 async function runPerfectWorldAnalysis() {
+  const win = readConfiguredWindow();
+  if (!win.ok) {
+    setWindowError(win.error);
+    setStatus(win.error);
+    return;
+  }
+  setWindowError("");
   pwaCanAnalyze = false;
   setAnalysisBusy(true);
   const priorityPlayers = [...pinnedPriorityKeys].slice(0, 5);
   try {
     await configurePerfectWorld();
-    const requestOptions = priorityPlayers.length
-      ? {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ priority_players: priorityPlayers })
-        }
-      : { method: "POST" };
-    await requestJSON("/api/pwa/analyze", requestOptions);
+    const payload = {
+      window_start_s: win.start,
+      window_end_s: win.end
+    };
+    if (priorityPlayers.length) payload.priority_players = priorityPlayers;
+    await requestJSON("/api/pwa/analyze", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
     lastKnownAnalysisRunning = true;
     pollEpoch += 1;
     clearPollTimer();
@@ -1014,13 +1753,24 @@ async function runPerfectWorldAnalysis() {
 }
 
 async function runFiveEAutomaticAnalysis() {
+  const win = readConfiguredWindow();
+  if (!win.ok) {
+    setWindowError(win.error);
+    setStatus(win.error);
+    return;
+  }
+  setWindowError("");
   fiveECanAnalyze = false;
   setAnalysisBusy(true);
   const priorityPlayers = [...pinnedPriorityKeys].slice(0, 5);
   try {
     await configureFiveE();
     const mapSelect = $("#map");
-    const body = { map: mapSelect ? mapSelect.value : "" };
+    const body = {
+      map: mapSelect ? mapSelect.value : "",
+      window_start_s: win.start,
+      window_end_s: win.end
+    };
     if (priorityPlayers.length) body.priority_players = priorityPlayers;
     await requestJSON("/api/5e/analyze", {
       method: "POST",
@@ -1058,7 +1808,7 @@ function updateClockControls() {
   if (scrub && document.activeElement !== scrub) {
     scrub.value = String(Math.round(clock.elapsed / playbackSeconds() * 1000));
   }
-  if (label) label.textContent = `${currentGameTime().toFixed(1)} / ${windowSeconds().toFixed(1)}s`;
+  if (label) label.textContent = formatTimeLabel(currentGameTime());
   if (button) {
     button.textContent = clock.playing ? "⏸" : "▶";
     button.title = clock.playing ? "暂停（空格）" : "播放（空格）";
@@ -1131,9 +1881,13 @@ function handleGlobalKeydown(event) {
   if (key === "ArrowLeft" || key === "ArrowRight") {
     if (typeof event.preventDefault === "function") event.preventDefault();
     const stepSeconds = key === "ArrowRight" ? 1 : -1;
-    const nextGameTime = Math.max(0, Math.min(windowSeconds(), currentGameTime() + stepSeconds));
+    const span = activeWindowSpan();
+    const nextGameTime = Math.max(
+      activeWindowStart,
+      Math.min(activeWindowEnd, currentGameTime() + stepSeconds)
+    );
     clock.playing = false;
-    clock.elapsed = nextGameTime / windowSeconds() * playbackSeconds();
+    clock.elapsed = (nextGameTime - activeWindowStart) / span * playbackSeconds();
     clock.last = null;
     drawAll();
     updateClockControls();
@@ -1294,6 +2048,17 @@ function wireControls() {
   const modeButtons = document.querySelectorAll("[data-analysis-mode]");
   const platformButtons = document.querySelectorAll("[data-platform]");
   const scoutModeButtons = document.querySelectorAll("[data-scout-mode]");
+  const windowPresetButtons = document.querySelectorAll("[data-window-preset]");
+  const windowStartInput = $("#window-start");
+  const windowEndInput = $("#window-end");
+  const localDemoDropzone = $("#local-demo-dropzone");
+  const localDemoFilesInput = $("#local-demo-files");
+  const localDemoMapSelect = $("#local-demo-map-select");
+  const localDemoClearBtn = $("#local-demo-clear");
+  const localDemoSelectAllBtn = $("#local-demo-select-all");
+  const localDemoSelectCommonBtn = $("#local-demo-select-common");
+  const localDemoSelectNoneBtn = $("#local-demo-select-none");
+  const emptyStateEl = $("#empty-state");
   const pwaDirectoryButton = $("#pwa-select-directory");
   const settingsPwaDirBtn = $("#settings-pwa-dir-btn");
   const fiveEExecutableButton = $("#fivee-select-executable");
@@ -1301,6 +2066,7 @@ function wireControls() {
   const prepMapStart = $("#prep-map-start");
   const grenadeFilterBtn = $("#grenade-filter");
   const manualClearBtn = $("#manual-clear");
+  const connectionRetryBtn = $("#connection-guide-retry");
   const connectionManualBtn = $("#connection-guide-manual");
   const progressToggle = $("#progress-toggle");
   const retryFailedBtn = $("#retry-failed");
@@ -1367,6 +2133,121 @@ function wireControls() {
   for (const button of scoutModeButtons) {
     button.addEventListener("click", () => { void setScoutMode(button.dataset.scoutMode); });
   }
+  for (const button of windowPresetButtons) {
+    button.addEventListener("click", () => {
+      if (analysisBusy) return;
+      windowConfigVersion += 1;
+      const start = Number(button.dataset.windowStart);
+      const end = Number(button.dataset.windowEnd);
+      const res = setConfiguredWindow(start, end, { persist: true, syncInputs: true });
+      if (res.ok && automaticScoutMode()) {
+        if (activePlatform === "perfectworld") void configurePerfectWorld();
+        else if (activePlatform === "5e") void configureFiveE();
+      }
+    });
+  }
+  if (windowStartInput) {
+    windowStartInput.addEventListener("input", () => {
+      applyWindowInputs({ persist: false, syncServer: false });
+    });
+    windowStartInput.addEventListener("change", () => {
+      applyWindowInputs({ persist: true, syncServer: true });
+    });
+  }
+  if (windowEndInput) {
+    windowEndInput.addEventListener("input", () => {
+      applyWindowInputs({ persist: false, syncServer: false });
+    });
+    windowEndInput.addEventListener("change", () => {
+      applyWindowInputs({ persist: true, syncServer: true });
+    });
+  }
+  if (localDemoFilesInput) {
+    localDemoFilesInput.addEventListener("change", event => {
+      const files = event && event.target ? event.target.files : null;
+      if (files && files.length) void handleLocalDemoFiles(files);
+    });
+  }
+  if (localDemoDropzone) {
+    localDemoDropzone.addEventListener("click", () => {
+      if (analysisBusy || localDemoInspecting) return;
+      const input = $("#local-demo-files");
+      if (input && typeof input.click === "function") input.click();
+    });
+    localDemoDropzone.addEventListener("keydown", event => {
+      if (!event || (event.key !== "Enter" && event.key !== " ")) return;
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      if (analysisBusy || localDemoInspecting) return;
+      const input = $("#local-demo-files");
+      if (input && typeof input.click === "function") input.click();
+    });
+    localDemoDropzone.addEventListener("dragenter", event => {
+      if (event && typeof event.preventDefault === "function") event.preventDefault();
+      if (localDemoDropzone.classList) localDemoDropzone.classList.toggle("dragover", true);
+    });
+    localDemoDropzone.addEventListener("dragover", event => {
+      if (event && typeof event.preventDefault === "function") event.preventDefault();
+      if (localDemoDropzone.classList) localDemoDropzone.classList.toggle("dragover", true);
+    });
+    localDemoDropzone.addEventListener("dragleave", event => {
+      if (event && event.relatedTarget && typeof localDemoDropzone.contains === "function" &&
+          localDemoDropzone.contains(event.relatedTarget)) {
+        return;
+      }
+      if (localDemoDropzone.classList) localDemoDropzone.classList.toggle("dragover", false);
+    });
+    localDemoDropzone.addEventListener("drop", event => {
+      if (event && typeof event.preventDefault === "function") event.preventDefault();
+      if (localDemoDropzone.classList) localDemoDropzone.classList.toggle("dragover", false);
+      const files = event && event.dataTransfer ? event.dataTransfer.files : null;
+      void handleLocalDemoFiles(files);
+    });
+  }
+  if (emptyStateEl) {
+    emptyStateEl.addEventListener("dragenter", event => {
+      if (activePlatform !== "localdemos") return;
+      if (event && typeof event.preventDefault === "function") event.preventDefault();
+      if (emptyStateEl.classList) emptyStateEl.classList.toggle("dragover", true);
+    });
+    emptyStateEl.addEventListener("dragover", event => {
+      if (activePlatform !== "localdemos") return;
+      if (event && typeof event.preventDefault === "function") event.preventDefault();
+      if (emptyStateEl.classList) emptyStateEl.classList.toggle("dragover", true);
+    });
+    emptyStateEl.addEventListener("dragleave", event => {
+      if (event && event.relatedTarget && typeof emptyStateEl.contains === "function" &&
+          emptyStateEl.contains(event.relatedTarget)) {
+        return;
+      }
+      if (emptyStateEl.classList) emptyStateEl.classList.toggle("dragover", false);
+    });
+    emptyStateEl.addEventListener("drop", event => {
+      if (activePlatform !== "localdemos") return;
+      if (event && typeof event.preventDefault === "function") event.preventDefault();
+      if (emptyStateEl.classList) emptyStateEl.classList.toggle("dragover", false);
+      const files = event && event.dataTransfer ? event.dataTransfer.files : null;
+      void handleLocalDemoFiles(files);
+    });
+  }
+  if (localDemoMapSelect) {
+    localDemoMapSelect.addEventListener("change", event => {
+      if (analysisBusy || localDemoInspecting) return;
+      const selectedMap = event && event.target ? String(event.target.value || "") : "";
+      if (selectedMap) selectLocalDemoMap(selectedMap, { resetSelection: true });
+    });
+  }
+  if (localDemoClearBtn) {
+    localDemoClearBtn.addEventListener("click", () => { void clearLocalDemoSession(); });
+  }
+  if (localDemoSelectAllBtn) {
+    localDemoSelectAllBtn.addEventListener("click", () => selectLocalDemoPlayers("all"));
+  }
+  if (localDemoSelectCommonBtn) {
+    localDemoSelectCommonBtn.addEventListener("click", () => selectLocalDemoPlayers("common"));
+  }
+  if (localDemoSelectNoneBtn) {
+    localDemoSelectNoneBtn.addEventListener("click", () => selectLocalDemoPlayers("none"));
+  }
   if (pwaDirectoryButton) {
     pwaDirectoryButton.addEventListener("click", () => { void selectPerfectWorldDirectory(); });
   }
@@ -1431,6 +2312,11 @@ function wireControls() {
   if (manualClearBtn) {
     manualClearBtn.addEventListener("click", clearManualTargets);
   }
+  if (connectionRetryBtn) {
+    connectionRetryBtn.addEventListener("click", () => {
+      void retryFiveELaunch();
+    });
+  }
   if (connectionManualBtn) {
     connectionManualBtn.addEventListener("click", () => {
       void setScoutMode("manual", { preserveTargets: true });
@@ -1492,10 +2378,21 @@ function wireControls() {
 
   setPlaybackSpeed(clock.speed);
   setAnalysisMode(analysisMode);
+  setConfiguredWindow(windowStartS, windowEndS, { persist: false, syncInputs: true });
   updatePlatformControls();
   updateGlobalControlsVisibility();
   document.addEventListener("visibilitychange", () => { clock.last = null; });
   document.addEventListener("keydown", handleGlobalKeydown);
+  document.addEventListener("dragover", event => {
+    if (activePlatform === "localdemos" && event && typeof event.preventDefault === "function") {
+      event.preventDefault();
+    }
+  });
+  document.addEventListener("drop", event => {
+    if (activePlatform === "localdemos" && event && typeof event.preventDefault === "function") {
+      event.preventDefault();
+    }
+  });
 }
 
 async function requestJSON(url, options) {
@@ -1772,7 +2669,7 @@ function renderFailures() {
   }
   if (summary) summary.textContent = `失败 ${failures.length}`;
   if (retryBtn) {
-    retryBtn.hidden = failures.length === 0 || analysisBusy;
+    retryBtn.hidden = failures.length === 0 || analysisBusy || activePlatform === "localdemos";
     retryBtn.disabled = analysisBusy;
   }
 }
@@ -2175,7 +3072,10 @@ function resetResults() {
   if (grenadeBtn) grenadeBtn.hidden = false;
   clock.elapsed = 0;
   clock.last = null;
+  activeWindowStart = WINDOW_DEFAULT_START_S;
+  activeWindowEnd = windowSeconds();
   setSide("CT");
+  updateClockControls();
   updateGlobalControlsVisibility();
   renderFailures();
   renderProgressPlayers();
@@ -2211,6 +3111,10 @@ async function runAnalysis() {
     return;
   }
   if (analysisBusy) return;
+  if (activePlatform === "localdemos") {
+    await runLocalDemoAnalysis();
+    return;
+  }
   if (activePlatform === "perfectworld" && automaticScoutMode()) {
     await runPerfectWorldAnalysis();
     return;
@@ -2219,6 +3123,13 @@ async function runAnalysis() {
     await runFiveEAutomaticAnalysis();
     return;
   }
+  const win = readConfiguredWindow();
+  if (!win.ok) {
+    setWindowError(win.error);
+    setStatus(win.error);
+    return;
+  }
+  setWindowError("");
   const mapSelect = $("#map");
   const depth = $("#depth");
   const key = $("#key");
@@ -2237,7 +3148,9 @@ async function runAnalysis() {
       usernames: enteredNames(),
       map: selectedMap,
       max_demos: maxDemos,
-      mode: analysisMode
+      mode: analysisMode,
+      window_start_s: win.start,
+      window_end_s: win.end
     };
     const options = {
       method: "POST",
@@ -2448,6 +3361,19 @@ async function addPlayer(result, epoch = pollEpoch) {
     if (!data || !Array.isArray(data.rounds) || !data.transform || !data.radar) {
       throw new Error("玩家回放数据不完整");
     }
+    const hasWinStart = typeof data.window_start_s === "number" && Number.isFinite(data.window_start_s);
+    const hasWinEnd = typeof data.window_end_s === "number" && Number.isFinite(data.window_end_s);
+    if (hasWinStart || hasWinEnd) {
+      const start = hasWinStart ? data.window_start_s : WINDOW_DEFAULT_START_S;
+      const end = hasWinEnd
+        ? data.window_end_s
+        : (typeof data.window_s === "number" && Number.isFinite(data.window_s)
+          ? start + data.window_s
+          : windowSeconds());
+      if (end > start) {
+        setActivePlaybackWindow(start, end);
+      }
+    }
     const username = String(data.username || result.username || domain);
     const color = PLAYER_COLORS[nextColor % PLAYER_COLORS.length];
     nextColor += 1;
@@ -2499,8 +3425,10 @@ async function addPlayer(result, epoch = pollEpoch) {
 
 async function poll(epoch = pollEpoch) {
   const configVersionAtStart = fiveEConfigVersion;
+  const windowVersionAtStart = windowConfigVersion;
   try {
     const perfectWorld = activePlatform === "perfectworld";
+    const localDemos = activePlatform === "localdemos";
     if (perfectWorld) void refreshPrepPanel(epoch);
     const localFiveE = activePlatform === "5e" && localAnalysisEnabled();
     const automaticMode = automaticScoutMode();
@@ -2510,17 +3438,34 @@ async function poll(epoch = pollEpoch) {
         ? await requestJSON("/api/5e/status")
         : await requestJSON("/api/status"));
     if (epoch !== pollEpoch) return;
+    const localDemoOwnsStatus = !localDemos || status.platform === "localdemos";
     const analysisStatus = (perfectWorld || localFiveE) && status.analysis &&
       typeof status.analysis === "object" ? status.analysis : null;
-    const resultStatus = analysisStatus || status;
+    const resultStatus = localDemos
+      ? (localDemoOwnsStatus
+        ? status
+        : {
+            status: ["running", "cancelling"].includes(status.status) ? status.status : "idle",
+            message: "",
+            results: [],
+            failed: [],
+            progress: [],
+            total_players: 0
+          })
+      : (analysisStatus || status);
     const concisePlatformStatus = automaticMode &&
       (perfectWorld || localFiveE) && !analysisStatus
       ? shortPlatformStatus(status)
       : "";
-    const manualIdleStatus = localAnalysisEnabled() &&
+    const localDemoIdleStatus = localDemos && !localDemoOwnsStatus
+      ? (["running", "cancelling"].includes(status.status) || Boolean(status.analysis_busy)
+        ? "其他平台正在分析中，请稍候…"
+        : (localDemoSessionId ? "已加载本地 Demo，勾选玩家后点击开始分析" : "拖入或选择本地 .dem 文件"))
+      : "";
+    const manualIdleStatus = !localDemos && localAnalysisEnabled() &&
       !automaticMode && !analysisStatus
       ? "请输入对手用户名" : "";
-    setStatus(manualIdleStatus || concisePlatformStatus ||
+    setStatus(localDemoIdleStatus || manualIdleStatus || concisePlatformStatus ||
       resultStatus.message || status.message || resultStatus.status || "");
 
     const cancelling = status.phase === "cancelling" ||
@@ -2545,8 +3490,8 @@ async function poll(epoch = pollEpoch) {
         : ["running", "cancelling"].includes(status.status));
     const running = platformRunning || Boolean(status.analysis_busy);
 
-    if (status.map) fiveEMapFromServer = String(status.map);
-    if (resultStatus.map) {
+    if (status.map && !localDemos) fiveEMapFromServer = String(status.map);
+    if (resultStatus.map && localDemoOwnsStatus) {
       lastRunContext.map = String(resultStatus.map);
     }
 
@@ -2572,6 +3517,7 @@ async function poll(epoch = pollEpoch) {
       if (status.auth && typeof status.auth === "object") {
         pwaAuthState = status.auth;
       }
+      syncWindowFromServerStatus(status, windowVersionAtStart);
       if (!prepAvailable && status.prep && typeof status.prep === "object" && status.prep.available) {
         applyPrepPanel({ ...status.prep, fresh: status.prep.fresh ?? true });
       }
@@ -2595,6 +3541,7 @@ async function poll(epoch = pollEpoch) {
         fiveEAutoAnalyze = status.auto_analyze;
         fiveEAutoAnalyzeSynced = true;
       }
+      syncWindowFromServerStatus(status, windowVersionAtStart);
       fiveECanAnalyze = automaticMode &&
         status.phase === "awaiting_confirmation";
       if (status.prep && typeof status.prep === "object") {
@@ -2626,7 +3573,7 @@ async function poll(epoch = pollEpoch) {
     const wasRunning = lastKnownAnalysisRunning;
     lastKnownAnalysisRunning = running;
 
-    if (!perfectWorld && !localFiveE && running &&
+    if (!perfectWorld && !localFiveE && !localDemos && running &&
         (resultStatus.mode === "normal" || resultStatus.mode === "fast")) {
       setAnalysisMode(resultStatus.mode);
     }
@@ -2687,7 +3634,7 @@ async function poll(epoch = pollEpoch) {
 function applySavedPrefsOnBoot() {
   const prefs = loadPrefs();
   if (localAnalysisEnabled()) {
-    if (prefs.platform === "5e" || prefs.platform === "perfectworld") {
+    if (prefs.platform === "5e" || prefs.platform === "perfectworld" || prefs.platform === "localdemos") {
       activePlatform = prefs.platform;
     }
     if (prefs.scoutModeByPlatform && typeof prefs.scoutModeByPlatform === "object") {
@@ -2715,6 +3662,14 @@ function applySavedPrefsOnBoot() {
   if (depthInput && Number.isFinite(Number(prefs.maxDemos))) {
     const clamped = Math.max(1, Math.min(10, Math.round(Number(prefs.maxDemos))));
     depthInput.value = String(clamped);
+  }
+  const savedWindow = normalizeWindow(prefs.windowStartS, prefs.windowEndS);
+  if (savedWindow.ok) {
+    windowStartS = savedWindow.start;
+    windowEndS = savedWindow.end;
+  } else {
+    windowStartS = WINDOW_DEFAULT_START_S;
+    windowEndS = windowSeconds();
   }
 }
 
@@ -2770,14 +3725,23 @@ if (typeof document !== "undefined") {
 
 if (typeof module !== "undefined") {
   module.exports = {
+    PLAYER_COLORS,
     activateReplayView, registerReplayView, drawAll, playbackElapsedDelta,
+    currentGameTime, normalizeWindow, formatWindowRange, formatTimeLabel,
+    setActivePlaybackWindow, setConfiguredWindow, updateSettingsSummary,
     wireControls, setAnalysisMode, chooseAnalysisMode, setAnalysisBusy,
     runAnalysis, cancelAnalysis,
     connectWithEnteredKey, setPlatform, setScoutMode, updatePlatformControls,
+    prepSupportedForActivePlatform, applySavedPrefsOnBoot,
     showPerfectWorldTargets, showAutomaticTargets, runPerfectWorldAnalysis,
     handlePrepMapStart, applyPrepMap,
     selectPerfectWorldDirectory, selectFiveEExecutable,
     runFiveEAutomaticAnalysis, renderFiveETeamOptions,
+    applyLocalDemoInspectResponse, selectLocalDemoMap, selectLocalDemoPlayers,
+    toggleLocalDemoPlayer, sortLocalDemoPlayers, formatLocalDemoPlayerCount,
+    clearLocalDemoSession, handleLocalDemoFiles, runLocalDemoAnalysis,
+    getLocalDemoState, defaultLocalDemoSelection,
+    addPlayer, resetResults, poll,
     progressForStep, progressFromMessage, renderAnalysisProgress,
     applyPrepPanel, refreshPrepPanel,
     setGrenadeFilter, toggleLegendPlayer, soloLegendPlayer,

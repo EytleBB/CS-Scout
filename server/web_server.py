@@ -15,8 +15,10 @@ Endpoints:
   GET  /                     — web UI
 """
 
+import inspect
 import os
 import json
+import ntpath
 import shutil
 import threading
 import logging
@@ -32,16 +34,49 @@ from functools import partial
 from threading import Event as ThreadEvent
 
 import requests
-from flask import Flask, abort, render_template, request, jsonify, send_from_directory
+from flask import Flask, Request, abort, render_template, request, jsonify, send_from_directory
+from werkzeug.exceptions import RequestEntityTooLarge
 from werkzeug.serving import make_server
 
 import pipeline
 import api_client
 import config
+import local_demo_pipeline
 import maps
 
+_DEFAULT_MAX_CONTENT_LENGTH = 16 * 1024
+_LOCAL_DEMO_MULTIPART_OVERHEAD_BYTES = 16 * 1024 * 1024
+_LOCAL_DEMO_STREAM_CHUNK_BYTES = 1024 * 1024
+
+
+class _Request(Request):
+    """Preserve the strict 16 KiB body cap everywhere except multipart demo inspect."""
+
+    @property
+    def max_content_length(self):
+        if self._max_content_length is not None:
+            return self._max_content_length
+        if (
+            self.method == "POST"
+            and self.path == "/api/local-demos/inspect"
+            and (self.environ.get("CONTENT_TYPE") or "").strip().casefold().startswith(
+                "multipart/form-data"
+            )
+        ):
+            max_total = int(config.LOCAL_DEMO_MAX_TOTAL_BYTES)
+            if max_total <= 0:
+                return None
+            return max_total + _LOCAL_DEMO_MULTIPART_OVERHEAD_BYTES
+        return super().max_content_length
+
+    @max_content_length.setter
+    def max_content_length(self, value):
+        self._max_content_length = value
+
+
 app = Flask(__name__, template_folder=os.path.join(config.BASE_DIR, "templates"))
-app.config["MAX_CONTENT_LENGTH"] = 16 * 1024
+app.request_class = _Request
+app.config["MAX_CONTENT_LENGTH"] = _DEFAULT_MAX_CONTENT_LENGTH
 
 ICONS_DIR = os.path.abspath(os.path.join(config.BASE_DIR, "..", "radar", "icons"))
 GRENADE_ICON_FILES = frozenset({
@@ -55,6 +90,7 @@ CACHE_CONTROL_PATHS = frozenset({
     "/api/analyze", "/api/cancel", "/api/status", "/api/results",
     "/api/version", "/api/update-check",
     "/api/local/cache", "/api/local/cache/clear", "/api/local/shutdown",
+    "/api/local-demos/inspect", "/api/local-demos/analyze",
     "/api/prep/current",
     "/api/pwa/status", "/api/pwa/config", "/api/pwa/analyze",
     "/api/pwa/pregame-map",
@@ -65,7 +101,12 @@ CACHE_CONTROL_PATHS = frozenset({
     "/api/5e/status", "/api/5e/config", "/api/5e/exe/select",
     "/api/5e/team", "/api/5e/analyze",
 })
-CACHE_CONTROL_PREFIXES = ("/api/player/", "/api/pwa/player/", "/output/")
+CACHE_CONTROL_PREFIXES = (
+    "/api/player/",
+    "/api/pwa/player/",
+    "/api/local-demos/session/",
+    "/output/",
+)
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
 # An ownerless Perfect World analysis permanently blocks every later request
@@ -88,6 +129,8 @@ state = {
     "max_demos": 10,
     "map": "",
     "mode": "normal",
+    "window_start_s": float(config.WINDOW_START_DEFAULT_S),
+    "window_end_s": float(config.WINDOW_END_DEFAULT_S),
     "analysis_id": None,
 }
 state_lock = threading.RLock()
@@ -95,6 +138,8 @@ _analysis_counter = 0
 _pwa_analysis_token = None
 _analysis_cancel_event = None
 _analysis_cancel_id = None
+_active_local_session_id = None
+_active_local_session_analysis_id = None
 
 _pwa_service = None
 _pwa_output_dir = None
@@ -110,11 +155,74 @@ _UPDATE_CACHE_TTL_S = 600.0
 _CACHE_FILE_EXTENSIONS = (".dem", ".zip", ".part", ".tmp")
 
 
+def _parse_time_window(data):
+    """Validate and normalize optional window_start_s / window_end_s from a JSON dict."""
+    if not isinstance(data, dict):
+        return config.normalize_time_window(None, None)
+    return config.normalize_time_window(
+        data.get("window_start_s"),
+        data.get("window_end_s"),
+    )
+
+
+def _accepts_window_kwargs(fn):
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return "window_start_s" in sig.parameters and "window_end_s" in sig.parameters
+
+
+def _begin_active_local_session_locked(session_id, analysis_id):
+    global _active_local_session_id, _active_local_session_analysis_id
+    _active_local_session_id = session_id
+    _active_local_session_analysis_id = analysis_id
+
+
+def _release_active_local_session(analysis_id):
+    global _active_local_session_id, _active_local_session_analysis_id
+    if analysis_id is None:
+        return
+    with state_lock:
+        if _active_local_session_analysis_id == analysis_id:
+            _active_local_session_id = None
+            _active_local_session_analysis_id = None
+
+
+def _active_local_session_ids():
+    with state_lock:
+        if _active_local_session_id:
+            return (_active_local_session_id,)
+        return ()
+
+
+def _service_window_or_default(service):
+    default_window = (
+        float(config.WINDOW_START_DEFAULT_S),
+        float(config.WINDOW_END_DEFAULT_S),
+    )
+    if service is None or not hasattr(service, "snapshot"):
+        return default_window
+    try:
+        snap = service.snapshot()
+        if isinstance(snap, dict) and (
+            "window_start_s" in snap or "window_end_s" in snap
+        ):
+            return _parse_time_window(snap)
+    except Exception:
+        pass
+    return default_window
+
+
 def _claim_pwa_analysis_for_auto(service):
     """Reserve the shared analysis slot for a service-initiated Perfect World run."""
     token = _claim_pwa_analysis()
     if token is None:
         return False
+    win_start, win_end = _service_window_or_default(service)
     with state_lock:
         state.update({
             "status": "idle",
@@ -126,6 +234,8 @@ def _claim_pwa_analysis_for_auto(service):
             "total_players": 0,
             "map": "",
             "mode": "normal",
+            "window_start_s": win_start,
+            "window_end_s": win_end,
             "analysis_id": None,
         })
     try:
@@ -367,6 +477,14 @@ def prevent_sensitive_response_caching(response):
     return response
 
 
+@app.errorhandler(413)
+def handle_request_entity_too_large(_exc):
+    response = jsonify({"error": "上传文件体积超过限制"})
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+    return response, 413
+
+
 # ── Routes ────────────────────────────────────────────────────────────────────
 
 @app.route("/")
@@ -428,7 +546,7 @@ def _pwa_demo_dir_path():
 def _unique_cache_dirs():
     seen = set()
     dirs = []
-    for candidate in (config.DEMO_DIR, _pwa_demo_dir_path()):
+    for candidate in (config.DEMO_DIR, _pwa_demo_dir_path(), config.LOCAL_DEMO_DIR):
         if not candidate:
             continue
         real = os.path.realpath(candidate)
@@ -635,6 +753,11 @@ def api_local_cache_clear():
 
     cleared_files = 0
     freed_bytes = 0
+    local_demo_real = (
+        os.path.realpath(config.LOCAL_DEMO_DIR)
+        if config.LOCAL_DEMO_DIR and os.path.isdir(config.LOCAL_DEMO_DIR) and not os.path.islink(config.LOCAL_DEMO_DIR)
+        else None
+    )
     for directory in _unique_cache_dirs():
         root_real = os.path.realpath(directory) if os.path.isdir(directory) else None
         for file_path, size in _collect_cache_files(directory, include_index=True):
@@ -645,6 +768,23 @@ def api_local_cache_clear():
                     freed_bytes += size
             except OSError:
                 log.warning("Could not delete cached demo file %s", file_path, exc_info=True)
+        if local_demo_real and root_real == local_demo_real:
+            for entry in os.listdir(root_real):
+                if not local_demo_pipeline.SESSION_ID_RE.fullmatch(entry):
+                    continue
+                session_dir = os.path.join(root_real, entry)
+                if os.path.islink(session_dir) or not os.path.isdir(session_dir):
+                    continue
+                manifest_path = os.path.join(session_dir, "manifest.json")
+                if os.path.isfile(manifest_path) and not os.path.islink(manifest_path):
+                    try:
+                        os.unlink(manifest_path)
+                    except OSError:
+                        log.warning(
+                            "Could not delete local demo manifest %s",
+                            manifest_path,
+                            exc_info=True,
+                        )
         if root_real and os.path.isdir(root_real):
             for dirpath, _dirnames, _filenames in os.walk(root_real, topdown=False, followlinks=False):
                 if os.path.realpath(dirpath) == root_real:
@@ -774,6 +914,11 @@ def api_analyze():
     if not isinstance(mode, str) or mode not in {"normal", "fast"}:
         return jsonify({"error": "mode must be 'normal' or 'fast'"}), 400
 
+    try:
+        window_start_s, window_end_s = _parse_time_window(data)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
     with state_lock:
         if state["status"] in {"running", "cancelling"} or _pwa_analysis_token is not None:
             return jsonify({"error": "Analysis already running"}), 409
@@ -783,6 +928,7 @@ def api_analyze():
         state.update({"status":"running","platform":"fivee","message":f"开始{mode_label}分析...","progress":[],
                       "results":[],"failed":[],"total_players":len(usernames),
                       "max_demos":max_demos,"map":map_name,"mode":mode,
+                      "window_start_s":window_start_s,"window_end_s":window_end_s,
                       "analysis_id":analysis_id})
         try:
             worker = threading.Thread(
@@ -790,6 +936,8 @@ def api_analyze():
                     _run_analysis,
                     cancel_event=cancel_event,
                     analysis_id=analysis_id,
+                    window_start_s=window_start_s,
+                    window_end_s=window_end_s,
                 ),
                 args=(usernames, map_name, max_demos, mode),
                 daemon=True,
@@ -888,6 +1036,17 @@ def api_fivee_config():
         if not isinstance(data["auto_analyze"], bool):
             return jsonify({"error": "auto_analyze must be a boolean"}), 400
         config_kwargs["auto_analyze"] = data["auto_analyze"]
+    if "retry_launch" in data:
+        if not isinstance(data["retry_launch"], bool):
+            return jsonify({"error": "retry_launch must be a boolean"}), 400
+        config_kwargs["retry_launch"] = data["retry_launch"]
+    if "window_start_s" in data or "window_end_s" in data:
+        try:
+            win_start, win_end = _parse_time_window(data)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        config_kwargs["window_start_s"] = win_start
+        config_kwargs["window_end_s"] = win_end
     service = _get_fivee_service(start=False)
     configured = service.configure(**config_kwargs)
     service.start()
@@ -963,13 +1122,23 @@ def api_fivee_team():
     return jsonify(selected), 200 if selected["accepted"] else 409
 
 
-def _start_fivee_analysis_job(service, *, map_override="", priority_players=None):
+def _start_fivee_analysis_job(
+    service, *, map_override="", priority_players=None, window_override=None
+):
     """Start the shared 5E pipeline for a confirmed automatic roster."""
     payload = service.analysis_payload(map_override=map_override.strip())
     if payload is None:
         return {"error": "Detected 5E roster is not ready"}, 409
     if payload["map"] not in maps.available_maps():
         return {"error": f"Unknown map: {payload['map']}"}, 400
+
+    if window_override is not None:
+        window_start_s, window_end_s = window_override
+    else:
+        try:
+            window_start_s, window_end_s = _parse_time_window(payload)
+        except ValueError as exc:
+            return {"error": str(exc)}, 400
 
     usernames = list(payload["usernames"])
     player_hints = list(payload["player_hints"])
@@ -1002,15 +1171,27 @@ def _start_fivee_analysis_job(service, *, map_override="", priority_players=None
             "max_demos": max_demos,
             "map": payload["map"],
             "mode": mode,
+            "window_start_s": window_start_s,
+            "window_end_s": window_end_s,
             "analysis_id": analysis_id,
         })
         try:
             if hasattr(service, "apply_selected_map"):
                 service.apply_selected_map(payload["map"])
             service.mark_analysis_started(analysis_id)
+            worker_kwargs = {}
+            if player_priorities:
+                worker_kwargs["player_priorities"] = player_priorities
+            is_default_window = (
+                window_start_s == float(config.WINDOW_START_DEFAULT_S)
+                and window_end_s == float(config.WINDOW_END_DEFAULT_S)
+            )
+            if not is_default_window:
+                worker_kwargs["window_start_s"] = window_start_s
+                worker_kwargs["window_end_s"] = window_end_s
             worker_target = (
-                partial(_run_fivee_analysis, player_priorities=player_priorities)
-                if player_priorities
+                partial(_run_fivee_analysis, **worker_kwargs)
+                if worker_kwargs
                 else _run_fivee_analysis
             )
             worker = threading.Thread(
@@ -1053,12 +1234,19 @@ def api_fivee_analyze():
         priority_players = _normalize_priority_players(data.get("priority_players"))
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
+    window_override = None
+    if "window_start_s" in data or "window_end_s" in data:
+        try:
+            window_override = _parse_time_window(data)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
 
     service = _get_fivee_service(start=False)
     body, status_code = _start_fivee_analysis_job(
         service,
         map_override=map_override,
         priority_players=priority_players,
+        window_override=window_override,
     )
     return jsonify(body), status_code
 
@@ -1087,6 +1275,13 @@ def api_pwa_config():
         if not isinstance(data["verify_only"], bool):
             return jsonify({"error": "verify_only must be a boolean"}), 400
         config_kwargs["verify_only"] = data["verify_only"]
+    if "window_start_s" in data or "window_end_s" in data:
+        try:
+            win_start, win_end = _parse_time_window(data)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        config_kwargs["window_start_s"] = win_start
+        config_kwargs["window_end_s"] = win_end
     service = _get_pwa_service(start=False)
     configured = service.configure(**config_kwargs)
     service.start()
@@ -1211,6 +1406,11 @@ def api_pwa_manual_analyze():
     except (TypeError, ValueError, OverflowError):
         return jsonify({"error": "max_demos must be an integer"}), 400
 
+    try:
+        window_start_s, window_end_s = _parse_time_window(data)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
     service = _get_pwa_service(start=False)
     signer = service.snapshot().get("signer", {})
     if not isinstance(signer, dict) or not signer.get("ready"):
@@ -1232,12 +1432,17 @@ def api_pwa_manual_analyze():
             "max_demos": max_demos,
             "map": map_name,
             "mode": "normal",
+            "window_start_s": window_start_s,
+            "window_end_s": window_end_s,
             "analysis_id": analysis_id,
         })
         try:
             threading.Thread(
                 target=_run_pwa_manual_analysis,
-                args=(usernames, map_name, max_demos, cancel_event, analysis_id),
+                args=(
+                    usernames, map_name, max_demos, cancel_event, analysis_id,
+                    window_start_s, window_end_s,
+                ),
                 daemon=True,
             ).start()
         except Exception:
@@ -1278,6 +1483,7 @@ def api_pwa_analyze():
         abort(404)
     raw_body = request.get_data(cache=True)
     priority_players = []
+    window_override = None
     if raw_body:
         data = request.get_json(silent=True)
         if not isinstance(data, dict):
@@ -1286,13 +1492,24 @@ def api_pwa_analyze():
             priority_players = _normalize_priority_players(data.get("priority_players"))
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
+        if "window_start_s" in data or "window_end_s" in data:
+            try:
+                window_override = _parse_time_window(data)
+            except ValueError as exc:
+                return jsonify({"error": str(exc)}), 400
     service = _get_pwa_service(start=False)
     token = _claim_pwa_analysis()
     if token is None:
         return jsonify({"error": "Analysis already running"}), 409
     try:
+        req_kwargs = {}
         if priority_players:
-            queued = service.request_analysis(priority_players=priority_players)
+            req_kwargs["priority_players"] = priority_players
+        if window_override is not None:
+            req_kwargs["window_start_s"] = window_override[0]
+            req_kwargs["window_end_s"] = window_override[1]
+        if req_kwargs:
+            queued = service.request_analysis(**req_kwargs)
         else:
             queued = service.request_analysis()
     except Exception:
@@ -1301,6 +1518,11 @@ def api_pwa_analyze():
     if not queued["accepted"]:
         _release_pwa_analysis(token)
         return jsonify(queued), 409
+    win_start, win_end = (
+        window_override
+        if window_override is not None
+        else _service_window_or_default(service)
+    )
     with state_lock:
         # Automatic Perfect World analysis owns its own service snapshot. Clear
         # an older manual result so it cannot mask the new automatic progress.
@@ -1314,6 +1536,8 @@ def api_pwa_analyze():
             "total_players": 0,
             "map": "",
             "mode": "normal",
+            "window_start_s": win_start,
+            "window_end_s": win_end,
             "analysis_id": None,
         })
     try:
@@ -1442,6 +1666,12 @@ def api_status():
             "progress": list(state.get("progress", [])),
             "results": list(state.get("results", [])),
             "failed": list(state.get("failed", [])),
+            "window_start_s": float(
+                state.get("window_start_s", config.WINDOW_START_DEFAULT_S)
+            ),
+            "window_end_s": float(
+                state.get("window_end_s", config.WINDOW_END_DEFAULT_S)
+            ),
             "analysis_busy": busy,
             "analysis_platform": owner_platform,
         }
@@ -1458,8 +1688,14 @@ def api_status():
             saved_results = saved.get("results", [])
             saved_failed = saved.get("failed", [])
             if saved_results or saved_failed:
+                try:
+                    saved_win_start, saved_win_end = _parse_time_window(saved)
+                except ValueError:
+                    saved_win_start = float(config.WINDOW_START_DEFAULT_S)
+                    saved_win_end = float(config.WINDOW_END_DEFAULT_S)
                 snapshot.update({
                     "status": "done",
+                    "platform": saved.get("platform", snapshot.get("platform", "fivee")),
                     "message": "已加载最近一次分析结果",
                     "progress": [],
                     "results": saved_results,
@@ -1468,6 +1704,8 @@ def api_status():
                     "max_demos": saved.get("max_demos", 10),
                     "map": saved.get("map", ""),
                     "mode": saved.get("mode", "normal"),
+                    "window_start_s": saved_win_start,
+                    "window_end_s": saved_win_end,
                 })
     return jsonify(snapshot)
 
@@ -1478,6 +1716,8 @@ def _load_analysis_summary():
         return {
             "results": [], "failed": [], "max_demos": 10,
             "map": "", "mode": "normal",
+            "window_start_s": float(config.WINDOW_START_DEFAULT_S),
+            "window_end_s": float(config.WINDOW_END_DEFAULT_S),
         }
     with open(summary_path, encoding="utf-8") as f:
         summary = json.load(f)
@@ -1518,7 +1758,483 @@ def serve_icons(filename):
     return send_from_directory(ICONS_DIR, filename, mimetype="image/svg+xml")
 
 
+class _UploadTooLargeError(ValueError):
+    """Raised while streaming uploaded demos that exceed configured byte caps."""
+
+
+def _require_local_demo_request():
+    if not _pwa_request_is_local():
+        return jsonify({
+            "error": "Local demo analysis is only available in loopback local mode"
+        }), 403
+    if request.headers.get("X-CS-Scout-Request") != "1":
+        return jsonify({"error": "Missing local request marker"}), 403
+    return None
+
+
+@app.route("/api/local-demos/inspect", methods=["POST"])
+def api_local_demos_inspect():
+    auth_error = _require_local_demo_request()
+    if auth_error:
+        return auth_error
+
+    raw_uploads = request.files.getlist("files")
+    uploads = [
+        item for item in raw_uploads
+        if item is not None and str(item.filename or "").strip()
+    ]
+    if not uploads:
+        return jsonify({"error": "请至少选择一个 .dem 文件"}), 400
+
+    max_files = int(config.LOCAL_DEMO_MAX_FILES)
+    if max_files > 0 and len(uploads) > max_files:
+        return jsonify({"error": f"最多同时分析 {max_files} 个 Demo 文件"}), 400
+
+    max_file_bytes = int(config.LOCAL_DEMO_MAX_FILE_BYTES)
+    max_total_bytes = int(config.LOCAL_DEMO_MAX_TOTAL_BYTES)
+
+    for storage in uploads:
+        raw_name = str(storage.filename or "").strip()
+        display_name = ntpath.basename(raw_name.replace("/", "\\")).strip() or raw_name
+        if not display_name.casefold().endswith(".dem"):
+            return jsonify({"error": f"只支持 .dem 文件：{display_name}"}), 400
+
+    session_id = None
+    try:
+        session_id, session_dir = local_demo_pipeline.create_session()
+        saved_paths = []
+        original_names = []
+        used_names = set()
+        total_bytes = 0
+
+        for idx, storage in enumerate(uploads):
+            raw_name = str(storage.filename or "").strip()
+            display_name = ntpath.basename(raw_name.replace("/", "\\")).strip() or raw_name
+            safe_name = local_demo_pipeline.sanitize_demo_filename(
+                raw_name,
+                existing=used_names,
+                index=idx,
+            )
+            used_names.add(safe_name)
+            dest_path = (session_dir / safe_name).resolve()
+            if dest_path.parent != session_dir:
+                raise local_demo_pipeline.LocalDemoError("无效的 Demo 保存路径")
+
+            file_bytes = 0
+            stream = storage.stream
+            with open(dest_path, "wb") as handle:
+                while True:
+                    chunk = stream.read(_LOCAL_DEMO_STREAM_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    file_bytes += len(chunk)
+                    total_bytes += len(chunk)
+                    if max_file_bytes > 0 and file_bytes > max_file_bytes:
+                        raise _UploadTooLargeError(
+                            f"单个 Demo 文件超过大小限制：{display_name}"
+                        )
+                    if max_total_bytes > 0 and total_bytes > max_total_bytes:
+                        raise _UploadTooLargeError("上传文件体积超过限制")
+                    handle.write(chunk)
+
+            if file_bytes <= 0:
+                raise local_demo_pipeline.LocalDemoError(f"Demo 文件为空：{display_name}")
+
+            saved_paths.append(dest_path)
+            original_names.append(display_name)
+
+        inspected = local_demo_pipeline.inspect_demos(
+            saved_paths,
+            display_names=original_names,
+        )
+        raw_maps = inspected.get("maps")
+        if isinstance(raw_maps, list) and raw_maps:
+            map_groups = raw_maps
+        else:
+            map_groups = [{
+                "map": inspected["map"],
+                "files": inspected["files"],
+                "players": inspected["players"],
+            }]
+        total_files = int(
+            inspected.get("total_files")
+            or sum(len(group.get("files") or []) for group in map_groups)
+        )
+        all_saved_files = [
+            item["saved_name"]
+            for group in map_groups
+            for item in (group.get("files") or [])
+            if isinstance(item, dict) and item.get("saved_name")
+        ]
+        manifest = {
+            "session_id": session_id,
+            "created_at": time.time(),
+            "map": inspected["map"],
+            "total_files": total_files,
+            "files": inspected["files"],
+            "saved_files": all_saved_files,
+            "players": inspected["players"],
+            "maps": map_groups,
+        }
+        local_demo_pipeline.write_manifest(session_dir, manifest)
+
+        def _public_file_item(item):
+            public = {
+                "name": item["name"],
+                "size_bytes": item["size_bytes"],
+            }
+            if "rounds" in item:
+                public["rounds"] = item["rounds"]
+            return public
+
+        public_maps = [
+            {
+                "map": group["map"],
+                "files": [_public_file_item(item) for item in (group.get("files") or [])],
+                "players": list(group.get("players") or []),
+            }
+            for group in map_groups
+        ]
+        return jsonify({
+            "session_id": session_id,
+            "map": inspected["map"],
+            "total_files": total_files,
+            "files": [_public_file_item(item) for item in inspected["files"]],
+            "players": inspected["players"],
+            "maps": public_maps,
+        }), 200
+    except (_UploadTooLargeError, RequestEntityTooLarge) as exc:
+        if session_id:
+            try:
+                local_demo_pipeline.cleanup_session(session_id)
+            except Exception:
+                log.warning("Could not clean failed local demo session %s", session_id, exc_info=True)
+        message = str(exc) if isinstance(exc, _UploadTooLargeError) else "上传文件体积超过限制"
+        return jsonify({"error": message}), 413
+    except (local_demo_pipeline.LocalDemoError, ValueError) as exc:
+        if session_id:
+            try:
+                local_demo_pipeline.cleanup_session(session_id)
+            except Exception:
+                log.warning("Could not clean failed local demo session %s", session_id, exc_info=True)
+        return jsonify({"error": str(exc)}), 400
+    except Exception:
+        log.exception("Local demo inspection failed")
+        if session_id:
+            try:
+                local_demo_pipeline.cleanup_session(session_id)
+            except Exception:
+                log.warning("Could not clean failed local demo session %s", session_id, exc_info=True)
+        return jsonify({"error": "无法读取上传的 Demo 文件"}), 400
+
+
+@app.route("/api/local-demos/analyze", methods=["POST"])
+def api_local_demos_analyze():
+    auth_error = _require_local_demo_request()
+    if auth_error:
+        return auth_error
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Request body must be a JSON object"}), 400
+
+    raw_session_id = data.get("session_id")
+    try:
+        session_id = local_demo_pipeline.validate_session_id(raw_session_id)
+    except (local_demo_pipeline.LocalDemoError, ValueError) as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    try:
+        manifest = local_demo_pipeline.load_manifest(session_id)
+    except FileNotFoundError:
+        return jsonify({"error": "本地 Demo 会话不存在或已过期，请重新上传"}), 404
+    except (local_demo_pipeline.LocalDemoError, ValueError) as exc:
+        return jsonify({"error": str(exc)}), 400
+    except OSError:
+        log.exception("Could not load local demo manifest %s", session_id)
+        return jsonify({"error": "无法读取本地 Demo 会话"}), 500
+
+    raw_requested_map = data.get("map")
+    if raw_requested_map is not None and not isinstance(raw_requested_map, str):
+        return jsonify({"error": "map must be a string"}), 400
+    requested_map = (
+        raw_requested_map.strip()
+        if isinstance(raw_requested_map, str) and raw_requested_map.strip()
+        else str(manifest.get("map") or "").strip()
+    )
+
+    manifest_maps = manifest.get("maps")
+    if isinstance(manifest_maps, list) and manifest_maps:
+        target_group = None
+        for group in manifest_maps:
+            if (
+                isinstance(group, dict)
+                and str(group.get("map") or "").strip() == requested_map
+            ):
+                target_group = group
+                break
+        if target_group is None:
+            return jsonify({"error": f"当前本地 Demo 会话中不包含地图：{requested_map}"}), 400
+        manifest_players = target_group.get("players")
+        demo_paths = list(target_group.get("paths") or [])
+        map_name = str(target_group.get("map") or "").strip()
+    else:
+        top_map = str(manifest.get("map") or "").strip()
+        if requested_map and top_map and requested_map != top_map:
+            return jsonify({"error": f"当前本地 Demo 会话中不包含地图：{requested_map}"}), 400
+        manifest_players = manifest.get("players")
+        demo_paths = list(manifest.get("paths") or [])
+        map_name = requested_map or top_map
+
+    raw_steamids = data.get("steamids")
+    if not isinstance(raw_steamids, list) or not raw_steamids:
+        return jsonify({"error": "请至少选择一名玩家"}), 400
+
+    if not isinstance(manifest_players, list) or not manifest_players:
+        return jsonify({"error": "本地 Demo 会话中缺少有效玩家信息"}), 400
+
+    players_by_sid = {}
+    for entry in manifest_players:
+        if isinstance(entry, dict) and entry.get("steamid"):
+            players_by_sid[str(entry["steamid"]).strip()] = entry
+
+    selected_players = []
+    seen_sids = set()
+    for raw_sid in raw_steamids:
+        if not isinstance(raw_sid, str) or not raw_sid.strip():
+            return jsonify({"error": "steamids 中的每一项都必须为非空字符串"}), 400
+        sid = raw_sid.strip()
+        if sid not in players_by_sid:
+            return jsonify({"error": f"所选玩家不在已读取的 Demo 名单中：{sid}"}), 400
+        if sid in seen_sids:
+            continue
+        seen_sids.add(sid)
+        info = players_by_sid[sid]
+        selected_players.append({
+            "steamid": sid,
+            "username": str(info.get("username") or sid),
+        })
+
+    if not selected_players:
+        return jsonify({"error": "请至少选择一名玩家"}), 400
+
+    try:
+        window_start_s, window_end_s = _parse_time_window(data)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    if not demo_paths:
+        return jsonify({"error": "本地 Demo 会话缺少可用的 Demo 文件"}), 400
+    if not map_name or map_name not in maps.available_maps():
+        return jsonify({"error": f"Unknown map: {map_name}"}), 400
+
+    with state_lock:
+        if state["status"] in {"running", "cancelling"} or _pwa_analysis_token is not None:
+            return jsonify({"error": "Analysis already running"}), 409
+        analysis_id = _next_analysis_id_locked()
+        cancel_event = _begin_analysis_cancel_locked(analysis_id)
+        _begin_active_local_session_locked(session_id, analysis_id)
+        now = time.time()
+        state.update({
+            "status": "running",
+            "platform": "localdemos",
+            "message": "开始分析本地 Demo…",
+            "progress": [
+                {
+                    "id": player["username"],
+                    "step": 1,
+                    "msg": "准备解析本地 Demo…",
+                    "index": idx,
+                    "total": len(selected_players),
+                    "updated_at": now,
+                }
+                for idx, player in enumerate(selected_players)
+            ],
+            "results": [],
+            "failed": [],
+            "total_players": len(selected_players),
+            "max_demos": len(demo_paths),
+            "map": map_name,
+            "mode": "localdemos",
+            "window_start_s": window_start_s,
+            "window_end_s": window_end_s,
+            "analysis_id": analysis_id,
+        })
+        try:
+            worker = threading.Thread(
+                target=_run_local_demo_analysis,
+                args=(
+                    session_id,
+                    demo_paths,
+                    selected_players,
+                    map_name,
+                    cancel_event,
+                    analysis_id,
+                    window_start_s,
+                    window_end_s,
+                ),
+                daemon=True,
+            )
+            worker.start()
+        except Exception:
+            log.exception("Could not start local demo analysis worker")
+            state.update({
+                "status": "error",
+                "message": "无法启动本地 Demo 分析任务，请重试",
+                "progress": [],
+                "results": [],
+                "failed": [],
+            })
+            _release_analysis_cancel(analysis_id)
+            _release_active_local_session(analysis_id)
+            return jsonify({"error": "Unable to start analysis worker"}), 503
+
+    return jsonify({
+        "ok": True,
+        "status": "started",
+        "analysis_id": analysis_id,
+        "map": map_name,
+        "players_count": len(selected_players),
+        "window_start_s": window_start_s,
+        "window_end_s": window_end_s,
+    }), 200
+
+
+@app.route("/api/local-demos/session/<session_id>", methods=["DELETE"])
+def api_local_demos_delete_session(session_id):
+    auth_error = _require_local_demo_request()
+    if auth_error:
+        return auth_error
+
+    try:
+        validated_id = local_demo_pipeline.validate_session_id(session_id)
+    except (local_demo_pipeline.LocalDemoError, ValueError) as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    with state_lock:
+        if _active_local_session_id == validated_id:
+            return jsonify({"error": "该本地 Demo 会话正在分析中，请先取消后再删除"}), 409
+
+    try:
+        deleted = bool(local_demo_pipeline.cleanup_session(validated_id))
+    except OSError:
+        log.exception("Could not delete local demo session %s", validated_id)
+        return jsonify({"error": "删除本地 Demo 会话失败"}), 500
+    return jsonify({"ok": True, "deleted": deleted}), 200
+
+
 # ── Background runner ─────────────────────────────────────────────────────────
+
+
+def _run_local_demo_analysis(
+    session_id,
+    demo_paths,
+    selected_players,
+    map_name,
+    cancel_event=None,
+    analysis_id=None,
+    window_start_s=None,
+    window_end_s=None,
+):
+    win_start, win_end = config.normalize_time_window(window_start_s, window_end_s)
+    total_players = len(selected_players)
+    idx_by_sid = {
+        str(player["steamid"]): idx for idx, player in enumerate(selected_players)
+    }
+
+    def progress_cb(step_index, total_steps, message):
+        now = time.time()
+        with state_lock:
+            if state.get("status") != "running":
+                return
+            state["message"] = str(message)
+            step = 5 if step_index >= total_steps else 4
+            short_msg = (
+                f"解析 demo {step_index + 1}/{total_steps}..."
+                if step_index < total_steps
+                else str(message)
+            )
+            if not state["progress"]:
+                state["progress"] = [
+                    {
+                        "id": player["username"],
+                        "step": step,
+                        "msg": short_msg,
+                        "index": idx,
+                        "total": total_players,
+                        "updated_at": now,
+                    }
+                    for idx, player in enumerate(selected_players)
+                ]
+            else:
+                for item in state["progress"]:
+                    if item.get("step") != 6:
+                        item["step"] = step
+                        item["msg"] = short_msg
+                        item["updated_at"] = now
+
+    def result_cb(entry):
+        now = time.time()
+        with state_lock:
+            if state.get("status") != "running":
+                return
+            state["results"].append(entry)
+            target_idx = idx_by_sid.get(str(entry.get("steamid") or ""))
+            if target_idx is not None:
+                for item in state["progress"]:
+                    if item.get("index") == target_idx:
+                        item["step"] = 6
+                        item["msg"] = "完成"
+                        item["updated_at"] = now
+                        break
+
+    try:
+        run_kwargs = {
+            "progress_cb": progress_cb,
+            "result_cb": result_cb,
+            "cancel_event": cancel_event,
+        }
+        if _accepts_window_kwargs(local_demo_pipeline.run_local_demos_multi):
+            run_kwargs["window_start_s"] = win_start
+            run_kwargs["window_end_s"] = win_end
+        summary = local_demo_pipeline.run_local_demos_multi(
+            demo_paths,
+            selected_players,
+            map_name,
+            config.OUTPUT_DIR,
+            **run_kwargs,
+        )
+        if cancel_event is not None and cancel_event.is_set():
+            raise pipeline.AnalysisCancelled("分析已取消")
+        results = list(summary.get("results", []))
+        failed = list(summary.get("failed", []))
+        with state_lock:
+            state["status"] = "done"
+            state["message"] = (
+                f"本地 Demo 分析完成：{len(results)}/{total_players} 位玩家"
+            )
+            state["results"] = results
+            state["failed"] = failed
+        return True
+    except pipeline.AnalysisCancelled:
+        with state_lock:
+            state["status"] = "cancelled"
+            state["message"] = "分析已取消，可重新开始"
+        return False
+    except local_demo_pipeline.LocalDemoError as exc:
+        with state_lock:
+            state["status"] = "error"
+            state["message"] = str(exc)
+        return False
+    except Exception:
+        log.exception("Local demo analysis failed for session %s", session_id)
+        with state_lock:
+            state["status"] = "error"
+            state["message"] = "本地 Demo 分析失败，请查看服务器日志"
+        return False
+    finally:
+        _release_analysis_cancel(analysis_id)
+        _release_active_local_session(analysis_id)
 
 
 def _resolve_pwa_manual_players(usernames, local_state):
@@ -1604,7 +2320,14 @@ def _resolve_pwa_manual_players(usernames, local_state):
 
 
 def _execute_pwa_manual_analysis(
-    usernames, map_name, max_demos, *, progress, cancel_event
+    usernames,
+    map_name,
+    max_demos,
+    *,
+    progress,
+    cancel_event,
+    window_start_s=None,
+    window_end_s=None,
 ):
     from perfectworld_experiment.current_match import (
         LocalPerfectWorldState,
@@ -1612,6 +2335,7 @@ def _execute_pwa_manual_analysis(
     )
     from perfectworld_experiment.pipeline import run_roster
 
+    win_start, win_end = config.normalize_time_window(window_start_s, window_end_s)
     local_state = read_local_state()
     session = local_state.session
     verify_only = config._boolean_env("CS_SCOUT_PWA_VERIFY_DOWNLOAD_ONLY", False)
@@ -1634,6 +2358,9 @@ def _execute_pwa_manual_analysis(
         "progress": progress,
         "cancel_event": cancel_event,
     }
+    if _accepts_window_kwargs(run_roster):
+        run_kwargs["window_start_s"] = win_start
+        run_kwargs["window_end_s"] = win_end
     if verify_only:
         run_kwargs["verify_only"] = True
     summary = run_roster(
@@ -1649,7 +2376,13 @@ def _execute_pwa_manual_analysis(
 
 
 def _run_pwa_manual_analysis(
-    usernames, map_name, max_demos, cancel_event=None, analysis_id=None
+    usernames,
+    map_name,
+    max_demos,
+    cancel_event=None,
+    analysis_id=None,
+    window_start_s=None,
+    window_end_s=None,
 ):
     def progress(message):
         with state_lock:
@@ -1658,12 +2391,19 @@ def _run_pwa_manual_analysis(
             state["message"] = str(message)
 
     try:
+        win_start, win_end = config.normalize_time_window(window_start_s, window_end_s)
+        exec_kwargs = {
+            "progress": progress,
+            "cancel_event": cancel_event,
+        }
+        if _accepts_window_kwargs(_execute_pwa_manual_analysis):
+            exec_kwargs["window_start_s"] = win_start
+            exec_kwargs["window_end_s"] = win_end
         summary = _execute_pwa_manual_analysis(
             usernames,
             map_name,
             max_demos,
-            progress=progress,
-            cancel_event=cancel_event,
+            **exec_kwargs,
         )
         if cancel_event is not None and cancel_event.is_set():
             from perfectworld_experiment.pipeline import AnalysisCancelled
@@ -1712,6 +2452,7 @@ def _run_pwa_manual_analysis(
 def _run_fivee_analysis(
     usernames, map_name, max_demos, mode, player_hints, service,
     cancel_event=None, analysis_id=None, player_priorities=None,
+    window_start_s=None, window_end_s=None,
 ):
     """Run the shared 5E pipeline and close the automatic service state."""
     completed, message = _run_analysis(
@@ -1719,6 +2460,7 @@ def _run_fivee_analysis(
         player_hints=player_hints,
         cancel_event=cancel_event, analysis_id=analysis_id,
         player_priorities=player_priorities,
+        window_start_s=window_start_s, window_end_s=window_end_s,
     )
     try:
         service.finish_analysis(success=completed, message=message)
@@ -1729,6 +2471,7 @@ def _run_fivee_analysis(
 def _run_analysis(
     usernames, map_name, max_demos=10, mode="normal", player_hints=None,
     cancel_event=None, analysis_id=None, player_priorities=None,
+    window_start_s=None, window_end_s=None,
 ):
     def progress_cb(opp_idx, total, username, step, msg):
         with state_lock:
@@ -1761,6 +2504,7 @@ def _run_analysis(
                 state["results"].append(result)
 
     try:
+        win_start, win_end = config.normalize_time_window(window_start_s, window_end_s)
         runner = pipeline.run_fast if mode == "fast" else pipeline.run
         runner_options = {
             "max_demos": max_demos,
@@ -1773,6 +2517,9 @@ def _run_analysis(
             runner_options["cancel_event"] = cancel_event
         if mode == "fast" and player_priorities:
             runner_options["player_priorities"] = player_priorities
+        if _accepts_window_kwargs(runner):
+            runner_options["window_start_s"] = win_start
+            runner_options["window_end_s"] = win_end
         results, failed = runner(usernames, map_name, **runner_options)
         if cancel_event is not None and cancel_event.is_set():
             raise pipeline.AnalysisCancelled("分析已取消")
@@ -1860,6 +2607,12 @@ def _write_startup_info(path, token, port):
 def _run_development_server():
     """Run the local server and optionally report an OS-assigned port."""
     os.makedirs(config.OUTPUT_DIR, exist_ok=True)
+    try:
+        local_demo_pipeline.cleanup_expired_sessions(
+            active_session_ids=_active_local_session_ids()
+        )
+    except Exception:
+        log.warning("Could not clean expired local demo sessions on startup", exc_info=True)
     server = None
     try:
         server = make_server(

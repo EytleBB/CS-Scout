@@ -140,10 +140,18 @@ document.querySelectorAll("[data-speed]").forEach(button => button.addEventListe
 function animate(now) {
   const entry = model.loaded.get(model.activeDomain);
   if (entry) {
-    const loopSeconds = typeof PLAYBACK_S === "number" ? PLAYBACK_S : 10;
-    const windowSeconds = typeof WINDOW_S === "number" ? WINDOW_S : 20;
-    const elapsed = ((now - model.startedAt) / 1000 * model.speed) % loopSeconds;
-    entry.player.drawAt(elapsed / loopSeconds * windowSeconds);
+    const defaultWindow = typeof WINDOW_S === "number" && WINDOW_S > 0 ? WINDOW_S : 20;
+    const rawStart = Number(entry.data?.window_start_s);
+    const rawEnd = Number(entry.data?.window_end_s);
+    const startS = Number.isFinite(rawStart) && rawStart >= 0 ? rawStart : 0;
+    const endS = Number.isFinite(rawEnd) && rawEnd > startS
+      ? rawEnd
+      : (Number.isFinite(Number(entry.data?.window_s)) && Number(entry.data.window_s) > 0
+        ? startS + Number(entry.data.window_s)
+        : startS + defaultWindow);
+    const spanS = Math.max(0.1, endS - startS);
+    const gameOffset = ((now - model.startedAt) / 1000 * model.speed) % spanS;
+    entry.player.drawAt(startS + gameOffset);
   }
   requestAnimationFrame(animate);
 }

@@ -392,3 +392,89 @@ def test_roster_pipeline_verify_only_never_downloads_or_parses(tmp_path, monkeyp
     assert not demo_dir.exists()
     assert not output_dir.exists()
     assert "never-leak" not in json.dumps(summary)
+
+
+def test_run_roster_threads_custom_time_window(monkeypatch, tmp_path):
+    class WindowClient:
+        def discover(self, *, map_name, limit, target_steamid=None):
+            return [PerfectWorldDemo("match-w1", "https://signed.invalid/w1.zip", map_name)]
+
+        def build_download_headers(self):
+            return {"X-PWA-Signature": "signed-header"}
+
+    seen = []
+
+    def fake_parse_with_ctx(path, steamid, window_start_s=0.0, window_end_s=None):
+        seen.append(("parse", window_start_s, window_end_s))
+        return (
+            [{"side": "CT", "rtype": "Buy", "official_num": 1, "path": [], "grenades": []}],
+            object(),
+            {},
+            [],
+        )
+
+    def fake_build(
+        username, domain, steamid, map_name, rounds, cstats,
+        window_start_s=0.0, window_end_s=None,
+    ):
+        seen.append(("build", window_start_s, window_end_s))
+        return {
+            "username": username,
+            "domain": domain,
+            "steamid": steamid,
+            "map": map_name,
+            "round_count": len(rounds),
+            "combat_stats": cstats,
+            "window_start_s": window_start_s,
+            "window_end_s": window_end_s,
+            "window_s": round(window_end_s - window_start_s, 3),
+            "rounds": rounds,
+        }
+
+    fake_combat = SimpleNamespace(
+        parse_combat_stats_from_context=lambda *a, **kw: {"kd": 1.0, "awp_rounds": 0, "total_rounds": 1},
+        aggregate_combat_stats=lambda items: {"kd": 1.0, "awp_rate": 0.0},
+    )
+    fake_maps = SimpleNamespace(load_map=lambda _m: {})
+    fake_parse = SimpleNamespace(parse_demo_with_context=fake_parse_with_ctx)
+    fake_player_json = SimpleNamespace(build=fake_build)
+    monkeypatch.setattr(
+        pipeline,
+        "_load_cs_scout_modules",
+        lambda: (fake_combat, fake_maps, fake_parse, fake_player_json),
+    )
+
+    output_dir = tmp_path / "output"
+    summary = pipeline.run_roster(
+        [PerfectWorldPlayer("1", "76561198111111111", "Enemy1")],
+        "76561198000000000",
+        "token-secret",
+        "de_mirage",
+        1,
+        demo_dir=tmp_path / "demos",
+        output_dir=output_dir,
+        client=WindowClient(),
+        downloader=lambda mid, url, dest, headers, require_public_dns=True: [str(tmp_path / f"{mid}.dem")],
+        require_public_dns=False,
+        parse_workers=1,
+        window_start_s=15,
+        window_end_s=45,
+    )
+
+    assert seen == [("parse", 15.0, 45.0), ("build", 15.0, 45.0)]
+    assert summary["window_start_s"] == 15.0
+    assert summary["window_end_s"] == 45.0
+    player_doc = json.loads((output_dir / "player_pwa_76561198111111111.json").read_text(encoding="utf-8"))
+    assert player_doc["window_start_s"] == 15.0
+    assert player_doc["window_end_s"] == 45.0
+
+    with pytest.raises(ValueError):
+        pipeline.run_roster(
+            [PerfectWorldPlayer("1", "76561198111111111", "Enemy1")],
+            "76561198000000000",
+            "token-secret",
+            "de_mirage",
+            1,
+            window_start_s=50,
+            window_end_s=20,
+        )

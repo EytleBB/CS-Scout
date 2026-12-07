@@ -378,7 +378,7 @@ function Assert-StagedRuntimeIntegrity([string]$PackageRoot, [string]$ArchiveNam
         $probeScript = "import importlib.util; raise SystemExit(0 if all(importlib.util.find_spec(m) for m in ('flask','cryptography','requests','pandas','numpy','demoparser2')) else 2)"
         & $pythonCmd.Source -c $probeScript 2>$null
         if ($LASTEXITCODE -eq 0) {
-            $smokeScript = "import os, sys; root = os.path.abspath(sys.argv[1]); srv = os.path.join(root, 'server'); cwd = os.path.abspath(os.getcwd()); sys.path = [root, srv] + [p for p in sys.path if p and os.path.abspath(p) not in (cwd, root, srv)]; import web_server, fivee_monitor, fivee_prep, perfectworld_experiment.web_server, perfectworld_experiment.ipc_cache, perfectworld_experiment.pwa_auth, perfectworld_experiment.pwa_web_api, perfectworld_experiment.watch_stage; print('Staged package imports: OK')"
+            $smokeScript = "import os, sys; root = os.path.abspath(sys.argv[1]); srv = os.path.join(root, 'server'); cwd = os.path.abspath(os.getcwd()); sys.path = [root, srv] + [p for p in sys.path if p and os.path.abspath(p) not in (cwd, root, srv)]; import web_server, fivee_monitor, fivee_prep, local_demo_pipeline, perfectworld_experiment.web_server, perfectworld_experiment.ipc_cache, perfectworld_experiment.pwa_auth, perfectworld_experiment.pwa_web_api, perfectworld_experiment.watch_stage; print('Staged package imports: OK')"
             & $pythonCmd.Source -B -c $smokeScript $PackageRoot
             Assert-True ($LASTEXITCODE -eq 0) "Staged package import smoke check failed."
         }
@@ -659,6 +659,7 @@ try {
         "server\fivee_capture.py",
         "server\fivee_monitor.py",
         "server\fivee_prep.py",
+        "server\local_demo_pipeline.py",
         "server\maps.py",
         "server\parse.py",
         "server\pipeline.py",

@@ -103,9 +103,26 @@
     ...options, rounds:buyRounds, side:"CT", rtype:"Buy"
   });
   const views = {
-    pistol: {panel:document.getElementById("pistol-panel"), player:pistolPlayer},
-    buy: {panel:document.getElementById("buy-panel"), player:buyPlayer}
+    pistol: {
+      panel: document.getElementById("pistol-panel"),
+      player: pistolPlayer,
+      window_start_s: 0,
+      window_end_s: WINDOW_S
+    },
+    buy: {
+      panel: document.getElementById("buy-panel"),
+      player: buyPlayer,
+      window_start_s: 0,
+      window_end_s: WINDOW_S
+    }
   };
+  function viewWindowBounds(view) {
+    const start = view && Number.isFinite(view.window_start_s) ? view.window_start_s : 0;
+    const end = view && Number.isFinite(view.window_end_s) && view.window_end_s > start
+      ? view.window_end_s
+      : WINDOW_S;
+    return { start, end, span: end - start };
+  }
   let activeView = "pistol";
   for (const button of document.querySelectorAll("[data-view]")) {
     button.onclick = () => {
@@ -147,11 +164,15 @@
   };
   function frame(timestamp) {
     if (last === null) last = timestamp;
-    if (playing) elapsed = (elapsed + (timestamp-last)/1000 * speed * PLAYBACK_S / WINDOW_S) % PLAYBACK_S;
+    const view = views[activeView];
+    const { start, end, span } = viewWindowBounds(view);
+    if (playing) elapsed = (elapsed + (timestamp - last) / 1000 * speed * PLAYBACK_S / span) % PLAYBACK_S;
     last = timestamp;
-    const gameTime = elapsed / PLAYBACK_S * WINDOW_S;
-    views[activeView].player.drawAt(gameTime);
-    document.getElementById("time").textContent = `${gameTime.toFixed(1)}s`;
+    const gameTime = start + elapsed / PLAYBACK_S * span;
+    view.player.drawAt(gameTime);
+    document.getElementById("time").textContent = start > 0
+      ? `${gameTime.toFixed(1)}s / ${start}–${end}s`
+      : `${gameTime.toFixed(1)}s`;
     requestAnimationFrame(frame);
   }
   requestAnimationFrame(frame);

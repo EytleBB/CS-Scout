@@ -728,3 +728,76 @@ def test_concurrent_shared_match_is_downloaded_only_once(tmp_path, monkeypatch):
     assert len(outputs[0]) == 1
     assert os.path.isfile(outputs[0][0])
     assert pipeline._match_download_locks == {}
+
+
+def test_normal_and_fast_pipelines_thread_custom_time_window(tmp_path, monkeypatch):
+    _install_fast_pipeline_fakes(tmp_path, monkeypatch, demos_per_player=1)
+    monkeypatch.setattr(
+        pipeline,
+        "download_and_extract",
+        lambda match_code, demo_url, dest_dir, progress_cb=None, cancel_event=None: [
+            str(tmp_path / f"{match_code}.dem")
+        ],
+    )
+    seen_normal = []
+    seen_fast = []
+
+    def fake_parse_demo(path, steamid, window_start_s=0.0, window_end_s=None):
+        seen_normal.append((window_start_s, window_end_s))
+        return [{"side": "CT", "rtype": "Buy", "official_num": 1, "path": [], "grenades": []}]
+
+    def fake_parse_with_context(path, steamid, window_start_s=0.0, window_end_s=None):
+        seen_fast.append((window_start_s, window_end_s))
+        return (
+            [{"side": "CT", "rtype": "Buy", "official_num": 1, "path": [], "grenades": []}],
+            object(),
+            {},
+            [],
+        )
+
+    def fake_build(
+        username, domain, steamid, map_name, rounds, combat_stats,
+        window_start_s=0.0, window_end_s=None,
+    ):
+        return {
+            "username": username,
+            "domain": domain,
+            "round_count": len(rounds),
+            "combat_stats": combat_stats,
+            "window_start_s": window_start_s,
+            "window_end_s": window_end_s,
+        }
+
+    monkeypatch.setattr(pipeline.parse, "parse_demo", fake_parse_demo)
+    monkeypatch.setattr(pipeline.parse, "parse_demo_with_context", fake_parse_with_context)
+    monkeypatch.setattr(pipeline.combat, "parse_combat_stats", lambda *a, **kw: None)
+    monkeypatch.setattr(pipeline.combat, "parse_combat_stats_from_context", lambda *a, **kw: None)
+    monkeypatch.setattr(pipeline.player_json, "build", fake_build)
+
+    results_n, failed_n = pipeline.run(
+        ["Alpha"], "de_mirage", max_demos=1, window_start_s=15, window_end_s=45
+    )
+    assert not failed_n and len(results_n) == 1
+    assert seen_normal == [(15.0, 45.0)]
+    summary_n = json.loads((tmp_path / "output" / "analysis_summary.json").read_text(encoding="utf-8"))
+    assert summary_n["window_start_s"] == 15.0
+    assert summary_n["window_end_s"] == 45.0
+
+    results_f, failed_f = pipeline.run_fast(
+        ["Alpha"], "de_mirage", max_demos=1,
+        download_workers=1, parse_workers=1,
+        window_start_s=10, window_end_s=50,
+    )
+    assert not failed_f and len(results_f) == 1
+    assert seen_fast == [(10.0, 50.0)]
+    summary_f = json.loads((tmp_path / "output" / "analysis_summary.json").read_text(encoding="utf-8"))
+    assert summary_f["window_start_s"] == 10.0
+    assert summary_f["window_end_s"] == 50.0
+    player_f = json.loads((tmp_path / "output" / "player_domain-alpha.json").read_text(encoding="utf-8"))
+    assert player_f["window_start_s"] == 10.0
+    assert player_f["window_end_s"] == 50.0
+
+    with pytest.raises(ValueError):
+        pipeline.run(["Alpha"], "de_mirage", max_demos=1, window_start_s=30, window_end_s=20)
+    with pytest.raises(ValueError):
+        pipeline.run_fast(["Alpha"], "de_mirage", max_demos=1, window_start_s=30, window_end_s=20)

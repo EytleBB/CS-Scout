@@ -870,3 +870,164 @@ def test_pending_map_detected_after_bp_refreshes_prep_and_triggers_auto_analyze(
     assert snap_after["prep"]["map"] == "de_mirage"
     assert snap_after["prep"]["teams"][0]["players"][0]["map_win_rate"] == 0.6
     assert triggered == [("g161-bp-1", "de_mirage")]
+
+
+def test_fivee_service_configure_and_payload_track_time_window():
+    service = fivee_monitor.FiveEAutoScoutService(auto_launch=False)
+    assert service.snapshot()["window_start_s"] == 0.0
+    assert service.snapshot()["window_end_s"] == 20.0
+
+    # Omitting window keeps existing configured response shape without window keys
+    plain = service.configure(max_demos=5, mode="fast")
+    assert plain == {"max_demos": 5, "mode": "fast", "busy": False}
+
+    configured = service.configure(
+        max_demos=6, mode="normal", window_start_s=15, window_end_s=45
+    )
+    assert configured == {
+        "max_demos": 6,
+        "mode": "normal",
+        "busy": False,
+        "window_start_s": 15.0,
+        "window_end_s": 45.0,
+    }
+    snap = service.snapshot()
+    assert snap["window_start_s"] == 15.0
+    assert snap["window_end_s"] == 45.0
+
+    service._update(
+        phase="awaiting_confirmation",
+        map="de_mirage",
+        targets=[
+            {
+                "username": f"Opp{i}",
+                "domain": f"opp{i}",
+                "steamid": f"7656119800000000{i}",
+                "uuid": _uuid(i),
+            }
+            for i in range(1, 6)
+        ],
+    )
+    payload = service.analysis_payload()
+    assert payload is not None
+    assert payload["window_start_s"] == 15.0
+    assert payload["window_end_s"] == 45.0
+
+    with pytest.raises(ValueError):
+        service.configure(max_demos=6, mode="normal", window_start_s=40, window_end_s=20)
+
+
+def test_launch_cancelled_is_not_overwritten_as_relaunch_failed(monkeypatch):
+    attempts = []
+    service = fivee_monitor.FiveEAutoScoutService(
+        auto_launch=True, cdp_port=9222, websocket_module=object()
+    )
+    monkeypatch.setattr(service, "_cdp_targets", lambda: [])
+    monkeypatch.setattr(fivee_monitor, "is_5e_running", lambda: False)
+    monkeypatch.setattr(fivee_monitor, "locate_5e_executable", lambda: {
+        "found": True,
+        "path": r"C:\Program Files\5EClient\5EClient.exe",
+        "source": "default",
+        "message": "ready",
+    })
+    monkeypatch.setattr(fivee_monitor, "_loopback_port_in_use", lambda _port: False)
+
+    def decline_uac(executable, port):
+        attempts.append((executable, port))
+        raise OSError(5, "Windows did not start 5E with elevation")
+
+    monkeypatch.setattr(fivee_monitor, "launch_5e_with_cdp", decline_uac)
+
+    service._supervisor_iteration()
+    first = service.snapshot()
+    assert first["connection_code"] == "launch_cancelled"
+    assert first["needs_executable"] is False
+    assert first["executable_found"] is True
+    assert first["launched_by_scout"] is False
+
+    # Next supervisor tick must preserve launch_cancelled instead of overwriting with relaunch_failed
+    service._supervisor_iteration()
+    second = service.snapshot()
+    assert len(attempts) == 1
+    assert second["connection_code"] == "launch_cancelled"
+    assert second["needs_executable"] is False
+    assert second["manual_fallback"] is True
+    assert second["launched_by_scout"] is False
+
+
+def test_launch_timeout_and_invalid_signature_stay_distinct(monkeypatch):
+    service = fivee_monitor.FiveEAutoScoutService(
+        auto_launch=True, cdp_port=9222, websocket_module=object()
+    )
+    monkeypatch.setattr(service, "_cdp_targets", lambda: [])
+    monkeypatch.setattr(fivee_monitor, "is_5e_running", lambda: False)
+    monkeypatch.setattr(fivee_monitor, "locate_5e_executable", lambda: {
+        "found": True,
+        "path": r"C:\Program Files\5EClient\5EClient.exe",
+        "source": "default",
+        "message": "ready",
+    })
+    monkeypatch.setattr(fivee_monitor, "_loopback_port_in_use", lambda _port: False)
+    monkeypatch.setattr(fivee_monitor, "launch_5e_with_cdp", lambda *_args: None)
+
+    service._supervisor_iteration()
+    service._launch_started_at = fivee_monitor.time.monotonic() - (
+        fivee_monitor.CLIENT_LAUNCH_TIMEOUT + 1
+    )
+    service._supervisor_iteration()
+    service._supervisor_iteration()
+    snap_timeout = service.snapshot()
+    assert snap_timeout["connection_code"] == "launch_timeout"
+    assert snap_timeout["needs_executable"] is False
+    assert snap_timeout["launched_by_scout"] is False
+
+    # Now verify invalid signature sets needs_executable=True and persists across ticks
+    service.configure(max_demos=6, mode="normal", retry_launch=True)
+
+    def bad_sig(*_args):
+        raise PermissionError("bad signature")
+
+    monkeypatch.setattr(fivee_monitor, "launch_5e_with_cdp", bad_sig)
+    service._supervisor_iteration()
+    service._supervisor_iteration()
+    snap_sig = service.snapshot()
+    assert snap_sig["connection_code"] == "invalid_signature"
+    assert snap_sig["needs_executable"] is True
+
+
+def test_settings_configure_does_not_reset_launch_failure_without_retry():
+    service = fivee_monitor.FiveEAutoScoutService(
+        auto_launch=True, websocket_module=object()
+    )
+    with service._lock:
+        service._record_launch_failure(
+            connection_code="launch_cancelled",
+            message="未确认 5E 管理员权限，可重试启动或切换手动模式",
+            last_error="Windows elevation prompt was declined",
+            needs_executable=False,
+        )
+        service._state.update({
+            "phase": "manual",
+            "client_running": False,
+            "connection_code": "launch_cancelled",
+            "manual_fallback": True,
+        })
+
+    service.configure(
+        max_demos=4,
+        mode="fast",
+        window_start_s=0,
+        window_end_s=115,
+        retry_launch=False,
+    )
+    assert service._last_launch_failed is True
+    assert service.snapshot()["phase"] == "manual"
+    assert service.snapshot()["max_demos"] == 4
+    assert service.snapshot()["mode"] == "fast"
+    assert service.snapshot()["window_end_s"] == 115.0
+
+    service.configure(max_demos=4, mode="fast", retry_launch=True)
+    assert service._last_launch_failed is False
+    assert service.snapshot()["phase"] == "connecting"
+    assert service.snapshot()["connection_code"] == "retrying_launch"
+

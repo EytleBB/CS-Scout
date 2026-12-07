@@ -116,7 +116,7 @@ foreach ($fileName in @(
 
 $runtimePython = @(
     "api_client.py", "combat.py", "config.py", "fivee_capture.py",
-    "fivee_monitor.py", "fivee_prep.py", "maps.py",
+    "fivee_monitor.py", "fivee_prep.py", "local_demo_pipeline.py", "maps.py",
     "parse.py", "pipeline.py", "player_json.py", "web_server.py"
 )
 foreach ($fileName in $runtimePython) {

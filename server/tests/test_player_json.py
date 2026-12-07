@@ -22,3 +22,33 @@ def test_build_schema(tmp_path, monkeypatch):
     r0 = out["rounds"][0]
     assert r0["side"]=="CT" and r0["rtype"]=="Buy" and r0["round_id"]==3
     assert r0["grenades"][0]["type"]=="smoke"
+    assert out["window_start_s"] == 0.0
+    assert out["window_end_s"] == 20.0
+    assert out["window_s"] == 20.0
+
+
+def test_build_custom_time_window_and_death_pos(tmp_path, monkeypatch):
+    d = tmp_path / "maps" / "de_mirage"
+    d.mkdir(parents=True)
+    (d / "radar.png").write_bytes(b"x")
+    (d / "meta.json").write_text(
+        json.dumps({"transform": {"pos_x": -3230.0, "pos_y": 1713.0, "scale": 5.0}})
+    )
+    monkeypatch.setattr(config, "MAPS_DIR", str(tmp_path / "maps"))
+    rounds = [{
+        "side": "CT",
+        "rtype": "Buy",
+        "official_num": 5,
+        "path": [[15.0, 10.0, 20.0]],
+        "grenades": [],
+        "death_t": 12.0,
+        "death_pos": [10.0, 20.0],
+    }]
+    out = player_json.build(
+        "Neo", "0705abc", "765", "de_mirage", rounds, {"kd": 1.0, "awp_rate": 0.0},
+        window_start_s=15, window_end_s=45,
+    )
+    assert out["window_start_s"] == 15.0
+    assert out["window_end_s"] == 45.0
+    assert out["window_s"] == 30.0
+    assert out["rounds"][0]["death_pos"] == [10.0, 20.0]
