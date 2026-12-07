@@ -51,10 +51,12 @@ let lastPrepRenderSignature = "";
 let prepExpandedKeys = new Set();
 let pinnedPriorityKeys = new Set();
 let progressPlayersExpanded = false;
+let progressAutoExpandedForRun = false;
 let pollTimer = null;
 let pollEpoch = 0;
 let analysisMode = "normal";
 let activePlatform = "5e";
+let appMode = "match";
 let scoutModeByPlatform = { "5e": "auto", perfectworld: "auto" };
 let availableMapNames = [];
 let pwaCanAnalyze = false;
@@ -74,6 +76,11 @@ let fiveENeedsMap = false;
 let fiveENeedsExecutable = false;
 let fiveEExecutableMessage = "未找到 5E 客户端";
 let fiveEConnectionCode = "";
+let fiveEPhase = "standby";
+let fiveECdpListening = false;
+let fiveEClientRunning = false;
+let fiveELaunchPending = false;
+let fiveETeamOptions = [];
 let fiveEMapFromServer = "";
 let soundAlertEnabled = true;
 let shutdownConfirmTimer = null;
@@ -83,6 +90,10 @@ let manualUsernames = {
   perfectworld: ["", "", "", "", ""]
 };
 let lastKnownAnalysisRunning = false;
+let incrementalRetryActive = false;
+let analysisBoardActive = false;
+let pendingBoardPlayers = [];
+let pendingBoardMap = "";
 let analysisBusy = false;
 let analysisCancellable = false;
 let analysisCancelling = false;
@@ -101,6 +112,8 @@ let localDemoFiles = [];
 let localDemoPlayers = [];
 let localDemoSelected = new Set();
 let localDemoInspecting = false;
+let localDemoUploadPercent = null;
+let localDemoManageView = false;
 let localDemoStatusText = "";
 let localDemoStatusKind = "info";
 let publicMonitoringEnabled = false;
@@ -145,10 +158,12 @@ function savePrefs(patch = {}) {
     const current = loadPrefs();
     const depthEl = $("#depth");
     const depthVal = depthEl ? Number(depthEl.value) : null;
+    const mappedScoutMode = appMode === "review" ? "manual" : "auto";
     const next = {
       ...current,
+      appMode,
       platform: activePlatform,
-      scoutModeByPlatform: { ...scoutModeByPlatform },
+      scoutModeByPlatform: { "5e": mappedScoutMode, perfectworld: mappedScoutMode },
       analysisMode,
       playbackSpeed: clock.speed,
       soundAlert: soundAlertEnabled,
@@ -165,7 +180,7 @@ function savePrefs(patch = {}) {
 
 function currentScoutMode() {
   if (!localAnalysisEnabled() || activePlatform === "localdemos") return "manual";
-  return scoutModeByPlatform[activePlatform] === "manual" ? "manual" : "auto";
+  return appMode === "review" ? "manual" : "auto";
 }
 
 function automaticScoutMode() {
@@ -488,6 +503,9 @@ function setAnalysisBusy(busy, options = {}) {
   for (const button of document.querySelectorAll("[data-analysis-mode]")) {
     button.disabled = disabled || Boolean(fiveEModeSyncPending);
   }
+  for (const button of document.querySelectorAll("[data-app-mode]")) {
+    button.disabled = disabled;
+  }
   for (const button of document.querySelectorAll("[data-platform]")) {
     button.disabled = disabled;
   }
@@ -497,7 +515,7 @@ function setAnalysisBusy(busy, options = {}) {
   for (const button of document.querySelectorAll("[data-window-preset]")) {
     button.disabled = disabled;
   }
-  for (const button of document.querySelectorAll("#fivee-team-choice button")) {
+  for (const button of document.querySelectorAll(".prep-select-team-btn")) {
     button.disabled = disabled;
   }
   const localDemoLocked = disabled || localDemoInspecting;
@@ -505,6 +523,7 @@ function setAnalysisBusy(busy, options = {}) {
     checkbox.disabled = localDemoLocked;
   }
   for (const selector of [
+    "#local-demo-pick-btn",
     "#local-demo-clear",
     "#local-demo-select-all",
     "#local-demo-select-common",
@@ -518,13 +537,14 @@ function setAnalysisBusy(busy, options = {}) {
   for (const selector of [
     "#pwa-select-directory",
     "#settings-pwa-dir-btn",
+    "#auto-analyze",
     "#pwa-auto-analyze",
     "#pwa-verify-only",
+    "#fivee-launch-btn",
     "#fivee-select-executable",
     "#settings-fivee-exe-btn",
-    "#connection-guide-retry",
-    "#connection-guide-manual",
     "#fivee-auto-analyze",
+    "#empty-fivee-action",
     "#depth",
     "#window-start",
     "#window-end",
@@ -536,49 +556,162 @@ function setAnalysisBusy(busy, options = {}) {
     const el = $(selector);
     if (el) el.disabled = disabled;
   }
+  syncManualInputRows();
 }
 
-const FIVEE_RETRYABLE_CODES = new Set([
-  "launch_cancelled",
-  "launch_timeout",
-  "launch_failed",
-  "relaunch_failed",
-  "monitor_error"
-]);
-
-function updateConnectionGuide() {
-  const guide = $("#connection-guide");
-  const guideText = $("#connection-guide-text");
-  const retryBtn = $("#connection-guide-retry");
-  if (!guide || !guideText) return;
-  const automaticFiveE = activePlatform === "5e" && localAnalysisEnabled() && automaticScoutMode();
-  if (!automaticFiveE) {
-    guide.hidden = true;
-    guideText.textContent = "";
-    if (retryBtn) retryBtn.hidden = true;
-    return;
-  }
-  if (fiveEManualFallback && !fiveENeedsExecutable) {
-    const messages = {
-      client_running_without_cdp: "检测到 5E 正在运行，请先完全退出 5E 再由本工具自动启动，或直接切到手动输入。",
-      existing_client_without_cdp: "检测到 5E 正在运行，请先完全退出 5E 再由本工具自动启动，或直接切到手动输入。",
-      launch_cancelled: "未确认 5E 管理员权限，可重试启动或直接切到手动模式。",
-      launch_timeout: "5E 在 30 秒内未能启动，可重试启动或直接切到手动模式。",
-      launch_failed: "无法启动 5E，可重试启动或直接切到手动模式。",
-      relaunch_failed: "5E 自动重启未成功，可重试启动或直接切到手动模式。"
+function getFiveEConnectionViewState() {
+  const code = String(fiveEConnectionCode || "");
+  const phase = String(fiveEPhase || "");
+  if (["launching", "restarting", "waiting_for_cdp", "retrying_launch", "relaunch_pending"].includes(code)) {
+    const restarting = code === "restarting" || code === "relaunch_pending";
+    return {
+      connected: false,
+      stateKind: "connecting",
+      barText: restarting ? "正在重启 5E…" : (code === "waiting_for_cdp" ? "等待 5E 监听…" : "正在启动 5E…"),
+      actionKind: "pending",
+      actionText: restarting ? "正在重启 5E…" : "正在启动 5E…",
+      actionDisabled: true,
+      emptyTitle: restarting ? "正在重启 5E…" : "正在启动 5E…",
+      emptyHint: "请在 Windows 权限提示中确认，稍候片刻"
     };
-    guideText.textContent = messages[fiveEConnectionCode] ||
-      "5E 自动识别暂不可用，可直接切到手动输入对手昵称分析。";
-    if (retryBtn) {
-      retryBtn.hidden = !FIVEE_RETRYABLE_CODES.has(fiveEConnectionCode);
-      retryBtn.disabled = analysisBusy;
-    }
-    guide.hidden = false;
+  }
+  if (code === "executable_not_found" || code === "invalid_signature" || fiveENeedsExecutable) {
+    return {
+      connected: false,
+      stateKind: "error",
+      barText: code === "invalid_signature" ? "5E 签名异常" : "未找到 5E 客户端",
+      actionKind: "select_exe",
+      actionText: "选择 5E",
+      actionDisabled: analysisBusy,
+      emptyTitle: code === "invalid_signature" ? "5E 客户端签名异常" : "未找到 5E 客户端",
+      emptyHint: "请手动选择 5EClient.exe 安装路径"
+    };
+  }
+  if (code === "client_running_without_cdp" || code === "existing_client_without_cdp" || code === "relaunch_failed") {
+    return {
+      connected: false,
+      stateKind: "warn",
+      barText: code === "relaunch_failed" ? "5E 重启未成功" : "5E 未开启监听",
+      actionKind: "restart",
+      actionText: "重启 5E",
+      actionDisabled: analysisBusy,
+      emptyTitle: "5E 未开启监听",
+      emptyHint: "需要重启 5E 以开启自动侦察，点击下方按钮一键重启"
+    };
+  }
+  if (
+    code === "connected" ||
+    (fiveECdpListening && phase !== "standby" && phase !== "manual") ||
+    ["waiting", "detected", "awaiting_team_selection", "awaiting_confirmation", "queued", "analyzing", "ready"].includes(phase)
+  ) {
+    return {
+      connected: true,
+      stateKind: "connected",
+      barText: "已连接 5E",
+      actionKind: "none",
+      actionText: "",
+      actionDisabled: false,
+      emptyTitle: phase === "awaiting_confirmation"
+        ? "已识别对手，点击开始分析"
+        : (phase === "awaiting_team_selection" ? "请在右侧赛前情报中选择你的队伍" : "已连接 5E，等待对局"),
+      emptyHint: "进入匹配后将自动识别双方名单"
+    };
+  }
+  if (code === "initializing" && phase === "connecting") {
+    return {
+      connected: false,
+      stateKind: "connecting",
+      barText: "正在检测 5E…",
+      actionKind: "none",
+      actionText: "",
+      actionDisabled: true,
+      emptyTitle: "正在检测 5E…",
+      emptyHint: "进入匹配后将自动识别双方名单"
+    };
+  }
+  const failTexts = {
+    launch_cancelled: "已取消启动 5E",
+    launch_timeout: "5E 启动超时",
+    launch_failed: "5E 启动失败"
+  };
+  return {
+    connected: false,
+    stateKind: failTexts[code] ? "warn" : "idle",
+    barText: failTexts[code] || "5E 未启动",
+    actionKind: "launch",
+    actionText: "打开 5E",
+    actionDisabled: analysisBusy,
+    emptyTitle: failTexts[code] || "5E 未启动",
+    emptyHint: "点击下方按钮启动 5E 客户端以自动识别对局"
+  };
+}
+
+function updateFiveEClientBar() {
+  const bar = $("#fivee-client-bar");
+  const dot = $("#fivee-client-dot");
+  const textEl = $("#fivee-client-text");
+  const launchBtn = $("#fivee-launch-btn");
+  const selectExeBtn = $("#fivee-select-executable");
+  const emptyActionBtn = $("#empty-fivee-action");
+
+  const showFiveEBar = activePlatform === "5e" && localAnalysisEnabled() && automaticScoutMode();
+  if (!showFiveEBar) {
+    if (bar) bar.hidden = true;
+    if (emptyActionBtn) emptyActionBtn.hidden = true;
     return;
   }
-  guide.hidden = true;
-  guideText.textContent = "";
-  if (retryBtn) retryBtn.hidden = true;
+  const view = getFiveEConnectionViewState();
+  if (bar) bar.hidden = false;
+  if (dot && dot.dataset) dot.dataset.state = view.stateKind;
+  if (textEl) textEl.textContent = view.barText;
+  if (launchBtn) {
+    const showLaunch = view.actionKind === "launch" || view.actionKind === "restart" || view.actionKind === "pending";
+    launchBtn.hidden = !showLaunch;
+    launchBtn.disabled = Boolean(view.actionDisabled || fiveELaunchPending);
+    if (showLaunch) {
+      launchBtn.textContent = view.actionText;
+      if (launchBtn.dataset) {
+        launchBtn.dataset.action = view.actionKind === "restart" ? "restart" : "launch";
+      }
+    }
+  }
+  if (selectExeBtn) {
+    selectExeBtn.hidden = view.actionKind !== "select_exe";
+    selectExeBtn.disabled = Boolean(view.actionDisabled);
+  }
+  if (emptyActionBtn) {
+    const showEmptyAction = !view.connected && view.actionKind !== "none" &&
+      !prepAvailable && !hasNonPrepReplayViews() && !isAnalysisBoardVisible();
+    emptyActionBtn.hidden = !showEmptyAction;
+    if (showEmptyAction) {
+      emptyActionBtn.textContent = view.actionText;
+      emptyActionBtn.disabled = Boolean(view.actionDisabled || fiveELaunchPending);
+      if (emptyActionBtn.dataset) emptyActionBtn.dataset.action = view.actionKind;
+    }
+  }
+}
+
+function syncManualInputRows() {
+  const automaticPlatform = automaticScoutMode();
+  let lastFilledIdx = -1;
+  for (let index = 0; index < 5; index += 1) {
+    const input = $(`#u${index}`);
+    if (input && String(input.value || "").trim()) lastFilledIdx = index;
+  }
+  const visibleCount = Math.min(5, Math.max(2, lastFilledIdx + 2));
+  for (let index = 0; index < 5; index += 1) {
+    const input = $(`#u${index}`);
+    const row = document.querySelector(`[data-player-row="${index}"]`);
+    const clearBtn = document.querySelector(`[data-clear-user="${index}"]`);
+    const hasVal = Boolean(input && String(input.value || "").trim());
+    if (row) {
+      row.hidden = automaticPlatform ? false : index >= visibleCount;
+    }
+    if (clearBtn) {
+      clearBtn.hidden = automaticPlatform || analysisBusy || !hasVal;
+      clearBtn.disabled = analysisBusy;
+    }
+  }
 }
 
 function updatePlatformControls() {
@@ -588,18 +721,35 @@ function updatePlatformControls() {
   const automaticPlatform = automaticScoutMode();
   const automaticFiveE = localFiveE && automaticPlatform;
 
+  for (const button of document.querySelectorAll("[data-app-mode]")) {
+    const active = button.dataset.appMode === appMode;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+  }
   for (const button of document.querySelectorAll("[data-platform]")) {
+    const isLocalDemoBtn = button.dataset.platform === "localdemos";
+    if (isLocalDemoBtn) {
+      button.hidden = appMode !== "review";
+    }
     const active = button.dataset.platform === activePlatform;
     button.classList.toggle("active", active);
     button.setAttribute("aria-pressed", String(active));
   }
   for (const section of document.querySelectorAll("[data-five-e-only]")) {
-    section.hidden = perfectWorld || localDemos;
+    if (localAnalysisEnabled() && section.id === "analysis-mode-field") {
+      section.hidden = true;
+    } else {
+      section.hidden = perfectWorld || localDemos;
+    }
   }
-  const scoutPicker = $(".scout-mode-picker");
-  if (scoutPicker) scoutPicker.hidden = localDemos;
-  const localDemoControls = $("#local-demo-controls");
-  if (localDemoControls) localDemoControls.hidden = !localDemos;
+  if (localAnalysisEnabled()) {
+    const modeField = $("#analysis-mode-field");
+    if (modeField) modeField.hidden = true;
+    for (const button of document.querySelectorAll("[data-analysis-mode]")) {
+      button.hidden = true;
+    }
+  }
+
   const depthField = $("#depth-field");
   if (depthField) depthField.hidden = localDemos;
 
@@ -609,15 +759,15 @@ function updatePlatformControls() {
     button.setAttribute("aria-pressed", String(active));
   }
 
-  // Progressive disclosure: hide manual form in auto mode unless map is needed.
+  // Hide manual form in match mode and localdemos mode.
   const manualSection = $("#manual-form-section");
   const mapField = $("#map-field");
   const playerList = $("#platform-player-list");
   if (manualSection) {
-    manualSection.hidden = localDemos || (automaticPlatform && !(automaticFiveE && fiveENeedsMap));
+    manualSection.hidden = localDemos || automaticPlatform;
   }
   if (mapField) {
-    mapField.hidden = localDemos || (automaticPlatform && !(automaticFiveE && fiveENeedsMap));
+    mapField.hidden = localDemos || automaticPlatform;
   }
   if (playerList) {
     playerList.hidden = localDemos || automaticPlatform;
@@ -637,12 +787,26 @@ function updatePlatformControls() {
   const settingsPwaDirRow = $("#settings-pwa-dir-row");
   if (settingsPwaDirRow) settingsPwaDirRow.hidden = !(perfectWorld && localAnalysisEnabled());
 
+  const autoRow = $("#auto-analyze-row");
+  const autoCheckbox = $("#auto-analyze");
+  if (autoRow) autoRow.hidden = !(localAnalysisEnabled() && automaticPlatform && !localDemos);
+  if (autoCheckbox) {
+    autoCheckbox.checked = perfectWorld ? pwaAutoAnalyze : fiveEAutoAnalyze;
+    autoCheckbox.disabled = analysisBusy;
+  }
   const pwaAutoRow = $("#pwa-auto-analyze-row");
   const pwaAutoCheckbox = $("#pwa-auto-analyze");
   if (pwaAutoRow) pwaAutoRow.hidden = !(perfectWorld && automaticPlatform);
   if (pwaAutoCheckbox) {
     pwaAutoCheckbox.checked = pwaAutoAnalyze;
     pwaAutoCheckbox.disabled = analysisBusy;
+  }
+  const fiveEAutoRow = $("#fivee-auto-analyze-row");
+  const fiveEAutoCheckbox = $("#fivee-auto-analyze");
+  if (fiveEAutoRow) fiveEAutoRow.hidden = !automaticFiveE;
+  if (fiveEAutoCheckbox) {
+    fiveEAutoCheckbox.checked = fiveEAutoAnalyze;
+    fiveEAutoCheckbox.disabled = analysisBusy;
   }
 
   const pwaVerifyRow = $("#pwa-verify-only-row");
@@ -661,68 +825,48 @@ function updatePlatformControls() {
     renderPwaAuthBox();
   }
 
-  const fiveEComponent = $("#fivee-component");
-  const fiveEComponentStatus = $("#fivee-component-status");
-  const fiveEExecutableButton = $("#fivee-select-executable");
-  if (fiveEComponent) {
-    fiveEComponent.hidden = !automaticFiveE || !fiveENeedsExecutable;
-  }
-  if (fiveEComponentStatus) {
-    fiveEComponentStatus.textContent = fiveEExecutableMessage;
-  }
-  if (fiveEExecutableButton) fiveEExecutableButton.disabled = analysisBusy;
   const settingsFiveERow = $("#settings-fivee-exe-row");
   if (settingsFiveERow) settingsFiveERow.hidden = !(localFiveE);
   const settingsClientsGroup = $("#settings-clients-group");
   if (settingsClientsGroup) settingsClientsGroup.hidden = localDemos;
 
-  const fiveEAutoRow = $("#fivee-auto-analyze-row");
-  const fiveEAutoCheckbox = $("#fivee-auto-analyze");
-  if (fiveEAutoRow) fiveEAutoRow.hidden = !automaticFiveE;
-  if (fiveEAutoCheckbox) {
-    fiveEAutoCheckbox.checked = fiveEAutoAnalyze;
-    fiveEAutoCheckbox.disabled = analysisBusy;
-  }
-
-  if (localDemos) {
-    renderFiveETeamOptions([]);
-  }
-
   const mapSelect = $("#map");
   if (mapSelect) {
-    mapSelect.disabled = availableMapNames.length === 0 ||
-      (automaticPlatform && (perfectWorld || !fiveENeedsMap));
+    mapSelect.disabled = availableMapNames.length === 0 || automaticPlatform;
   }
 
   const playerLabel = $("#player-input-label");
-  if (playerLabel) playerLabel.textContent = "对手";
+  if (playerLabel) playerLabel.textContent = "用户";
   for (let index = 0; index < 5; index += 1) {
     const input = $(`#u${index}`);
     if (!input) continue;
     input.readOnly = automaticPlatform;
     input.setAttribute("aria-readonly", String(automaticPlatform));
-    input.setAttribute("aria-label", `对手 ${index + 1}`);
+    input.setAttribute("aria-label", `用户 ${index + 1}`);
     input.placeholder = automaticPlatform
       ? "等待识别"
-      : (index === 0 ? "输入用户名（可一次粘贴多行）" : `对手 ${index + 1}`);
+      : (index === 0 ? "输入用户名（可一次粘贴多行）" : `用户 ${index + 1}`);
   }
+  syncManualInputRows();
+
   const emptyTitle = $("#empty-title");
-  if (emptyTitle && localDemos) {
-    emptyTitle.textContent = "本地 Demo 分析";
-  }
   const emptyHint = $("#empty-hint");
-  if (emptyHint) {
-    emptyHint.textContent = localDemos
-      ? "拖入 .dem 文件到左侧或此处，即可选择玩家分析回放"
-      : (automaticPlatform
-        ? "进入匹配后将自动识别双方名单"
-        : "选择地图并输入对手用户名即可开始分析");
-  }
   if (localDemos) {
+    if (emptyTitle) emptyTitle.textContent = "本地 Demo 分析";
+    if (emptyHint) emptyHint.textContent = "拖入或选择本地 .dem 文件，即可选择玩家分析回放";
     renderAutoTargetsPreview([]);
+  } else if (automaticFiveE) {
+    const view = getFiveEConnectionViewState();
+    if (emptyTitle) emptyTitle.textContent = view.emptyTitle;
+    if (emptyHint) emptyHint.textContent = view.emptyHint;
+  } else if (automaticPlatform) {
+    if (emptyHint) emptyHint.textContent = "进入匹配后将自动识别双方名单";
+  } else {
+    if (emptyTitle) emptyTitle.textContent = "复盘分析";
+    if (emptyHint) emptyHint.textContent = "选择地图并输入用户名即可开始分析";
   }
 
-  updateConnectionGuide();
+  updateFiveEClientBar();
   updateSettingsSummary();
   renderLocalDemoState();
 }
@@ -731,20 +875,23 @@ function shortPlatformStatus(status) {
   const phase = String(status && status.phase || "");
   const message = String(status && status.message || "");
   if (status && status.platform === "fivee") {
+    const code = String(status.connection_code || "");
     if (phase === "connecting" && message) {
       return friendlyStatusMessage(message);
     }
-    if (phase === "manual") {
-      if (status.needs_executable) return "等待选择 5E 客户端";
-      const code = String(status.connection_code || "");
-      const manualLabels = {
-        client_running_without_cdp: "等待退出已运行的 5E",
-        launch_cancelled: "未确认 5E 启动权限",
+    if (phase === "standby" || phase === "manual") {
+      if (status.needs_executable || code === "executable_not_found") return "未找到 5E 客户端";
+      if (code === "invalid_signature") return "5E 客户端签名异常";
+      const standbyLabels = {
+        client_not_running: "5E 未启动",
+        client_running_without_cdp: "5E 未开启监听",
+        existing_client_without_cdp: "5E 未开启监听",
+        launch_cancelled: "已取消启动 5E",
         launch_timeout: "5E 启动超时",
         launch_failed: "5E 启动失败",
-        relaunch_failed: "5E 自动重启未成功"
+        relaunch_failed: "5E 重启未成功"
       };
-      return manualLabels[code] || "5E 自动连接未就绪";
+      return standbyLabels[code] || "5E 未连接";
     }
     const capture = status.capture && typeof status.capture === "object"
       ? status.capture : null;
@@ -762,17 +909,18 @@ function shortPlatformStatus(status) {
     }
   }
   const labels = {
+    standby: "等待操作",
     connecting: "正在连接客户端…",
     waiting: "等待进入对局",
     awaiting_teams: "已识别 10 人，等待分队…",
     detected: "已发现对局，正在读取名单…",
-    awaiting_team_selection: "请选择你所在的队伍",
+    awaiting_team_selection: "请在赛前情报中选择你的队伍",
     awaiting_confirmation: "已识别对手，点击开始分析",
     queued: "正在分析…",
     analyzing: "正在分析…",
     cancelling: "正在取消…",
     ready: "分析完成",
-    manual: "输入对手用户名"
+    manual: "输入用户名"
   };
   return labels[phase] || friendlyStatusMessage(message);
 }
@@ -825,6 +973,7 @@ function restoreManualTargets(platform = activePlatform) {
     const input = $(`#u${index}`);
     if (input) input.value = names[index] || "";
   }
+  syncManualInputRows();
 }
 
 function clearManualTargets() {
@@ -833,6 +982,7 @@ function clearManualTargets() {
     if (input) input.value = "";
   }
   manualUsernames[activePlatform] = ["", "", "", "", ""];
+  syncManualInputRows();
 }
 
 function handleManualPaste(event, startIndex = 0) {
@@ -853,6 +1003,7 @@ function handleManualPaste(event, startIndex = 0) {
     if (input && !input.readOnly) input.value = names[offset];
   }
   rememberManualTargets();
+  syncManualInputRows();
   return true;
 }
 
@@ -1004,7 +1155,7 @@ async function configurePerfectWorld(options = {}) {
     window_start_s: win.ok ? win.start : windowStartS,
     window_end_s: win.ok ? win.end : windowEndS
   };
-  const autoCheckbox = $("#pwa-auto-analyze");
+  const autoCheckbox = $("#auto-analyze") || $("#pwa-auto-analyze");
   if (autoCheckbox && (pwaAutoAnalyzeSynced || options.includeAutoAnalyze)) {
     body.auto_analyze = Boolean(autoCheckbox.checked);
   }
@@ -1089,22 +1240,9 @@ async function selectFiveEExecutable() {
 }
 
 function renderFiveETeamOptions(options) {
-  const container = $("#fivee-team-choice");
-  if (!container) return;
-  container.replaceChildren();
-  const teams = Array.isArray(options) ? options : [];
-  for (const team of teams) {
-    if (!team || (team.id !== "t1" && team.id !== "t2")) continue;
-    const names = Array.isArray(team.players)
-      ? team.players.map(player => String(player && player.username || "未知玩家"))
-      : [];
-    const button = document.createElement("button");
-    button.type = "button";
-    button.textContent = `这是我的队伍：${names.join(" / ")}`;
-    button.addEventListener("click", () => { void selectFiveETeam(team.id); });
-    container.appendChild(button);
-  }
-  container.hidden = container.childElementCount === 0;
+  fiveETeamOptions = Array.isArray(options)
+    ? options.filter(team => team && (team.id === "t1" || team.id === "t2"))
+    : [];
 }
 
 async function selectFiveETeam(team) {
@@ -1131,12 +1269,12 @@ async function configureFiveE(options = {}) {
   const win = readConfiguredWindow();
   const body = {
     max_demos: maxDemos,
-    mode: analysisMode,
+    mode: localAnalysisEnabled() ? "fast" : analysisMode,
     window_start_s: win.ok ? win.start : windowStartS,
     window_end_s: win.ok ? win.end : windowEndS,
     retry_launch: Boolean(options.retryLaunch)
   };
-  const autoCheckbox = $("#fivee-auto-analyze");
+  const autoCheckbox = $("#auto-analyze") || $("#fivee-auto-analyze");
   if (autoCheckbox && (fiveEAutoAnalyzeSynced || options.includeAutoAnalyze)) {
     body.auto_analyze = Boolean(autoCheckbox.checked);
   }
@@ -1156,25 +1294,44 @@ async function configureFiveE(options = {}) {
   }
 }
 
-async function retryFiveELaunch() {
-  if (analysisBusy || activePlatform !== "5e" || !automaticScoutMode()) return;
-  const button = $("#connection-guide-retry");
-  if (button) button.disabled = true;
+async function launchFiveEClient(action = "launch") {
+  const normalized = action === "restart" ? "restart" : "launch";
+  if (analysisBusy || fiveELaunchPending || activePlatform !== "5e" || !automaticScoutMode()) {
+    return;
+  }
+  fiveELaunchPending = true;
   fiveEManualFallback = false;
   fiveENeedsExecutable = false;
-  fiveEConnectionCode = "retrying_launch";
+  fiveEPhase = "connecting";
+  fiveEConnectionCode = normalized === "restart" ? "restarting" : "launching";
   updatePlatformControls();
-  setStatus("正在尝试启动 5E…");
+  setStatus(normalized === "restart" ? "正在重启 5E…" : "正在启动 5E…");
   try {
-    await configureFiveE({ retryLaunch: true });
+    const response = await fetch("/api/5e/client/launch", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CS-Scout-Request": "1"
+      },
+      body: JSON.stringify({ action: normalized })
+    });
+    const body = await response.json().catch(() => ({}));
+    if (body && body.code) fiveEConnectionCode = String(body.code);
+    if (body && body.needs_executable) fiveENeedsExecutable = true;
+    if (body && body.message) setStatus(body.message);
+    else if (!response.ok) setStatus(normalized === "restart" ? "重启 5E 失败" : "启动 5E 失败");
   } catch (error) {
-    fiveEManualFallback = true;
-    updatePlatformControls();
-    setStatus(`重试启动失败：${error.message}`);
+    fiveEConnectionCode = normalized === "restart" ? "relaunch_failed" : "launch_failed";
+    setStatus(`${normalized === "restart" ? "重启" : "启动"} 5E 失败：${error.message}`);
   } finally {
-    if (button) button.disabled = analysisBusy;
+    fiveELaunchPending = false;
+    updatePlatformControls();
     await poll(pollEpoch);
   }
+}
+
+async function retryFiveELaunch() {
+  return launchFiveEClient("launch");
 }
 
 async function chooseAnalysisMode(mode) {
@@ -1200,11 +1357,11 @@ async function chooseAnalysisMode(mode) {
   }
 }
 
-async function setScoutMode(mode, { preserveTargets = false } = {}) {
+async function setAppMode(mode, { preserveTargets = false } = {}) {
   if (analysisBusy || !localAnalysisEnabled()) return;
-  if (mode !== "auto" && mode !== "manual") return;
-  if (currentScoutMode() === mode) return;
-  if (currentScoutMode() === "manual") rememberManualTargets();
+  if (mode !== "match" && mode !== "review") return;
+  if (appMode === mode && !(mode === "match" && activePlatform === "localdemos")) return;
+  if (appMode === "review" && activePlatform !== "localdemos") rememberManualTargets();
 
   const carriedNames = preserveTargets
     ? Array.from({ length: 5 }, (_item, idx) => {
@@ -1213,22 +1370,35 @@ async function setScoutMode(mode, { preserveTargets = false } = {}) {
       }).filter(Boolean)
     : [];
 
-  scoutModeByPlatform[activePlatform] = mode;
+  appMode = mode;
+  if (appMode === "match" && activePlatform === "localdemos") {
+    activePlatform = "5e";
+  }
+  const mappedScout = appMode === "review" ? "manual" : "auto";
+  scoutModeByPlatform["5e"] = mappedScout;
+  scoutModeByPlatform.perfectworld = mappedScout;
   savePrefs();
+
   pwaCanAnalyze = false;
   fiveECanAnalyze = false;
   fiveENeedsMap = false;
   fiveEManualFallback = false;
   fiveEConnectionCode = "";
+  fiveEPhase = "standby";
+  fiveECdpListening = false;
+  fiveEClientRunning = false;
   renderFiveETeamOptions([]);
-  if (mode === "manual") {
-    if (carriedNames.length) {
-      manualUsernames[activePlatform] = Array.from(
-        { length: 5 },
-        (_item, idx) => carriedNames[idx] || ""
-      );
+  if (appMode === "review") {
+    if (activePlatform !== "localdemos") {
+      if (carriedNames.length) {
+        manualUsernames[activePlatform] = Array.from(
+          { length: 5 },
+          (_item, idx) => carriedNames[idx] || ""
+        );
+      }
+      restoreManualTargets();
     }
-    restoreManualTargets();
+    applyPrepPanel(null);
   } else {
     showAutomaticTargets([]);
   }
@@ -1237,25 +1407,32 @@ async function setScoutMode(mode, { preserveTargets = false } = {}) {
   const epoch = pollEpoch;
   clearPollTimer();
   lastKnownAnalysisRunning = false;
+  incrementalRetryActive = false;
   resetResults();
   updatePlatformControls();
   setAnalysisBusy(false);
 
-  if (mode === "manual") {
-    setStatus("请输入对手用户名");
+  if (appMode === "review") {
+    setStatus(activePlatform === "localdemos"
+      ? (localDemoSessionId ? "已加载本地 Demo，勾选玩家后点击开始分析" : "拖入或选择本地 .dem 文件")
+      : "请输入用户名");
   } else {
     setStatus("正在连接客户端…");
     try {
       if (activePlatform === "perfectworld") await configurePerfectWorld();
-      else await configureFiveE({ retryLaunch: true });
+      else await configureFiveE();
     } catch (_error) {
       if (epoch !== pollEpoch) return;
-      if (activePlatform === "5e") fiveEManualFallback = true;
-      setStatus("自动连接失败，可切换手动模式");
+      setStatus("自动连接失败，可切换复盘模式");
     }
   }
   updatePlatformControls();
   if (epoch === pollEpoch) await poll(epoch);
+}
+
+async function setScoutMode(mode, options = {}) {
+  if (mode !== "auto" && mode !== "manual") return;
+  return setAppMode(mode === "manual" ? "review" : "match", options);
 }
 
 function formatLocalDemoSize(bytes) {
@@ -1389,7 +1566,43 @@ function toggleLocalDemoPlayer(steamid, checked) {
   if (!key) return;
   if (checked) localDemoSelected.add(key);
   else localDemoSelected.delete(key);
+  renderLocalDemoSummaryOnly();
   updateRunButton();
+}
+
+function renderLocalDemoSummaryOnly() {
+  const summaryBox = $("#local-demo-sidebar-summary");
+  const summaryText = $("#local-demo-summary-text");
+  const manageBtn = $("#local-demo-sidebar-manage");
+  const isLocalDemos = activePlatform === "localdemos" && localAnalysisEnabled();
+  if (summaryBox) summaryBox.hidden = !isLocalDemos;
+  if (!isLocalDemos) return;
+  const hasSession = Boolean(localDemoSessionId) || localDemoFiles.length > 0;
+  if (summaryText) {
+    if (hasSession) {
+      const mapLabel = formatLocalDemoMapLabel(localDemoMap) || "本地 Demo";
+      summaryText.textContent = `${mapLabel} · ${localDemoFiles.length} 个 Demo · 已选 ${localDemoSelected.size} 人`;
+    } else {
+      summaryText.textContent = "未选择 Demo";
+    }
+  }
+  if (manageBtn) {
+    const canToggle = hasNonPrepReplayViews() || isAnalysisBoardVisible();
+    manageBtn.hidden = !canToggle;
+    manageBtn.textContent = localDemoManageView ? "返回回放" : "管理文件";
+  }
+}
+
+function renderLocalDemoProgress() {
+  const wrap = $("#local-demo-progress");
+  const fill = $("#local-demo-progress-fill");
+  if (wrap) wrap.hidden = !localDemoInspecting;
+  if (fill) {
+    const pct = typeof localDemoUploadPercent === "number"
+      ? Math.max(0, Math.min(100, localDemoUploadPercent))
+      : 30;
+    fill.style.width = `${pct}%`;
+  }
 }
 
 function renderLocalDemoState() {
@@ -1398,6 +1611,16 @@ function renderLocalDemoState() {
     statusEl.textContent = localDemoStatusText;
     statusEl.hidden = !localDemoStatusText;
     if (statusEl.dataset) statusEl.dataset.state = localDemoStatusKind;
+  }
+  renderLocalDemoProgress();
+
+  const workspace = $("#local-demo-workspace");
+  const showWorkspace = activePlatform === "localdemos" &&
+    (localDemoManageView || (!hasNonPrepReplayViews() && !isAnalysisBoardVisible()));
+  if (workspace) workspace.hidden = !showWorkspace;
+  if (showWorkspace) {
+    const empty = $("#empty-state");
+    if (empty) empty.hidden = true;
   }
 
   const hasSession = Boolean(localDemoSessionId) || localDemoFiles.length > 0;
@@ -1483,6 +1706,7 @@ function renderLocalDemoState() {
   }
 
   for (const selector of [
+    "#local-demo-pick-btn",
     "#local-demo-clear",
     "#local-demo-select-all",
     "#local-demo-select-common",
@@ -1494,12 +1718,14 @@ function renderLocalDemoState() {
     if (el) el.disabled = locked;
   }
 
+  renderLocalDemoSummaryOnly();
   updateRunButton();
 }
 
 function applyLocalDemoInspectResponse(data) {
   const payload = data && typeof data === "object" ? data : {};
   localDemoSessionId = String(payload.session_id || "");
+  localDemoManageView = true;
   const rawMaps = Array.isArray(payload.maps) && payload.maps.length > 0
     ? payload.maps
     : (payload.map || (Array.isArray(payload.files) && payload.files.length > 0)
@@ -1553,15 +1779,112 @@ async function clearLocalDemoSession() {
   localDemoFiles = [];
   localDemoPlayers = [];
   localDemoSelected = new Set();
+  localDemoManageView = false;
   const fileInput = $("#local-demo-files");
   if (fileInput) fileInput.value = "";
   setLocalDemoStatus("", "info");
-  renderLocalDemoState();
   resetResults();
+  renderLocalDemoState();
   if (activePlatform === "localdemos") {
     setStatus("拖入或选择本地 .dem 文件");
   }
   await deleteLocalDemoSession(previousId);
+}
+
+function uploadLocalDemoInspect(formData, onProgress) {
+  if (typeof XMLHttpRequest === "undefined") {
+    return requestJSON("/api/local-demos/inspect", {
+      method: "POST",
+      headers: { "X-CS-Scout-Request": "1" },
+      body: formData
+    });
+  }
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/local-demos/inspect");
+    xhr.setRequestHeader("X-CS-Scout-Request", "1");
+    if (xhr.upload) {
+      xhr.upload.onprogress = event => {
+        if (event && event.lengthComputable && event.total > 0 && typeof onProgress === "function") {
+          onProgress(Math.min(100, Math.round((event.loaded / event.total) * 100)));
+        }
+      };
+      xhr.upload.onload = () => {
+        if (typeof onProgress === "function") onProgress(100);
+      };
+    }
+    xhr.onload = () => {
+      let body;
+      try {
+        body = JSON.parse(xhr.responseText || "{}");
+      } catch (_error) {
+        reject(new Error(`${xhr.status || "网络"} 响应不是有效 JSON`));
+        return;
+      }
+      if (xhr.status < 200 || xhr.status >= 300) {
+        const err = new Error(body.error || `请求失败 (${xhr.status})`);
+        err.status = xhr.status;
+        reject(err);
+        return;
+      }
+      resolve(body);
+    };
+    xhr.onerror = () => {
+      reject(new Error("上传 Demo 失败，请重试"));
+    };
+    xhr.send(formData);
+  });
+}
+
+async function pickLocalDemoFiles() {
+  if (analysisBusy || localDemoInspecting) return;
+  const previousSessionId = localDemoSessionId;
+  localDemoInspecting = true;
+  localDemoUploadPercent = null;
+  setLocalDemoStatus("正在打开文件选择窗口…", "info");
+  renderLocalDemoState();
+  try {
+    const response = await fetch("/api/local-demos/pick", {
+      method: "POST",
+      headers: { "X-CS-Scout-Request": "1" }
+    });
+    if (response.status === 404 || response.status === 405 || response.status === 501) {
+      localDemoInspecting = false;
+      setLocalDemoStatus("", "info");
+      renderLocalDemoState();
+      const input = $("#local-demo-files");
+      if (input && typeof input.click === "function") input.click();
+      return;
+    }
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const err = new Error(body.error || `选择失败 (${response.status})`);
+      err.status = response.status;
+      throw err;
+    }
+    if (body && body.cancelled) {
+      setLocalDemoStatus(
+        localDemoFiles.length > 0 ? localDemoStatusText : "",
+        "info"
+      );
+      if (localDemoFiles.length > 0 && localDemoMaps.length > 0) {
+        selectLocalDemoMap(localDemoMap, { resetSelection: false });
+      }
+      return;
+    }
+    if (previousSessionId && previousSessionId !== body.session_id) {
+      void deleteLocalDemoSession(previousSessionId);
+    }
+    applyLocalDemoInspectResponse(body);
+    setStatus("已识别本地 Demo，勾选玩家后点击开始分析");
+  } catch (error) {
+    setLocalDemoStatus(error.message || "读取 Demo 失败", "error");
+    setStatus(`读取失败：${error.message}`);
+  } finally {
+    localDemoInspecting = false;
+    localDemoUploadPercent = null;
+    renderLocalDemoState();
+  }
 }
 
 async function handleLocalDemoFiles(fileList) {
@@ -1578,13 +1901,18 @@ async function handleLocalDemoFiles(fileList) {
     formData.append("files", file, file.name);
   }
   localDemoInspecting = true;
-  setLocalDemoStatus(`正在上传并读取 ${demFiles.length} 个 Demo…`, "info");
+  localDemoUploadPercent = 0;
+  setLocalDemoStatus(`正在上传 ${demFiles.length} 个 Demo…`, "info");
   renderLocalDemoState();
   try {
-    const inspected = await requestJSON("/api/local-demos/inspect", {
-      method: "POST",
-      headers: { "X-CS-Scout-Request": "1" },
-      body: formData
+    const inspected = await uploadLocalDemoInspect(formData, pct => {
+      localDemoUploadPercent = pct;
+      if (pct < 100) {
+        setLocalDemoStatus(`正在上传 ${pct}%…`, "info");
+      } else {
+        setLocalDemoStatus("正在读取地图与玩家…", "info");
+      }
+      renderLocalDemoProgress();
     });
     if (previousSessionId && previousSessionId !== inspected.session_id) {
       void deleteLocalDemoSession(previousSessionId);
@@ -1596,6 +1924,7 @@ async function handleLocalDemoFiles(fileList) {
     setStatus(`读取失败：${error.message}`);
   } finally {
     localDemoInspecting = false;
+    localDemoUploadPercent = null;
     const fileInput = $("#local-demo-files");
     if (fileInput) fileInput.value = "";
     renderLocalDemoState();
@@ -1615,6 +1944,9 @@ async function runLocalDemoAnalysis() {
   }
   setWindowError("");
   setAnalysisBusy(true);
+  const selectedNames = localDemoPlayers
+    .filter(p => p && p.steamid && localDemoSelected.has(String(p.steamid)))
+    .map(p => String(p.username || p.steamid));
   try {
     lastRunContext = {
       platform: "localdemos",
@@ -1636,18 +1968,24 @@ async function runLocalDemoAnalysis() {
         window_end_s: win.end
       })
     });
+    localDemoManageView = false;
     lastKnownAnalysisRunning = true;
+    incrementalRetryActive = false;
     pollEpoch += 1;
     clearPollTimer();
     resetResults();
+    activateAnalysisBoard(selectedNames, localDemoMap);
     setStatus("本地 Demo 分析已启动…");
     await poll(pollEpoch);
   } catch (error) {
     if (error.status === 409) {
+      localDemoManageView = false;
       lastKnownAnalysisRunning = true;
+      incrementalRetryActive = false;
       pollEpoch += 1;
       clearPollTimer();
       resetResults();
+      activateAnalysisBoard(selectedNames, localDemoMap);
       setStatus("已有分析正在运行，正在恢复进度…");
       await poll(pollEpoch);
       return;
@@ -1665,6 +2003,9 @@ async function setPlatform(platform) {
   if (platform === activePlatform) return;
   if (activePlatform !== "localdemos" && currentScoutMode() === "manual") rememberManualTargets();
   activePlatform = platform;
+  if (platform === "localdemos" && appMode !== "review") {
+    appMode = "review";
+  }
   savePrefs();
   pwaCanAnalyze = false;
   if (platform === "perfectworld") {
@@ -1675,6 +2016,9 @@ async function setPlatform(platform) {
   fiveENeedsMap = false;
   fiveEManualFallback = false;
   fiveEConnectionCode = "";
+  fiveEPhase = "standby";
+  fiveECdpListening = false;
+  fiveEClientRunning = false;
   renderFiveETeamOptions([]);
   if (platform !== "localdemos") {
     if (automaticScoutMode()) showAutomaticTargets([]);
@@ -1684,6 +2028,8 @@ async function setPlatform(platform) {
   const epoch = pollEpoch;
   clearPollTimer();
   lastKnownAnalysisRunning = false;
+  incrementalRetryActive = false;
+  localDemoManageView = false;
   applyPrepPanel(null);
   resetResults();
   updatePlatformControls();
@@ -1691,7 +2037,7 @@ async function setPlatform(platform) {
   if (platform === "localdemos") {
     setStatus(localDemoSessionId ? "已加载本地 Demo，勾选玩家后点击开始分析" : "拖入或选择本地 .dem 文件");
   } else if (!automaticScoutMode()) {
-    setStatus("请输入对手用户名");
+    setStatus("请输入用户名");
   } else if (platform === "perfectworld") {
     setStatus("正在连接客户端…");
     try {
@@ -1701,14 +2047,12 @@ async function setPlatform(platform) {
       setStatus(`连接失败：${error.message}`);
     }
   } else if (localAnalysisEnabled()) {
-    setStatus("正在连接客户端…");
+    setStatus("正在检测 5E 客户端…");
     try {
-      await configureFiveE({ retryLaunch: true });
+      await configureFiveE();
     } catch (_error) {
       if (epoch !== pollEpoch) return;
-      fiveEManualFallback = true;
-      updatePlatformControls();
-      setStatus("自动连接失败，可切换手动模式");
+      setStatus("5E 检测失败，可切换复盘模式");
     }
   }
   if (epoch === pollEpoch) await poll(epoch);
@@ -1738,6 +2082,7 @@ async function runPerfectWorldAnalysis() {
       body: JSON.stringify(payload)
     });
     lastKnownAnalysisRunning = true;
+    incrementalRetryActive = false;
     pollEpoch += 1;
     clearPollTimer();
     resetResults();
@@ -1752,7 +2097,7 @@ async function runPerfectWorldAnalysis() {
   }
 }
 
-async function runFiveEAutomaticAnalysis() {
+async function runFiveEAutomaticAnalysis(mapOverride = "") {
   const win = readConfiguredWindow();
   if (!win.ok) {
     setWindowError(win.error);
@@ -1766,8 +2111,9 @@ async function runFiveEAutomaticAnalysis() {
   try {
     await configureFiveE();
     const mapSelect = $("#map");
+    const chosenMap = String(mapOverride || fiveEMapFromServer || (mapSelect ? mapSelect.value : "") || "");
     const body = {
-      map: mapSelect ? mapSelect.value : "",
+      map: chosenMap,
       window_start_s: win.start,
       window_end_s: win.end
     };
@@ -1778,6 +2124,7 @@ async function runFiveEAutomaticAnalysis() {
       body: JSON.stringify(body)
     });
     lastKnownAnalysisRunning = true;
+    incrementalRetryActive = false;
     pollEpoch += 1;
     clearPollTimer();
     resetResults();
@@ -2046,12 +2393,16 @@ function wireControls() {
   const t = $("#side-t");
   const speedButtons = document.querySelectorAll("[data-playback-speed]");
   const modeButtons = document.querySelectorAll("[data-analysis-mode]");
+  const appModeButtons = document.querySelectorAll("[data-app-mode]");
   const platformButtons = document.querySelectorAll("[data-platform]");
   const scoutModeButtons = document.querySelectorAll("[data-scout-mode]");
   const windowPresetButtons = document.querySelectorAll("[data-window-preset]");
   const windowStartInput = $("#window-start");
   const windowEndInput = $("#window-end");
+  const localDemoWorkspace = $("#local-demo-workspace");
   const localDemoDropzone = $("#local-demo-dropzone");
+  const localDemoPickBtn = $("#local-demo-pick-btn");
+  const localDemoSidebarManage = $("#local-demo-sidebar-manage");
   const localDemoFilesInput = $("#local-demo-files");
   const localDemoMapSelect = $("#local-demo-map-select");
   const localDemoClearBtn = $("#local-demo-clear");
@@ -2061,13 +2412,13 @@ function wireControls() {
   const emptyStateEl = $("#empty-state");
   const pwaDirectoryButton = $("#pwa-select-directory");
   const settingsPwaDirBtn = $("#settings-pwa-dir-btn");
+  const fiveELaunchBtn = $("#fivee-launch-btn");
   const fiveEExecutableButton = $("#fivee-select-executable");
   const settingsFiveEExeBtn = $("#settings-fivee-exe-btn");
+  const emptyFiveEActionBtn = $("#empty-fivee-action");
   const prepMapStart = $("#prep-map-start");
   const grenadeFilterBtn = $("#grenade-filter");
   const manualClearBtn = $("#manual-clear");
-  const connectionRetryBtn = $("#connection-guide-retry");
-  const connectionManualBtn = $("#connection-guide-manual");
   const progressToggle = $("#progress-toggle");
   const retryFailedBtn = $("#retry-failed");
   const prepCopyBtn = $("#prep-copy-report");
@@ -2077,22 +2428,13 @@ function wireControls() {
   const checkUpdateBtn = $("#check-update-btn");
   const shutdownBtn = $("#shutdown-server-btn");
 
+  if (localAnalysisEnabled()) {
+    analysisMode = "fast";
+  }
+
   if (prepMapStart && prepMapStart.dataset.prepStartBound !== "1") {
     prepMapStart.dataset.prepStartBound = "1";
     prepMapStart.addEventListener("click", () => { void handlePrepMapStart(); });
-  }
-  const prepMapPicker = $("#prep-map-picker");
-  if (prepMapPicker && prepMapPicker.dataset.prepMapDelegate !== "1") {
-    prepMapPicker.dataset.prepMapDelegate = "1";
-    prepMapPicker.addEventListener("click", event => {
-      const target = event.target;
-      const button = target && typeof target.closest === "function"
-        ? target.closest("[data-prep-map]")
-        : null;
-      if (button && button.dataset && button.dataset.prepMap) {
-        void applyPrepMap(button.dataset.prepMap);
-      }
-    });
   }
   if (playPause) {
     playPause.addEventListener("click", () => {
@@ -2126,6 +2468,9 @@ function wireControls() {
   }
   for (const button of modeButtons) {
     button.addEventListener("click", () => { void chooseAnalysisMode(button.dataset.analysisMode); });
+  }
+  for (const button of appModeButtons) {
+    button.addEventListener("click", () => { void setAppMode(button.dataset.appMode); });
   }
   for (const button of platformButtons) {
     button.addEventListener("click", () => { void setPlatform(button.dataset.platform); });
@@ -2168,18 +2513,46 @@ function wireControls() {
       if (files && files.length) void handleLocalDemoFiles(files);
     });
   }
+  if (localDemoPickBtn) {
+    localDemoPickBtn.addEventListener("click", event => {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+      void pickLocalDemoFiles();
+    });
+  }
+  if (localDemoSidebarManage) {
+    localDemoSidebarManage.addEventListener("click", () => {
+      if (localDemoManageView) {
+        if (activeViewKey && replayViews.has(activeViewKey)) {
+          activateReplayView(activeViewKey);
+        } else if (replayViews.size > 0) {
+          activateReplayView(replayViews.keys().next().value);
+        } else {
+          localDemoManageView = false;
+          renderLocalDemoState();
+          renderAnalysisBoard();
+        }
+      } else {
+        localDemoManageView = true;
+        const toolbar = $("#view-toolbar");
+        if (toolbar) toolbar.hidden = true;
+        for (const view of replayViews.values()) {
+          if (view && view.panel) view.panel.hidden = true;
+        }
+        const board = $("#analysis-board");
+        if (board) board.hidden = true;
+        updateGlobalControlsVisibility();
+        renderLocalDemoState();
+      }
+    });
+  }
   if (localDemoDropzone) {
     localDemoDropzone.addEventListener("click", () => {
-      if (analysisBusy || localDemoInspecting) return;
-      const input = $("#local-demo-files");
-      if (input && typeof input.click === "function") input.click();
+      void pickLocalDemoFiles();
     });
     localDemoDropzone.addEventListener("keydown", event => {
       if (!event || (event.key !== "Enter" && event.key !== " ")) return;
       if (typeof event.preventDefault === "function") event.preventDefault();
-      if (analysisBusy || localDemoInspecting) return;
-      const input = $("#local-demo-files");
-      if (input && typeof input.click === "function") input.click();
+      void pickLocalDemoFiles();
     });
     localDemoDropzone.addEventListener("dragenter", event => {
       if (event && typeof event.preventDefault === "function") event.preventDefault();
@@ -2198,9 +2571,23 @@ function wireControls() {
     });
     localDemoDropzone.addEventListener("drop", event => {
       if (event && typeof event.preventDefault === "function") event.preventDefault();
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
       if (localDemoDropzone.classList) localDemoDropzone.classList.toggle("dragover", false);
       const files = event && event.dataTransfer ? event.dataTransfer.files : null;
       void handleLocalDemoFiles(files);
+    });
+  }
+  if (localDemoWorkspace) {
+    localDemoWorkspace.addEventListener("dragover", event => {
+      if (activePlatform !== "localdemos") return;
+      if (event && typeof event.preventDefault === "function") event.preventDefault();
+    });
+    localDemoWorkspace.addEventListener("drop", event => {
+      if (activePlatform !== "localdemos") return;
+      if (event && typeof event.preventDefault === "function") event.preventDefault();
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+      const files = event && event.dataTransfer ? event.dataTransfer.files : null;
+      if (files && files.length) void handleLocalDemoFiles(files);
     });
   }
   if (emptyStateEl) {
@@ -2224,6 +2611,7 @@ function wireControls() {
     emptyStateEl.addEventListener("drop", event => {
       if (activePlatform !== "localdemos") return;
       if (event && typeof event.preventDefault === "function") event.preventDefault();
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
       if (emptyStateEl.classList) emptyStateEl.classList.toggle("dragover", false);
       const files = event && event.dataTransfer ? event.dataTransfer.files : null;
       void handleLocalDemoFiles(files);
@@ -2253,6 +2641,21 @@ function wireControls() {
   }
   if (settingsPwaDirBtn) {
     settingsPwaDirBtn.addEventListener("click", () => { void selectPerfectWorldDirectory(); });
+  }
+  const autoCheckbox = $("#auto-analyze");
+  if (autoCheckbox) {
+    autoCheckbox.addEventListener("change", () => {
+      const checked = Boolean(autoCheckbox.checked);
+      if (activePlatform === "perfectworld") {
+        pwaAutoAnalyze = checked;
+        pwaAutoAnalyzeSynced = true;
+        if (automaticScoutMode()) void configurePerfectWorld({ includeAutoAnalyze: true });
+      } else if (activePlatform === "5e") {
+        fiveEAutoAnalyze = checked;
+        fiveEAutoAnalyzeSynced = true;
+        if (automaticScoutMode()) void configureFiveE({ includeAutoAnalyze: true });
+      }
+    });
   }
   const pwaAutoCheckbox = $("#pwa-auto-analyze");
   if (pwaAutoCheckbox) {
@@ -2286,6 +2689,21 @@ function wireControls() {
   if (pwaAuthCancel) {
     pwaAuthCancel.addEventListener("click", () => { void cancelPwaAuthLogin(); });
   }
+  if (fiveELaunchBtn) {
+    fiveELaunchBtn.addEventListener("click", () => {
+      const action = fiveELaunchBtn.dataset && fiveELaunchBtn.dataset.action === "restart"
+        ? "restart"
+        : "launch";
+      void launchFiveEClient(action);
+    });
+  }
+  if (emptyFiveEActionBtn) {
+    emptyFiveEActionBtn.addEventListener("click", () => {
+      const action = emptyFiveEActionBtn.dataset ? emptyFiveEActionBtn.dataset.action : "";
+      if (action === "select_exe") void selectFiveEExecutable();
+      else void launchFiveEClient(action === "restart" ? "restart" : "launch");
+    });
+  }
   if (fiveEExecutableButton) {
     fiveEExecutableButton.addEventListener("click", () => { void selectFiveEExecutable(); });
   }
@@ -2312,20 +2730,12 @@ function wireControls() {
   if (manualClearBtn) {
     manualClearBtn.addEventListener("click", clearManualTargets);
   }
-  if (connectionRetryBtn) {
-    connectionRetryBtn.addEventListener("click", () => {
-      void retryFiveELaunch();
-    });
-  }
-  if (connectionManualBtn) {
-    connectionManualBtn.addEventListener("click", () => {
-      void setScoutMode("manual", { preserveTargets: true });
-    });
-  }
   if (progressToggle) {
     progressToggle.addEventListener("click", () => {
       progressPlayersExpanded = !progressPlayersExpanded;
       progressToggle.setAttribute("aria-expanded", String(progressPlayersExpanded));
+      const chevron = $("#progress-chevron");
+      if (chevron) chevron.textContent = progressPlayersExpanded ? "▾" : "▸";
       renderProgressPlayers();
     });
   }
@@ -2367,13 +2777,31 @@ function wireControls() {
   }
   for (let index = 0; index < 5; index += 1) {
     const input = $(`#u${index}`);
-    if (!input) continue;
-    input.addEventListener("paste", event => { handleManualPaste(event, index); });
-    input.addEventListener("keydown", event => {
-      if (event.key !== "Enter" || input.readOnly) return;
-      if (typeof event.preventDefault === "function") event.preventDefault();
-      void runAnalysis();
-    });
+    if (input) {
+      input.addEventListener("input", () => {
+        rememberManualTargets();
+        syncManualInputRows();
+      });
+      input.addEventListener("paste", event => { handleManualPaste(event, index); });
+      input.addEventListener("keydown", event => {
+        if (event.key !== "Enter" || input.readOnly) return;
+        if (typeof event.preventDefault === "function") event.preventDefault();
+        void runAnalysis();
+      });
+    }
+    const clearBtn = document.querySelector(`[data-clear-user="${index}"]`);
+    if (clearBtn) {
+      clearBtn.addEventListener("click", () => {
+        if (analysisBusy || automaticScoutMode()) return;
+        const target = $(`#u${index}`);
+        if (target) {
+          target.value = "";
+          if (typeof target.focus === "function") target.focus();
+        }
+        rememberManualTargets();
+        syncManualInputRows();
+      });
+    }
   }
 
   setPlaybackSpeed(clock.speed);
@@ -2391,6 +2819,8 @@ function wireControls() {
   document.addEventListener("drop", event => {
     if (activePlatform === "localdemos" && event && typeof event.preventDefault === "function") {
       event.preventDefault();
+      const files = event.dataTransfer ? event.dataTransfer.files : null;
+      if (files && files.length) void handleLocalDemoFiles(files);
     }
   });
 }
@@ -2560,6 +2990,151 @@ function renderProgressPlayers() {
   container.hidden = false;
 }
 
+function isAnalysisBoardVisible() {
+  return Boolean(
+    analysisBoardActive &&
+    players.size === 0 &&
+    !prepAvailable &&
+    !incrementalRetryActive &&
+    !localDemoManageView
+  );
+}
+
+function activateAnalysisBoard(playerNames = [], mapName = "") {
+  if (prepAvailable || players.size > 0 || incrementalRetryActive) return;
+  analysisBoardActive = true;
+  pendingBoardPlayers = Array.isArray(playerNames) ? playerNames.filter(Boolean) : [];
+  pendingBoardMap = String(mapName || "");
+  renderAnalysisBoard({ status: "running", map: pendingBoardMap, progress: [], results: [], failed: [] }, true);
+}
+
+function renderAnalysisBoard(resultStatus = null, running = lastKnownAnalysisRunning) {
+  const board = $("#analysis-board");
+  const titleEl = $("#analysis-board-title");
+  const subEl = $("#analysis-board-sub");
+  const grid = $("#analysis-board-grid");
+  if (!board) return;
+
+  const show = isAnalysisBoardVisible();
+  board.hidden = !show;
+  if (!show) {
+    if (grid) grid.replaceChildren();
+    return;
+  }
+
+  const empty = $("#empty-state");
+  if (empty) empty.hidden = true;
+  const workspace = $("#local-demo-workspace");
+  if (workspace) workspace.hidden = true;
+
+  const value = resultStatus && typeof resultStatus === "object" ? resultStatus : {};
+  const progress = Array.isArray(value.progress) ? value.progress : latestProgressList;
+  const results = Array.isArray(value.results) ? value.results : latestResultsList;
+  const failures = Array.isArray(value.failed) ? value.failed : latestFailedList;
+
+  const mapKey = String(value.map || pendingBoardMap || lastRunContext.map || "");
+  const mapLabel = mapKey
+    ? (typeof formatPrepMapName === "function" ? (formatPrepMapName(mapKey) || mapKey) : mapKey)
+    : "对局分析";
+  if (titleEl) {
+    titleEl.textContent = running
+      ? `${mapLabel} · 正在分析`
+      : (failures.length > 0 ? `${mapLabel} · 分析未完成` : mapLabel);
+  }
+
+  const resultMap = new Map();
+  for (const r of results) {
+    if (r && r.username) resultMap.set(String(r.username), r);
+  }
+  const failedMap = new Map();
+  for (const f of failures) {
+    if (f && f.username) failedMap.set(String(f.username), String(f.reason || "分析失败"));
+  }
+  const progressMap = new Map();
+  for (const p of progress) {
+    if (p && p.id) progressMap.set(String(p.id), p);
+  }
+
+  const orderedNames = [];
+  const seen = new Set();
+  for (const name of [
+    ...progress.map(p => p && p.id),
+    ...pendingBoardPlayers,
+    ...results.map(r => r && r.username),
+    ...failures.map(f => f && f.username)
+  ]) {
+    const clean = String(name || "").trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    orderedNames.push(clean);
+  }
+
+  if (subEl) {
+    const total = Number(value.total_players) || orderedNames.length;
+    const doneCount = results.length + failures.length;
+    subEl.textContent = total > 0 ? `${doneCount}/${total} 名玩家` : "";
+  }
+
+  if (!grid) return;
+  const cards = orderedNames.map(name => {
+    const p = progressMap.get(name) || null;
+    const doneResult = resultMap.get(name) || null;
+    const failReason = failedMap.get(name) || "";
+    let stateKind = "pending";
+    let stepMsg = "排队等待…";
+    let pct = 5;
+    if (doneResult) {
+      stateKind = "done";
+      stepMsg = "已完成，正在加载回放…";
+      pct = 100;
+    } else if (failReason) {
+      stateKind = "error";
+      stepMsg = failReason;
+      pct = 100;
+    } else if (p) {
+      stepMsg = String(p.msg || "分析中…").replace(/\.{3}|…/g, "");
+      if (Number(p.step) === 6) {
+        stateKind = "error";
+        pct = 100;
+      } else {
+        stateKind = "running";
+        pct = Math.round(progressForStep(p));
+      }
+    }
+
+    const card = document.createElement("div");
+    card.className = "analysis-player-card";
+    if (card.dataset) card.dataset.state = stateKind;
+
+    const head = document.createElement("div");
+    head.className = "analysis-player-head";
+    const dot = document.createElement("i");
+    dot.className = "progress-dot";
+    const nameEl = document.createElement("strong");
+    nameEl.className = "analysis-player-name";
+    nameEl.textContent = name;
+    const pctEl = document.createElement("span");
+    pctEl.className = "analysis-player-pct";
+    pctEl.textContent = stateKind === "error" ? "失败" : `${pct}%`;
+    head.append(dot, nameEl, pctEl);
+
+    const stepEl = document.createElement("div");
+    stepEl.className = "analysis-player-step";
+    stepEl.textContent = stepMsg;
+
+    const track = document.createElement("div");
+    track.className = "progress-track";
+    const fill = document.createElement("span");
+    fill.className = "analysis-player-fill";
+    fill.style.width = `${pct}%`;
+    track.appendChild(fill);
+
+    card.append(head, stepEl, track);
+    return card;
+  });
+  grid.replaceChildren(...cards);
+}
+
 function renderAnalysisProgress(status, running) {
   const panel = $("#progress-panel");
   const track = $("#progress-track");
@@ -2574,6 +3149,21 @@ function renderAnalysisProgress(status, running) {
   latestProgressList = progress;
   latestResultsList = results;
   latestFailedList = failures;
+
+  if (running && !progressAutoExpandedForRun) {
+    progressAutoExpandedForRun = true;
+    progressPlayersExpanded = true;
+  } else if (!running) {
+    progressAutoExpandedForRun = false;
+  }
+  const toggle = $("#progress-toggle");
+  if (toggle) toggle.setAttribute("aria-expanded", String(progressPlayersExpanded));
+  const chevron = $("#progress-chevron");
+  if (chevron) chevron.textContent = progressPlayersExpanded ? "▾" : "▸";
+
+  const isIdle = !running && results.length === 0 && failures.length === 0 &&
+    value.status !== "error" && value.status !== "cancelled" && value.phase !== "error";
+  panel.hidden = isIdle;
 
   const targetCount = Array.isArray(value.targets) ? value.targets.length : 0;
   const total = Math.max(
@@ -2630,15 +3220,27 @@ function renderAnalysisProgress(status, running) {
       (running ? "running" : (finished ? "done" : "idle")));
 
   if (running) {
+    const completedNames = new Set([
+      ...results.map(item => String(item && item.username || "")),
+      ...failures.map(item => String(item && item.username || "")),
+    ]);
+    const sorted = [...progress].sort((left, right) =>
+      Number(right && right.updated_at || 0) - Number(left && left.updated_at || 0)
+    );
+    const latestActive = sorted.find(item => {
+      const n = String(item && item.id || "");
+      return n && !completedNames.has(n) && Number(item && item.step) < 6;
+    }) || sorted[0] || null;
+    const latestName = String(latestActive && latestActive.id || "");
+    const latestMsg = String(latestActive && latestActive.msg || "").replace(/\.{3}|…/g, "").trim();
     if (results.length > 0 && total > 0) {
-      setStatus(`已完成 ${results.length}/${total}，可先查看已出回放`);
-    } else if (progress.length > 0) {
-      const latest = [...progress].sort((left, right) =>
-        Number(right && right.updated_at || 0) - Number(left && left.updated_at || 0)
-      )[0];
-      const name = String(latest && latest.id || "");
-      const message = String(latest && latest.msg || "").replace(/\.{3}|…/g, "");
-      setStatus(name ? `${name} · ${message}` : message);
+      if (latestActive && latestMsg) {
+        setStatus(`已出 ${results.length}/${total} · ${latestName ? `${latestName} ${latestMsg}` : latestMsg}`);
+      } else {
+        setStatus(`已出 ${results.length}/${total}，可先查看已出回放`);
+      }
+    } else if (latestActive) {
+      setStatus(latestName ? `${latestName} · ${latestMsg}` : latestMsg);
     }
   }
   renderProgressPlayers();
@@ -2697,7 +3299,7 @@ function buildRetryFailedPayload() {
     usernames: names.slice(0, 5),
     map,
     max_demos: Number.isFinite(maxDemos) ? maxDemos : 6,
-    mode: analysisMode
+    mode: localAnalysisEnabled() ? "fast" : analysisMode
   };
 }
 
@@ -2712,21 +3314,82 @@ async function retryFailedPlayers() {
     setStatus("缺少地图，请先选择地图");
     return;
   }
-  manualUsernames[payload.platform] = Array.from(
-    { length: 5 },
-    (_item, idx) => payload.usernames[idx] || ""
-  );
-  if (localAnalysisEnabled() && currentScoutMode() !== "manual") {
-    scoutModeByPlatform[payload.platform] = "manual";
-    updatePlatformControls();
+  const win = readConfiguredWindow();
+  if (!win.ok) {
+    setWindowError(win.error);
+    setStatus(win.error);
+    return;
   }
-  for (let idx = 0; idx < 5; idx += 1) {
-    const input = $(`#u${idx}`);
-    if (input) input.value = payload.usernames[idx] || "";
+  setWindowError("");
+  if (!localAnalysisEnabled()) {
+    const key = $("#key");
+    accessKey = key && typeof key.value === "string" ? key.value.trim() : "";
   }
-  const mapEl = $("#map");
-  if (mapEl && availableMapNames.includes(payload.map)) mapEl.value = payload.map;
-  await runAnalysis();
+  incrementalRetryActive = true;
+  setAnalysisBusy(true);
+  for (const name of payload.usernames) {
+    uiFailures.delete(name);
+  }
+  try {
+    if (activePlatform === "5e" && automaticScoutMode()) {
+      await requestJSON("/api/5e/analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          usernames: payload.usernames,
+          map: payload.map,
+          window_start_s: win.start,
+          window_end_s: win.end
+        })
+      });
+    } else if (activePlatform === "perfectworld") {
+      await requestJSON("/api/pwa/manual/analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          usernames: payload.usernames,
+          map: payload.map,
+          max_demos: payload.max_demos,
+          mode: payload.mode,
+          window_start_s: win.start,
+          window_end_s: win.end
+        })
+      });
+    } else {
+      const options = {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          usernames: payload.usernames,
+          map: payload.map,
+          max_demos: payload.max_demos,
+          mode: payload.mode,
+          window_start_s: win.start,
+          window_end_s: win.end
+        })
+      };
+      if (localAnalysisEnabled()) await requestJSON("/api/analyze", options);
+      else await requestProtectedJSON("/api/analyze", options);
+    }
+    lastKnownAnalysisRunning = true;
+    pollEpoch += 1;
+    clearPollTimer();
+    setStatus(`正在重试 ${payload.usernames.length} 名失败玩家…`);
+    await poll(pollEpoch);
+  } catch (error) {
+    if (error.status === 409) {
+      lastKnownAnalysisRunning = true;
+      pollEpoch += 1;
+      clearPollTimer();
+      setStatus("已有分析正在运行，正在恢复进度…");
+      await poll(pollEpoch);
+      return;
+    }
+    incrementalRetryActive = false;
+    lastKnownAnalysisRunning = false;
+    setStatus(`重试失败：${error.message}`);
+    setAnalysisBusy(false);
+  }
 }
 
 async function loadMaps() {
@@ -2779,10 +3442,21 @@ function schedulePoll(epoch, delay = 2000) {
 function activateReplayView(viewKey) {
   if (!replayViews.has(viewKey)) return;
   activeViewKey = viewKey;
+  localDemoManageView = false;
+  analysisBoardActive = false;
+  const toolbar = $("#view-toolbar");
+  if (toolbar) toolbar.hidden = false;
+  const workspace = $("#local-demo-workspace");
+  if (workspace) workspace.hidden = true;
+  const board = $("#analysis-board");
+  if (board) board.hidden = true;
   for (const [key, view] of replayViews) {
     const active = key === viewKey;
     view.panel.hidden = !active;
     view.button.classList.toggle("active", active);
+    if (active && view.button.classList) {
+      view.button.classList.toggle("has-new-replay", false);
+    }
     view.button.setAttribute("aria-pressed", String(active));
   }
   const isPrep = viewKey === "prep";
@@ -2790,6 +3464,7 @@ function activateReplayView(viewKey) {
   if (sideControls) sideControls.hidden = isPrep;
   const grenadeBtn = $("#grenade-filter");
   if (grenadeBtn) grenadeBtn.hidden = isPrep;
+  renderLocalDemoSummaryOnly();
   updateGlobalControlsVisibility();
   updateClockControls();
   drawAll();
@@ -2861,7 +3536,7 @@ function syncPrepViewTab() {
     if (empty) empty.hidden = true;
   } else if (!hasReplays) {
     if (panel) panel.hidden = true;
-    if (empty) empty.hidden = false;
+    if (empty) empty.hidden = activePlatform === "localdemos" || isAnalysisBoardVisible();
   }
   updateGlobalControlsVisibility();
 }
@@ -2889,6 +3564,9 @@ function registerReplayView(viewKey, label, panel, player, color = "", accessibl
   button.setAttribute("aria-pressed", "false");
   if (panel.id) button.setAttribute("aria-controls", panel.id);
   if (color) button.style.setProperty("--view-color", color);
+  if (activeViewKey === "prep" && button.classList) {
+    button.classList.toggle("has-new-replay", true);
+  }
   button.addEventListener("click", () => activateReplayView(viewKey));
 
   panel.hidden = true;
@@ -2917,14 +3595,61 @@ function findReplayViewKeyForPrepPlayer(player) {
   return null;
 }
 
+function getPrepPlayerProgress(player) {
+  if (!player) return null;
+  const hasAny = lastKnownAnalysisRunning || latestProgressList.length > 0 ||
+    latestResultsList.length > 0 || latestFailedList.length > 0 || serverFailures.length > 0;
+  if (!hasAny) return null;
+
+  const nickname = String(player.nickname || "").trim().toLowerCase();
+  const steamId = String(player.steam_id || "").trim();
+  const matches = (candidateName, candidateSid) => {
+    if (steamId && candidateSid && String(candidateSid).trim() === steamId) return true;
+    return Boolean(nickname && candidateName && String(candidateName).trim().toLowerCase() === nickname);
+  };
+
+  for (const r of latestResultsList) {
+    if (r && matches(r.username, r.steamid)) {
+      return { stateKind: "running", label: "加载回放" };
+    }
+  }
+  for (const f of [...serverFailures, ...latestFailedList]) {
+    if (f && matches(f.username, f.steamid)) {
+      return { stateKind: "error", label: "失败" };
+    }
+  }
+  for (const p of latestProgressList) {
+    if (!p || !matches(p.id, p.steamid)) continue;
+    const step = Number(p.step);
+    const msg = String(p.msg || "");
+    if (step === 6) return { stateKind: "error", label: "失败" };
+    if (step >= 4) return { stateKind: "running", label: "解析中" };
+    if (step === 3) {
+      const m = msg.match(/(\d+\s*\/\s*\d+)/);
+      return { stateKind: "running", label: m ? `下载 ${m[1].replace(/\s+/g, "")}` : "下载中" };
+    }
+    return { stateKind: "running", label: "查询中" };
+  }
+  return null;
+}
+
 function buildPrepRenderOptions(keepHidden) {
   return {
     keepHidden,
     mapOptions: availableMapNames,
+    needsMap: Boolean(activePlatform === "5e" && fiveENeedsMap),
+    teamSelectDisabled: analysisBusy,
     expandedKeys: prepExpandedKeys,
     pinnedKeys: pinnedPriorityKeys,
     canPinPriority: localAnalysisEnabled() && automaticScoutMode() && !analysisBusy,
     getReplayViewKey: findReplayViewKeyForPrepPlayer,
+    getPlayerProgress: getPrepPlayerProgress,
+    onSelectTeam(teamId) {
+      void selectFiveETeam(teamId);
+    },
+    onSelectMap(mapName) {
+      void applyPrepMap(mapName);
+    },
     onToggleExpand(key, open) {
       if (open) prepExpandedKeys.add(key);
       else prepExpandedKeys.delete(key);
@@ -2947,17 +3672,22 @@ function buildPrepRenderOptions(keepHidden) {
 
 function applyPrepPanel(data, options = {}) {
   if (typeof renderPrepPanel !== "function") return;
-  lastPrepData = data && data.available ? data : null;
+  const hasTeamOpts = Boolean(data && Array.isArray(data.team_options) && data.team_options.length > 0);
+  const usableData = data && (data.available || hasTeamOpts) ? data : null;
+  lastPrepData = usableData;
   const keepHidden = activeViewKey !== null && activeViewKey !== "prep";
   const loadedKeys = [...players.keys()].sort().join(",");
-  const signature = data && data.available
-    ? `${JSON.stringify(data)}|${loadedKeys}|${keepHidden}|${[...pinnedPriorityKeys].sort().join(",")}`
+  const progressSig = latestProgressList
+    .map(p => `${p && p.id}:${p && p.step}:${p && p.msg}`)
+    .join(";") + "|" + latestFailedList.map(f => f && f.username).join(",");
+  const signature = usableData
+    ? `${JSON.stringify(usableData)}|${loadedKeys}|${keepHidden}|${fiveENeedsMap}|${analysisBusy}|${progressSig}|${[...pinnedPriorityKeys].sort().join(",")}`
     : "null";
   if (!options.force && signature === lastPrepRenderSignature && signature !== "null") {
     return;
   }
   lastPrepRenderSignature = signature;
-  prepAvailable = Boolean(renderPrepPanel(data, buildPrepRenderOptions(keepHidden)));
+  prepAvailable = Boolean(renderPrepPanel(usableData, buildPrepRenderOptions(keepHidden)));
   syncPrepViewTab();
 }
 
@@ -2965,6 +3695,12 @@ async function applyPrepMap(map) {
   const value = String(map || "");
   if (!value) {
     setStatus("请先选择比赛地图");
+    return;
+  }
+  const isPwaPrep = activePlatform === "perfectworld" ||
+    Boolean(lastPrepData && (lastPrepData.source === "perfectworld" || lastPrepData.team_source === "ipc_pregame"));
+  if (activePlatform === "5e" && !isPwaPrep) {
+    await runFiveEAutomaticAnalysis(value);
     return;
   }
   const button = $("#prep-map-start");
@@ -2994,7 +3730,7 @@ function prepSupportedForActivePlatform() {
 }
 
 async function refreshPrepPanel(epoch = pollEpoch) {
-  if (!prepSupportedForActivePlatform()) {
+  if (!prepSupportedForActivePlatform() || !automaticScoutMode()) {
     applyPrepPanel(null);
     return;
   }
@@ -3036,6 +3772,10 @@ function resetResults() {
   latestResultsList = [];
   latestFailedList = [];
   latestTotalPlayers = 0;
+  analysisBoardActive = false;
+  pendingBoardPlayers = [];
+  pendingBoardMap = "";
+  progressAutoExpandedForRun = false;
 
   const cards = $("#cards");
   const switcher = $("#view-switcher");
@@ -3046,6 +3786,7 @@ function resetResults() {
   const buyAll = $("#buy-all");
   const verifyPanel = $("#pwa-verify-panel");
   const empty = $("#empty-state");
+  const board = $("#analysis-board");
 
   if (cards) cards.replaceChildren();
   if (verifyPanel) {
@@ -3061,11 +3802,12 @@ function resetResults() {
   if (pistol) pistol.hidden = true;
   if (buyAllLegend) buyAllLegend.replaceChildren();
   if (buyAll) buyAll.hidden = true;
+  if (board) board.hidden = true;
 
   const keepPrep = prepSupportedForActivePlatform() && prepAvailable;
   const prepPanel = $("#prep-panel");
   if (prepPanel) prepPanel.hidden = !keepPrep;
-  if (empty) empty.hidden = keepPrep;
+  if (empty) empty.hidden = keepPrep || activePlatform === "localdemos";
   const sideControls = $(".view-side-controls");
   if (sideControls) sideControls.hidden = false;
   const grenadeBtn = $("#grenade-filter");
@@ -3079,6 +3821,8 @@ function resetResults() {
   updateGlobalControlsVisibility();
   renderFailures();
   renderProgressPlayers();
+  renderLocalDemoSummaryOnly();
+  updateFiveEClientBar();
 }
 
 async function cancelAnalysis() {
@@ -3134,21 +3878,23 @@ async function runAnalysis() {
   const depth = $("#depth");
   const key = $("#key");
   setAnalysisBusy(true);
+  const names = enteredNames();
+  const selectedMap = mapSelect ? mapSelect.value : "";
+  const effectiveMode = localAnalysisEnabled() ? "fast" : analysisMode;
   try {
     accessKey = key && typeof key.value === "string" ? key.value.trim() : "";
-    const selectedMap = mapSelect ? mapSelect.value : "";
     const maxDemos = depth ? Number(depth.value) : 6;
     lastRunContext = {
       platform: activePlatform,
       map: selectedMap,
-      mode: analysisMode,
+      mode: effectiveMode,
       max_demos: maxDemos
     };
     const body = {
-      usernames: enteredNames(),
+      usernames: names,
       map: selectedMap,
       max_demos: maxDemos,
-      mode: analysisMode,
+      mode: effectiveMode,
       window_start_s: win.start,
       window_end_s: win.end
     };
@@ -3162,17 +3908,21 @@ async function runAnalysis() {
     } else if (localAnalysisEnabled()) await requestJSON("/api/analyze", options);
     else await requestProtectedJSON("/api/analyze", options);
     lastKnownAnalysisRunning = true;
+    incrementalRetryActive = false;
     pollEpoch += 1;
     clearPollTimer();
     resetResults();
-    setStatus(`${analysisMode === "fast" ? "快速" : "普通"}分析已启动…`);
+    activateAnalysisBoard(names, selectedMap);
+    setStatus(`${effectiveMode === "fast" ? "快速" : "普通"}分析已启动…`);
     await poll(pollEpoch);
   } catch (error) {
     if (error.status === 409) {
       lastKnownAnalysisRunning = true;
+      incrementalRetryActive = false;
       pollEpoch += 1;
       clearPollTimer();
       resetResults();
+      activateAnalysisBoard(names, selectedMap);
       setStatus("已有分析正在运行，正在恢复进度…");
       await poll(pollEpoch);
       return;
@@ -3326,10 +4076,7 @@ function buildPlayerCard(data, username, color) {
     stat("起狙率", combat.awp_rate, "%"),
     stat("常规局", roundCount, " 局")
   );
-  const buyLabel = document.createElement("span");
-  buyLabel.className = "buy-label";
-  buyLabel.textContent = "常规局";
-  heading.append(title, stats, buyLabel);
+  heading.append(title, stats);
 
   const canvas = document.createElement("canvas");
   canvas.className = "replay-canvas";
@@ -3400,6 +4147,10 @@ async function addPlayer(result, epoch = pollEpoch) {
       sideTargets.push({ player: buyPlayer, rtype: "Buy" });
       registerReplayView(`buy:${domain}`, username, card, buyPlayer, color, `${username} 常规局`);
       players.set(domain, { data, buyPlayer, color });
+      analysisBoardActive = false;
+      localDemoManageView = false;
+      renderAnalysisBoard();
+      renderLocalDemoSummaryOnly();
 
       for (const round of data.rounds) {
         if (!round) continue;
@@ -3464,7 +4215,7 @@ async function poll(epoch = pollEpoch) {
       : "";
     const manualIdleStatus = !localDemos && localAnalysisEnabled() &&
       !automaticMode && !analysisStatus
-      ? "请输入对手用户名" : "";
+      ? "请输入用户名" : "";
     setStatus(localDemoIdleStatus || manualIdleStatus || concisePlatformStatus ||
       resultStatus.message || status.message || resultStatus.status || "");
 
@@ -3532,6 +4283,9 @@ async function poll(epoch = pollEpoch) {
         emptyTitle.textContent = "等待对局";
       }
     } else if (localFiveE) {
+      fiveEPhase = String(status.phase || "standby");
+      fiveECdpListening = Boolean(status.cdp_listening);
+      fiveEClientRunning = Boolean(status.client_running);
       fiveEManualFallback = automaticMode && Boolean(status.manual_fallback);
       fiveENeedsExecutable = automaticMode && Boolean(status.needs_executable);
       fiveEExecutableMessage = String(status.message || "未找到 5E 客户端");
@@ -3544,36 +4298,52 @@ async function poll(epoch = pollEpoch) {
       syncWindowFromServerStatus(status, windowVersionAtStart);
       fiveECanAnalyze = automaticMode &&
         status.phase === "awaiting_confirmation";
-      if (status.prep && typeof status.prep === "object") {
-        applyPrepPanel(status.prep);
-      } else if (Object.prototype.hasOwnProperty.call(status, "prep")) {
+      const activeTeamOpts = automaticMode && Array.isArray(status.team_options)
+        ? status.team_options : [];
+      renderFiveETeamOptions(activeTeamOpts);
+      if (automaticMode && status.prep && typeof status.prep === "object" &&
+          (status.prep.available || activeTeamOpts.length > 0)) {
+        applyPrepPanel({
+          ...status.prep,
+          available: Boolean(status.prep.available || activeTeamOpts.length > 0),
+          team_options: activeTeamOpts,
+          needs_map: fiveENeedsMap
+        });
+      } else if (automaticMode && activeTeamOpts.length > 0) {
+        applyPrepPanel({
+          available: true,
+          source: "fivee",
+          map: status.map || "",
+          needs_map: fiveENeedsMap,
+          team_options: activeTeamOpts,
+          teams: []
+        });
+      } else if (Object.prototype.hasOwnProperty.call(status, "prep") || !automaticMode) {
         applyPrepPanel(null);
       }
       if (automaticMode && !fiveEManualFallback) showAutomaticTargets(status.targets);
-      renderFiveETeamOptions(automaticMode ? status.team_options : []);
       updatePlatformControls();
       const emptyTitle = $("#empty-title");
-      if (automaticMode && emptyTitle && status.phase === "awaiting_confirmation") {
-        emptyTitle.textContent = "已识别对手，点击开始分析";
-      } else if (automaticMode && emptyTitle && status.phase === "awaiting_team_selection") {
-        emptyTitle.textContent = "请在左侧选择你的队伍";
+      if (automaticMode && emptyTitle) {
+        emptyTitle.textContent = getFiveEConnectionViewState().emptyTitle;
       } else if (emptyTitle) {
-        emptyTitle.textContent = "等待对局";
+        emptyTitle.textContent = "复盘分析";
       }
       const reportedMode = analysisStatus ? analysisStatus.mode : status.mode;
-      if (!fiveEModeSyncPending && configVersionAtStart === fiveEConfigVersion &&
+      if (!localAnalysisEnabled() && !fiveEModeSyncPending &&
+          configVersionAtStart === fiveEConfigVersion &&
           (reportedMode === "normal" || reportedMode === "fast")) {
         setAnalysisMode(reportedMode);
       }
     }
 
-    if (running && !lastKnownAnalysisRunning && players.size > 0) {
+    if (running && !lastKnownAnalysisRunning && players.size > 0 && !incrementalRetryActive) {
       resetResults();
     }
     const wasRunning = lastKnownAnalysisRunning;
     lastKnownAnalysisRunning = running;
 
-    if (!perfectWorld && !localFiveE && !localDemos && running &&
+    if (!perfectWorld && !localFiveE && !localDemos && !localAnalysisEnabled() && running &&
         (resultStatus.mode === "normal" || resultStatus.mode === "fast")) {
       setAnalysisMode(resultStatus.mode);
     }
@@ -3586,15 +4356,26 @@ async function poll(epoch = pollEpoch) {
     const results = Array.isArray(resultStatus.results) ? resultStatus.results : [];
     renderAnalysisProgress(resultStatus, running);
 
-    if (wasRunning && !running && results.length > 0 &&
-        (resultStatus.status === "done" || status.phase === "ready")) {
-      playCompletionChime();
-    }
-
-    let retryNeeded = false;
     const hasVerifyOnlyResults =
       results.some(item => item && item.verify_only) ||
       Boolean(resultStatus && resultStatus.verify_only_result);
+
+    if (running && !prepAvailable && players.size === 0 &&
+        !incrementalRetryActive && !hasVerifyOnlyResults) {
+      analysisBoardActive = true;
+    }
+    renderAnalysisBoard(resultStatus, running);
+    renderLocalDemoSummaryOnly();
+    updateFiveEClientBar();
+
+    if (wasRunning && !running) {
+      incrementalRetryActive = false;
+      if (results.length > 0 && (resultStatus.status === "done" || status.phase === "ready")) {
+        playCompletionChime();
+      }
+    }
+
+    let retryNeeded = false;
     if (hasVerifyOnlyResults) {
       renderPwaVerifyResults(results, resultStatus);
     } else {
@@ -3615,6 +4396,9 @@ async function poll(epoch = pollEpoch) {
           retryNeeded = retryNeeded || attempts < 3;
         }
       }
+    }
+    if (prepAvailable && lastPrepData && (running || wasRunning)) {
+      applyPrepPanel(lastPrepData);
     }
     renderFailures();
 
@@ -3644,11 +4428,21 @@ function applySavedPrefsOnBoot() {
         }
       }
     }
-    if (prefs.analysisMode === "normal" || prefs.analysisMode === "fast") {
-      analysisMode = prefs.analysisMode;
+    if (prefs.appMode === "match" || prefs.appMode === "review") {
+      appMode = prefs.appMode;
+    } else if (activePlatform === "localdemos") {
+      appMode = "review";
     } else {
-      analysisMode = "fast";
+      const legacy = prefs.scoutModeByPlatform && prefs.scoutModeByPlatform[activePlatform];
+      appMode = legacy === "manual" ? "review" : "match";
     }
+    if (appMode === "match" && activePlatform === "localdemos") {
+      activePlatform = "5e";
+    }
+    const mappedScout = appMode === "review" ? "manual" : "auto";
+    scoutModeByPlatform["5e"] = mappedScout;
+    scoutModeByPlatform.perfectworld = mappedScout;
+    analysisMode = "fast";
   } else if (prefs.analysisMode === "normal" || prefs.analysisMode === "fast") {
     analysisMode = prefs.analysisMode;
   }
@@ -3707,9 +4501,8 @@ function boot() {
         if (activePlatform === "perfectworld") await configurePerfectWorld();
         else await configureFiveE();
       } catch (_error) {
-        if (activePlatform === "5e") fiveEManualFallback = true;
         updatePlatformControls();
-        setStatus("自动连接失败，可切换手动模式");
+        setStatus("自动连接失败，可切换复盘模式");
       }
     }
     void poll(pollEpoch);
@@ -3731,7 +4524,8 @@ if (typeof module !== "undefined") {
     setActivePlaybackWindow, setConfiguredWindow, updateSettingsSummary,
     wireControls, setAnalysisMode, chooseAnalysisMode, setAnalysisBusy,
     runAnalysis, cancelAnalysis,
-    connectWithEnteredKey, setPlatform, setScoutMode, updatePlatformControls,
+    connectWithEnteredKey, setPlatform, setAppMode, setScoutMode, updatePlatformControls,
+    updateFiveEClientBar, launchFiveEClient, syncManualInputRows,
     prepSupportedForActivePlatform, applySavedPrefsOnBoot,
     showPerfectWorldTargets, showAutomaticTargets, runPerfectWorldAnalysis,
     handlePrepMapStart, applyPrepMap,
@@ -3739,11 +4533,12 @@ if (typeof module !== "undefined") {
     runFiveEAutomaticAnalysis, renderFiveETeamOptions,
     applyLocalDemoInspectResponse, selectLocalDemoMap, selectLocalDemoPlayers,
     toggleLocalDemoPlayer, sortLocalDemoPlayers, formatLocalDemoPlayerCount,
-    clearLocalDemoSession, handleLocalDemoFiles, runLocalDemoAnalysis,
+    clearLocalDemoSession, pickLocalDemoFiles, handleLocalDemoFiles, runLocalDemoAnalysis,
     getLocalDemoState, defaultLocalDemoSelection,
     addPlayer, resetResults, poll,
     progressForStep, progressFromMessage, renderAnalysisProgress,
-    applyPrepPanel, refreshPrepPanel,
+    renderAnalysisBoard, activateAnalysisBoard, isAnalysisBoardVisible,
+    applyPrepPanel, refreshPrepPanel, getPrepPlayerProgress,
     setGrenadeFilter, toggleLegendPlayer, soloLegendPlayer,
     handleManualPaste, handleGlobalKeydown, friendlyStatusMessage,
     buildRetryFailedPayload, retryFailedPlayers, loadPrefs, savePrefs,

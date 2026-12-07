@@ -10,6 +10,9 @@ import ntpath
 import os
 import re
 import shutil
+import stat
+import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -262,6 +265,37 @@ def _resolve_manifest_file_paths(session_dir: Path, files: list) -> list[str]:
     return resolved_paths
 
 
+def _validate_reference_demo_path(raw_path: object) -> str:
+    if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
+        raise LocalDemoError("会话清单包含无效引用路径")
+    candidate = Path(raw_path)
+    if not candidate.is_absolute():
+        raise LocalDemoError("引用模式 Demo 路径必须为绝对路径")
+    resolved = candidate.resolve()
+    if resolved.suffix.casefold() != ".dem":
+        raise LocalDemoError("会话清单包含非 .dem 文件")
+    if not resolved.exists():
+        raise FileNotFoundError(f"本地 Demo 文件缺失: {resolved}")
+    if not resolved.is_file() or not stat.S_ISREG(resolved.stat().st_mode):
+        raise LocalDemoError(f"引用路径不是有效的 Demo 文件: {resolved}")
+    return str(resolved)
+
+
+def _resolve_reference_paths(container: dict) -> list[str]:
+    raw_paths = container.get("paths")
+    if isinstance(raw_paths, list) and raw_paths:
+        return [_validate_reference_demo_path(p) for p in raw_paths]
+    raw_files = container.get("files")
+    if isinstance(raw_files, list) and raw_files:
+        resolved: list[str] = []
+        for item in raw_files:
+            if not isinstance(item, dict):
+                raise LocalDemoError("会话文件清单项无效")
+            resolved.append(_validate_reference_demo_path(item.get("path")))
+        return resolved
+    raise LocalDemoError("引用会话清单缺少 Demo 文件路径")
+
+
 def load_manifest(
     session_id: str,
     base_dir: Path | str | None = None,
@@ -292,6 +326,7 @@ def load_manifest(
         raise FileNotFoundError(f"本地 Demo 会话已过期: {session_id}")
 
     updated = dict(manifest)
+    is_reference = manifest.get("storage_mode") == "reference"
 
     raw_maps = manifest.get("maps")
     resolved_maps: list[dict] | None = None
@@ -300,23 +335,47 @@ def load_manifest(
         for group in raw_maps:
             if not isinstance(group, dict):
                 raise LocalDemoError("会话地图分组无效")
-            group_files = group.get("files")
-            if not isinstance(group_files, list):
-                raise LocalDemoError("会话地图分组缺少文件列表")
-            group_paths = _resolve_manifest_file_paths(session_dir, group_files)
+            if is_reference:
+                group_paths = _resolve_reference_paths(group)
+            else:
+                group_files = group.get("files")
+                if not isinstance(group_files, list):
+                    raise LocalDemoError("会话地图分组缺少文件列表")
+                group_paths = _resolve_manifest_file_paths(session_dir, group_files)
             resolved_maps.append({**group, "paths": group_paths})
         updated["maps"] = resolved_maps
 
-    files = manifest.get("files")
-    if isinstance(files, list):
-        updated["paths"] = _resolve_manifest_file_paths(session_dir, files)
-    elif resolved_maps:
-        default_map = str(manifest.get("map") or "").strip()
-        selected_group = next(
-            (g for g in resolved_maps if str(g.get("map") or "").strip() == default_map),
-            resolved_maps[0],
-        )
-        updated["paths"] = list(selected_group["paths"])
+    if is_reference:
+        raw_paths = manifest.get("paths")
+        files = manifest.get("files")
+        if isinstance(raw_paths, list) and raw_paths:
+            updated["paths"] = [_validate_reference_demo_path(p) for p in raw_paths]
+        elif (
+            isinstance(files, list)
+            and files
+            and any(isinstance(i, dict) and i.get("path") for i in files)
+        ):
+            updated["paths"] = _resolve_reference_paths(manifest)
+        elif resolved_maps:
+            default_map = str(manifest.get("map") or "").strip()
+            selected_group = next(
+                (g for g in resolved_maps if str(g.get("map") or "").strip() == default_map),
+                resolved_maps[0],
+            )
+            updated["paths"] = list(selected_group["paths"])
+        else:
+            raise LocalDemoError("引用会话清单缺少 Demo 文件路径")
+    else:
+        files = manifest.get("files")
+        if isinstance(files, list):
+            updated["paths"] = _resolve_manifest_file_paths(session_dir, files)
+        elif resolved_maps:
+            default_map = str(manifest.get("map") or "").strip()
+            selected_group = next(
+                (g for g in resolved_maps if str(g.get("map") or "").strip() == default_map),
+                resolved_maps[0],
+            )
+            updated["paths"] = list(selected_group["paths"])
 
     return updated
 
@@ -434,6 +493,8 @@ def _validate_demo_paths(
     checked: list[tuple[Path, str, int]] = []
     total_size = 0
     for idx, raw_path in enumerate(paths):
+        if raw_path is None or (isinstance(raw_path, str) and not raw_path.strip()):
+            raise LocalDemoError("Demo 文件路径不能为空")
         path = Path(raw_path).resolve()
         display_name = (
             str(display_names[idx]).strip()
@@ -442,7 +503,7 @@ def _validate_demo_paths(
         )
         if path.suffix.casefold() != ".dem":
             raise LocalDemoError(f"只支持 .dem 文件：{display_name}")
-        if not path.is_file():
+        if not path.is_file() or not stat.S_ISREG(path.stat().st_mode):
             raise LocalDemoError(f"Demo 文件不存在：{display_name}")
         size_bytes = int(path.stat().st_size)
         if size_bytes <= 0:
@@ -558,6 +619,7 @@ def _inspect_one_demo(
     return {
         "name": display_name,
         "saved_name": path.name,
+        "path": str(path),
         "size_bytes": size_bytes,
         "map": map_name,
         "rounds": len(rounds),
@@ -637,6 +699,7 @@ def inspect_demos(
             "map": map_name,
             "files": files,
             "players": players,
+            "paths": [item["path"] for item in group_details],
         })
 
     map_groups.sort(key=lambda group: (-len(group["files"]), group["map"]))
@@ -649,6 +712,182 @@ def inspect_demos(
         "players": default_group["players"],
         "maps": map_groups,
     }
+
+
+def _powershell_path() -> str:
+    system_root = os.environ.get("SystemRoot", r"C:\Windows")
+    candidate = (
+        Path(system_root)
+        / "System32"
+        / "WindowsPowerShell"
+        / "v1.0"
+        / "powershell.exe"
+    )
+    return str(candidate) if candidate.is_file() else "powershell.exe"
+
+
+def _hidden_creation_flags() -> int:
+    return int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def choose_local_demo_files() -> list[Path] | None:
+    """Open a Windows multi-file picker for local .dem files (STA PowerShell)."""
+    if sys.platform != "win32":
+        return None
+    script = (
+        "$OutputEncoding=[Text.UTF8Encoding]::new($false);"
+        "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);"
+        "Add-Type -AssemblyName System.Windows.Forms;"
+        "$owner=New-Object System.Windows.Forms.Form;"
+        "$owner.TopMost=$true;$owner.ShowInTaskbar=$false;$owner.Opacity=0;"
+        "$dialog=New-Object System.Windows.Forms.OpenFileDialog;"
+        "$dialog.Title='选择 CS2 Demo 文件';"
+        "$dialog.Filter='CS2 Demo (*.dem)|*.dem';"
+        "$dialog.Multiselect=$true;"
+        "$dialog.CheckFileExists=$true;"
+        "$result=$dialog.ShowDialog($owner);$owner.Dispose();"
+        "if($result -eq [System.Windows.Forms.DialogResult]::OK){"
+        "ConvertTo-Json -Compress -InputObject @($dialog.FileNames)}"
+    )
+    try:
+        completed = subprocess.run(
+            [_powershell_path(), "-NoProfile", "-STA", "-Command", script],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=300,
+            check=False,
+            creationflags=_hidden_creation_flags(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    raw = (completed.stdout or "").strip()
+    if completed.returncode != 0 or not raw:
+        return None
+    try:
+        payload = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    if isinstance(payload, str):
+        raw_items = [payload]
+    elif isinstance(payload, list):
+        raw_items = payload
+    else:
+        return None
+    selected = [
+        Path(item).resolve()
+        for item in raw_items
+        if isinstance(item, str) and item.strip()
+    ]
+    return selected or None
+
+
+def _match_reference_group_paths(
+    group_files: list[dict],
+    remaining: list[tuple[Path, int]],
+) -> list[str]:
+    resolved_paths: list[str] = []
+    for item in group_files:
+        explicit_path = item.get("path") if isinstance(item, dict) else None
+        if isinstance(explicit_path, str) and explicit_path.strip():
+            resolved_paths.append(str(Path(explicit_path).resolve()))
+            continue
+        target_name = str(item.get("name") or item.get("saved_name") or "")
+        target_size = item.get("size_bytes")
+        match_idx = None
+        for idx, (candidate, size_bytes) in enumerate(remaining):
+            if candidate.name == target_name and size_bytes == target_size:
+                match_idx = idx
+                break
+        if match_idx is None:
+            for idx, (candidate, _size_bytes) in enumerate(remaining):
+                if candidate.name == target_name:
+                    match_idx = idx
+                    break
+        if match_idx is None and remaining:
+            match_idx = 0
+        if match_idx is None:
+            raise LocalDemoError("无法匹配引用会话的 Demo 文件路径")
+        matched_path, _ = remaining.pop(match_idx)
+        resolved_paths.append(str(matched_path))
+    return resolved_paths
+
+
+def create_reference_session(
+    file_paths: list[Path | str],
+    base_dir: Path | str | None = None,
+) -> tuple[str, Path, dict]:
+    """Create a zero-copy reference session pointing directly to external .dem files."""
+    checked = _validate_demo_paths(list(file_paths or []))
+    paths = [path for path, _display_name, _size_bytes in checked]
+
+    session_id, session_dir = create_session(base_dir=base_dir)
+    try:
+        inspected = inspect_demos(
+            paths,
+            display_names=[p.name for p in paths],
+        )
+        raw_maps = inspected.get("maps")
+        if isinstance(raw_maps, list) and raw_maps:
+            source_groups = raw_maps
+        else:
+            source_groups = [{
+                "map": inspected["map"],
+                "files": inspected["files"],
+                "players": inspected["players"],
+            }]
+
+        remaining = [(path, size_bytes) for path, _name, size_bytes in checked]
+        map_groups: list[dict] = []
+        for group in source_groups:
+            group_files = list(group.get("files") or [])
+            raw_group_paths = group.get("paths")
+            if isinstance(raw_group_paths, list) and len(raw_group_paths) == len(group_files):
+                group_paths = [str(Path(p).resolve()) for p in raw_group_paths]
+            else:
+                group_paths = _match_reference_group_paths(group_files, remaining)
+
+            enriched_files = []
+            for file_item, resolved_path in zip(group_files, group_paths):
+                item_copy = dict(file_item)
+                item_copy["path"] = resolved_path
+                enriched_files.append(item_copy)
+
+            map_groups.append({
+                "map": group["map"],
+                "files": enriched_files,
+                "players": list(group.get("players") or []),
+                "paths": group_paths,
+            })
+
+        default_map = str(inspected["map"])
+        default_group = next(
+            (g for g in map_groups if str(g.get("map")) == default_map),
+            map_groups[0],
+        )
+        total_files = int(
+            inspected.get("total_files")
+            or sum(len(group["files"]) for group in map_groups)
+        )
+        manifest = {
+            "session_id": session_id,
+            "created_at": time.time(),
+            "storage_mode": "reference",
+            "total_files": total_files,
+            "map": default_map,
+            "files": list(default_group["files"]),
+            "paths": list(default_group["paths"]),
+            "players": list(default_group["players"]),
+            "maps": map_groups,
+        }
+        write_manifest(session_dir, manifest)
+        return session_id, session_dir, manifest
+    except Exception:
+        cleanup_session(session_id, base_dir=base_dir)
+        raise
 
 
 # ── Multi-player single-pass analysis ─────────────────────────────────────────

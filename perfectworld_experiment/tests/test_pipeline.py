@@ -478,3 +478,109 @@ def test_run_roster_threads_custom_time_window(monkeypatch, tmp_path):
             window_start_s=50,
             window_end_s=20,
         )
+
+
+def test_frozen_root_resolution(monkeypatch, tmp_path):
+    import importlib
+    import sys
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+    try:
+        reloaded = importlib.reload(pipeline)
+        assert reloaded.ROOT == tmp_path
+        assert reloaded.SERVER_DIR == tmp_path / "server"
+    finally:
+        monkeypatch.undo()
+        importlib.reload(pipeline)
+
+
+def test_run_roster_emits_per_player_progress_cb_steps(monkeypatch, tmp_path):
+    fake_combat = SimpleNamespace(
+        parse_combat_stats=lambda path, steamid: {
+            "kills": 1, "deaths": 1, "awp_rounds": 0, "total_rounds": 1,
+        },
+        aggregate_combat_stats=lambda stats: {"kd": 1.0, "awp_rate": 0.0},
+    )
+    fake_maps = SimpleNamespace(load_map=lambda map_name: {"name": map_name})
+    fake_parse = SimpleNamespace(
+        parse_demo=lambda path, steamid: [
+            {"official_num": 1, "side": "CT", "rtype": "Buy", "path": [], "grenades": []}
+        ]
+    )
+    fake_player_json = SimpleNamespace(
+        build=lambda username, domain, steamid, map_name, rounds, combat: {
+            "username": username,
+            "domain": domain,
+            "steamid": steamid,
+            "map": map_name,
+            "combat_stats": combat,
+            "round_count": len(rounds),
+            "rounds": rounds,
+        }
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "_load_cs_scout_modules",
+        lambda: (fake_combat, fake_maps, fake_parse, fake_player_json),
+    )
+
+    class ProgressClient:
+        def discover(self, *, map_name, limit, target_steamid):
+            if target_steamid == "76561198222222222":
+                return []
+            return [
+                PerfectWorldDemo("m1", "https://example.test/m1.zip", map_name)
+            ]
+
+        def build_download_headers(self):
+            return {"X-PWA-Signature": "sig"}
+
+    def downloader_with_bytes(match_id, demo_url, destination, *, progress_cb=None, **kwargs):
+        if progress_cb is not None:
+            progress_cb(50, 100)
+            progress_cb(100, 100)
+        path = Path(destination) / f"{match_id}.dem"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"PBDEMS2")
+        return [str(path)]
+
+    events = []
+    status_messages = []
+    summary = pipeline.run_roster(
+        [
+            PerfectWorldPlayer("1", "76561198111111111", "Alpha"),
+            PerfectWorldPlayer("2", "76561198222222222", "EmptyPlayer"),
+        ],
+        "76561198000000000",
+        "token-secret",
+        "de_mirage",
+        1,
+        demo_dir=tmp_path / "demos",
+        output_dir=tmp_path / "output",
+        client=ProgressClient(),
+        downloader=downloader_with_bytes,
+        require_public_dns=False,
+        progress=status_messages.append,
+        progress_cb=lambda idx, total, name, step, msg: events.append(
+            (idx, total, name, step, msg)
+        ),
+        parse_workers=1,
+    )
+
+    assert len(summary["results"]) == 1
+    assert len(summary["failed"]) == 1
+    assert status_messages  # legacy progress callback remains active
+
+    alpha_events = [(step, msg) for idx, total, name, step, msg in events if idx == 0]
+    assert all(total == 2 and name == "Alpha" for idx, total, name, _, _ in events if idx == 0)
+    assert alpha_events[0] == (1, "正在查询对局列表…")
+    assert any(step == 3 and "50%" in msg for step, msg in alpha_events)
+    assert any(step == 3 and "1/1" in msg for step, msg in alpha_events)
+    assert (4, "解析 Demo 1/1…") in alpha_events
+    assert (5, "生成回放数据…") in alpha_events
+    assert alpha_events[-1] == (6, "完成")
+
+    empty_events = [(step, msg) for idx, _total, name, step, msg in events if idx == 1]
+    assert empty_events[0] == (1, "正在查询对局列表…")
+    assert empty_events[-1] == (6, "失败")

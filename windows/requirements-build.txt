@@ -1,0 +1,4 @@
+# Build-only dependencies for packaging the Windows standalone executable.
+# Windows cs-scout.ico is pre-generated and committed so Pillow is not needed at build time.
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.10

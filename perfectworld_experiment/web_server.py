@@ -8,6 +8,7 @@ from pathlib import Path
 import logging
 import os
 import re
+import sys
 import threading
 import time
 
@@ -44,7 +45,11 @@ from .watch_stage import (
 )
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = (
+    Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parents[1]
+)
 SERVER_DIR = ROOT / "server"
 MAPS_DIR = SERVER_DIR / "data" / "maps"
 ICONS_DIR = ROOT / "radar" / "icons"
@@ -340,6 +345,8 @@ class AutoScoutService:
             "current_match_id": None,
             "roster_count": 0,
             "targets": [],
+            "progress": [],
+            "total_players": 0,
             "timings_s": {},
             "pregame_timing": None,
             "map_validation": None,
@@ -541,6 +548,8 @@ class AutoScoutService:
                 self._pending_window = override_window
                 self._analysis_cancel.clear()
                 self._state["phase"] = "queued"
+                self._state["progress"] = []
+                self._state["total_players"] = 0
                 self._state["message"] = (
                     "已确认对手，准备校验 Demo 可下载性（不实际下载）…"
                     if self.verify_only
@@ -1335,6 +1344,8 @@ class AutoScoutService:
             ),
             results=[],
             failed=[],
+            progress=[],
+            total_players=0,
             timings_s={},
             pregame_timing=None,
             workers={},
@@ -1794,6 +1805,8 @@ class AutoScoutService:
                             map=None,
                             roster_count=0,
                             targets=[],
+                            progress=[],
+                            total_players=0,
                         )
                     continue
             except Exception:
@@ -1884,6 +1897,8 @@ class AutoScoutService:
                         map=None,
                         roster_count=0,
                         targets=[],
+                        progress=[],
+                        total_players=0,
                     )
                     continue
                 match = resolved_match
@@ -1931,6 +1946,8 @@ class AutoScoutService:
                 roster_count=len(match.players),
                 results=[],
                 failed=[],
+                progress=[],
+                total_players=0,
                 timings_s={},
                 workers={},
             )
@@ -1950,6 +1967,38 @@ class AutoScoutService:
             def progress(message: str) -> None:
                 if not self._analysis_cancel.is_set():
                     self._update(phase="analyzing", message=message)
+
+            def progress_cb(
+                idx: int, total: int, username: str, step: int, msg: str
+            ) -> None:
+                if self._analysis_cancel.is_set():
+                    return
+                now = time.time()
+                with self._lock:
+                    if self._analysis_cancel.is_set():
+                        return
+                    self._state["phase"] = "analyzing"
+                    self._state["total_players"] = total
+                    entries = self._state.setdefault("progress", [])
+                    for item in entries:
+                        if item.get("index") == idx:
+                            item["id"] = username
+                            item["step"] = step
+                            item["msg"] = msg
+                            item["index"] = idx
+                            item["total"] = total
+                            item["updated_at"] = now
+                            self._state["updated_at"] = now
+                            return
+                    entries.append({
+                        "id": username,
+                        "step": step,
+                        "msg": msg,
+                        "index": idx,
+                        "total": total,
+                        "updated_at": now,
+                    })
+                    self._state["updated_at"] = now
 
             self._analysis_requested.clear()
             with self._lock:
@@ -1992,6 +2041,8 @@ class AutoScoutService:
                     with self._lock:
                         self._analysis_cancel.clear()
                         self._state["phase"] = "queued"
+                        self._state["progress"] = []
+                        self._state["total_players"] = 0
                         self._state["message"] = (
                             "已自动识别对手，准备校验 Demo 可下载性（不实际下载）…"
                             if self.verify_only
@@ -2076,6 +2127,8 @@ class AutoScoutService:
                             map=None,
                             roster_count=0,
                             targets=[],
+                            progress=[],
+                            total_players=0,
                         )
                         break
                     # Refresh effective session in case user just signed in via QR.
@@ -2134,10 +2187,17 @@ class AutoScoutService:
                             tuple(ordered_players),
                             getattr(targets, "scope", "opponents"),
                         )
+                    total_targets = (
+                        len(effective_targets.players)
+                        if hasattr(effective_targets, "players")
+                        else 0
+                    )
+                    self._update(progress=[], total_players=total_targets)
                     run_kwargs = {
                         "all_players": self.all_players,
                         "targets": effective_targets,
                         "progress": progress,
+                        "progress_cb": progress_cb,
                         "cancel_event": self._analysis_cancel,
                         "window_start_s": window_start_s,
                         "window_end_s": window_end_s,
@@ -2301,6 +2361,8 @@ class AutoScoutService:
                         map=None,
                         roster_count=0,
                         targets=[],
+                        progress=[],
+                        total_players=0,
                     )
                     break
 

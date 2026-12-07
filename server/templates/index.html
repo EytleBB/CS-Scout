@@ -15,7 +15,6 @@
   </div>
   <div id="global-controls" class="global-controls" aria-label="回放控制" hidden>
    <div class="speed-control">
-    <span class="control-caption">倍速</span>
     <div class="speed-toggle" role="group" aria-label="播放速度">
      <button id="speed-1" type="button" data-playback-speed="1" aria-pressed="false">1x</button>
      <button id="speed-2" type="button" data-playback-speed="2" class="active" aria-pressed="true">2x</button>
@@ -33,28 +32,29 @@
   <aside class="sidebar" aria-label="侦察控制">
    <div class="sidebar-scroll">
     <div class="platform-picker">
-     <div class="field-group">
-      <span class="platform-caption">平台</span>
-      <div class="platform-toggle" role="group" aria-label="数据平台切换">
-       <button id="platform-5e" type="button" data-platform="5e" class="active" aria-pressed="true">5E</button>
-       {% if local_mode %}
-       <button id="platform-perfectworld" type="button" data-platform="perfectworld" aria-pressed="false">完美平台</button>
-       <button id="platform-local-demos" type="button" data-platform="localdemos" aria-pressed="false">本地 Demo</button>
-       {% endif %}
-      </div>
-     </div>
      {% if local_mode %}
-     <div class="scout-mode-picker">
-      <span class="platform-caption">方式</span>
-      <div class="scout-mode-toggle" role="group" aria-label="侦察方式">
-       <button id="scout-auto" type="button" data-scout-mode="auto" class="active" aria-pressed="true">自动</button>
-       <button id="scout-manual" type="button" data-scout-mode="manual" aria-pressed="false">手动</button>
-      </div>
+     <div class="app-mode-toggle" role="group" aria-label="工作模式">
+      <button id="mode-match" type="button" data-app-mode="match" class="active" aria-pressed="true">比赛</button>
+      <button id="mode-review" type="button" data-app-mode="review" aria-pressed="false">复盘</button>
      </div>
      {% endif %}
+     <div class="platform-toggle" role="group" aria-label="数据平台切换">
+      <button id="platform-5e" type="button" data-platform="5e" class="active" aria-pressed="true">5E</button>
+      {% if local_mode %}
+      <button id="platform-perfectworld" type="button" data-platform="perfectworld" aria-pressed="false">完美平台</button>
+      <button id="platform-local-demos" type="button" data-platform="localdemos" aria-pressed="false" hidden>本地 Demo</button>
+      {% endif %}
+     </div>
     </div>
 
     {% if local_mode %}
+    <div id="fivee-client-bar" class="client-status-bar" hidden>
+     <span id="fivee-client-dot" class="status-dot" data-state="idle" aria-hidden="true"></span>
+     <span id="fivee-client-text" class="client-bar-text">正在检测 5E…</span>
+     <button id="fivee-launch-btn" type="button" class="mini-btn" hidden>打开 5E</button>
+     <button id="fivee-select-executable" type="button" class="mini-btn" hidden>选择 5E</button>
+    </div>
+
     <div id="pwa-auth-box" class="action-banner" hidden>
      <div class="action-banner-row">
       <span id="pwa-auth-status">完美账号未登录</span>
@@ -76,46 +76,10 @@
      </div>
     </div>
 
-    <div id="fivee-component" class="action-banner" hidden>
-     <div class="action-banner-row">
-      <span id="fivee-component-status">未找到 5E 客户端</span>
-      <button id="fivee-select-executable" type="button">选择 5E</button>
-     </div>
-    </div>
-
-    <div id="connection-guide" class="action-banner" hidden>
-     <span id="connection-guide-text"></span>
-     <div class="action-banner-row action-banner-actions">
-      <button id="connection-guide-retry" type="button" hidden>重试启动 5E</button>
-      <button id="connection-guide-manual" type="button">改用手动模式</button>
-     </div>
-    </div>
-
-    <div id="fivee-team-choice" class="fivee-team-choice" role="group" aria-label="选择本人所在队伍" hidden></div>
-
-    <div id="local-demo-controls" class="local-demo-controls" hidden>
-     <div id="local-demo-dropzone" class="local-demo-dropzone" role="button" tabindex="0" aria-label="拖入或点击选择本地 .dem 文件">
-      <input id="local-demo-files" type="file" accept=".dem" multiple hidden>
-      <div class="local-demo-dropzone-title">拖入 .dem 文件，或点击选择</div>
-      <div class="local-demo-dropzone-hint">支持同时选择多个 Demo（多地图可切换选择）</div>
-     </div>
-     <div id="local-demo-status" class="local-demo-status" role="status" aria-live="polite" hidden></div>
-     <div id="local-demo-session-box" class="local-demo-session-box" hidden>
-      <div class="local-demo-files-head">
-       <span id="local-demo-map" class="local-demo-map-badge" hidden></span>
-       <select id="local-demo-map-select" class="local-demo-map-select" aria-label="选择本地 Demo 地图" hidden></select>
-       <button id="local-demo-clear" type="button" class="link-btn">清空</button>
-      </div>
-      <div id="local-demo-file-list" class="local-demo-file-list"></div>
-      <div class="local-demo-players-head">
-       <span class="field-label">选择玩家</span>
-       <div class="local-demo-player-actions">
-        <button id="local-demo-select-all" type="button" class="link-btn">全选</button>
-        <button id="local-demo-select-common" type="button" class="link-btn">共同</button>
-        <button id="local-demo-select-none" type="button" class="link-btn">清空</button>
-       </div>
-      </div>
-      <div id="local-demo-players" class="local-demo-players" role="group" aria-label="本地 Demo 玩家多选"></div>
+    <div id="local-demo-sidebar-summary" class="local-demo-sidebar-summary" hidden>
+     <div class="local-demo-summary-row">
+      <span id="local-demo-summary-text" class="local-demo-summary-text">未选择 Demo</span>
+      <button id="local-demo-sidebar-manage" type="button" class="link-btn" hidden>返回列表</button>
      </div>
     </div>
     {% endif %}
@@ -127,15 +91,30 @@
      </div>
      <div id="platform-player-list" class="field-group">
       <div class="player-list-head">
-       <label id="player-input-label" class="field-label" for="u0">对手</label>
+       <label id="player-input-label" class="field-label" for="u0">用户</label>
        <button id="manual-clear" type="button" class="link-btn">清空</button>
       </div>
       <div class="player-inputs">
-       <input id="u0" autocomplete="off" maxlength="64" placeholder="输入用户名（可一次粘贴多行）">
-       <input id="u1" autocomplete="off" maxlength="64" aria-label="对手 2" placeholder="对手 2">
-       <input id="u2" autocomplete="off" maxlength="64" aria-label="对手 3" placeholder="对手 3">
-       <input id="u3" autocomplete="off" maxlength="64" aria-label="对手 4" placeholder="对手 4">
-       <input id="u4" autocomplete="off" maxlength="64" aria-label="对手 5" placeholder="对手 5">
+       <div class="player-input-row" data-player-row="0">
+        <input id="u0" autocomplete="off" maxlength="64" placeholder="输入用户名（可一次粘贴多行）">
+        <button type="button" class="player-input-clear" data-clear-user="0" aria-label="清空用户 1" hidden>×</button>
+       </div>
+       <div class="player-input-row" data-player-row="1">
+        <input id="u1" autocomplete="off" maxlength="64" aria-label="用户 2" placeholder="用户 2">
+        <button type="button" class="player-input-clear" data-clear-user="1" aria-label="清空用户 2" hidden>×</button>
+       </div>
+       <div class="player-input-row" data-player-row="2" hidden>
+        <input id="u2" autocomplete="off" maxlength="64" aria-label="用户 3" placeholder="用户 3">
+        <button type="button" class="player-input-clear" data-clear-user="2" aria-label="清空用户 3" hidden>×</button>
+       </div>
+       <div class="player-input-row" data-player-row="3" hidden>
+        <input id="u3" autocomplete="off" maxlength="64" aria-label="用户 4" placeholder="用户 4">
+        <button type="button" class="player-input-clear" data-clear-user="3" aria-label="清空用户 4" hidden>×</button>
+       </div>
+       <div class="player-input-row" data-player-row="4" hidden>
+        <input id="u4" autocomplete="off" maxlength="64" aria-label="用户 5" placeholder="用户 5">
+        <button type="button" class="player-input-clear" data-clear-user="4" aria-label="清空用户 5" hidden>×</button>
+       </div>
       </div>
      </div>
      {% if not local_mode %}
@@ -153,7 +132,6 @@
     <details id="settings-drawer" class="settings-drawer">
      <summary>
       <span>设置</span>
-      <span id="settings-summary" class="settings-summary"></span>
      </summary>
      <div class="settings-body">
       <div id="depth-field" class="settings-inline-field">
@@ -176,20 +154,18 @@
        </div>
        <div id="window-error" class="window-error" role="alert" hidden></div>
       </div>
-      <div class="field-group" data-five-e-only>
+      {% if not local_mode %}
+      <div id="analysis-mode-field" class="field-group" data-five-e-only>
        <span class="field-label">分析速度</span>
        <div class="analysis-mode-toggle" role="group" aria-label="分析模式">
-        <button id="mode-normal" type="button" data-analysis-mode="normal" class="{{ '' if local_mode else 'active' }}" aria-label="普通分析" aria-pressed="{{ 'false' if local_mode else 'true' }}">普通</button>
-        <button id="mode-fast" type="button" data-analysis-mode="fast" class="{{ 'active' if local_mode else '' }}" aria-label="快速分析" aria-pressed="{{ 'true' if local_mode else 'false' }}">快速</button>
+        <button id="mode-normal" type="button" data-analysis-mode="normal" class="active" aria-label="普通分析" aria-pressed="true">普通</button>
+        <button id="mode-fast" type="button" data-analysis-mode="fast" aria-label="快速分析" aria-pressed="false">快速</button>
        </div>
       </div>
+      {% endif %}
       {% if local_mode %}
-      <label id="pwa-auto-analyze-row" class="pwa-auto-toggle" hidden>
-       <input id="pwa-auto-analyze" type="checkbox">
-       <span>匹配后自动开始分析</span>
-      </label>
-      <label id="fivee-auto-analyze-row" class="pwa-auto-toggle" hidden>
-       <input id="fivee-auto-analyze" type="checkbox">
+      <label id="auto-analyze-row" class="pwa-auto-toggle" hidden>
+       <input id="auto-analyze" type="checkbox">
        <span>匹配后自动开始分析</span>
       </label>
       {% endif %}
@@ -233,14 +209,13 @@
        <button id="shutdown-server-btn" type="button" class="danger-outline-btn">安全退出服务</button>
       </div>
       {% endif %}
-      <div class="settings-shortcuts">快捷键：空格 播放/暂停 · ←/→ 微调 · C/T 切阵营 · 1-9 切视图</div>
      </div>
     </details>
    </div>
 
-   <section id="progress-panel" class="progress-panel" data-state="idle" aria-label="任务进度">
+   <section id="progress-panel" class="progress-panel" data-state="idle" aria-label="任务进度" hidden>
     <button id="progress-toggle" type="button" class="progress-heading" aria-expanded="false">
-     <span>任务进度</span>
+     <span class="progress-title-wrap"><span id="progress-chevron" class="progress-chevron" aria-hidden="true">▸</span><span>任务进度</span></span>
      <span id="progress-count">—</span>
     </button>
     <div id="progress-track" class="progress-track" role="progressbar" aria-label="分析进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
@@ -258,7 +233,7 @@
    </section>
   </aside>
 
-  <main class="content-area" aria-label="对手分析结果">
+  <main class="content-area" aria-label="分析结果">
    <div class="content-shell">
     <section class="map-view glass-panel" aria-label="回放工作区">
      <div id="empty-state" class="empty-state">
@@ -266,9 +241,56 @@
        <div class="map-placeholder" aria-hidden="true"><span class="map-placeholder-ring"></span></div>
        <strong id="empty-title">等待对局</strong>
        <p id="empty-hint" class="empty-hint">进入匹配后将自动识别双方名单</p>
+       {% if local_mode %}
+       <button id="empty-fivee-action" type="button" class="empty-primary-btn" hidden>打开 5E</button>
+       {% endif %}
        <div id="auto-targets-preview" class="auto-targets-preview" hidden></div>
       </div>
      </div>
+
+     {% if local_mode %}
+     <section id="local-demo-workspace" class="local-demo-workspace" aria-label="本地 Demo 工作区" hidden>
+      <div id="local-demo-dropzone" class="local-demo-dropzone" role="button" tabindex="0" aria-label="拖入或选择本地 .dem 文件">
+       <input id="local-demo-files" type="file" accept=".dem" multiple hidden>
+       <div class="local-demo-dropzone-title">拖入 .dem 文件到此处</div>
+       <div class="local-demo-dropzone-hint">支持同时选择多个 Demo（多地图可切换选择）</div>
+       <div class="local-demo-dropzone-actions">
+        <button id="local-demo-pick-btn" type="button" class="empty-primary-btn">选择本地 .dem 文件</button>
+       </div>
+      </div>
+      <div id="local-demo-progress" class="local-demo-progress" hidden>
+       <div class="progress-track">
+        <span id="local-demo-progress-fill" class="local-demo-progress-fill"></span>
+       </div>
+      </div>
+      <div id="local-demo-status" class="local-demo-status" role="status" aria-live="polite" hidden></div>
+      <div id="local-demo-session-box" class="local-demo-session-box" hidden>
+       <div class="local-demo-files-head">
+        <span id="local-demo-map" class="local-demo-map-badge" hidden></span>
+        <select id="local-demo-map-select" class="local-demo-map-select" aria-label="选择本地 Demo 地图" hidden></select>
+        <button id="local-demo-clear" type="button" class="link-btn">清空</button>
+       </div>
+       <div id="local-demo-file-list" class="local-demo-file-list"></div>
+       <div class="local-demo-players-head">
+        <span class="field-label">选择玩家</span>
+        <div class="local-demo-player-actions">
+         <button id="local-demo-select-all" type="button" class="link-btn">全选</button>
+         <button id="local-demo-select-common" type="button" class="link-btn">共同</button>
+         <button id="local-demo-select-none" type="button" class="link-btn">清空</button>
+        </div>
+       </div>
+       <div id="local-demo-players" class="local-demo-players" role="group" aria-label="本地 Demo 玩家多选"></div>
+      </div>
+     </section>
+     {% endif %}
+
+     <section id="analysis-board" class="analysis-board" aria-label="分析进度看板" hidden>
+      <div class="analysis-board-head">
+       <strong id="analysis-board-title">正在分析…</strong>
+       <span id="analysis-board-sub" class="analysis-board-sub"></span>
+      </div>
+      <div id="analysis-board-grid" class="analysis-board-grid"></div>
+     </section>
 
      <section id="prep-panel" class="prep-panel" aria-label="赛前情报" hidden>
       <header class="prep-head">
@@ -282,9 +304,8 @@
        </div>
       </header>
       <div id="prep-map-picker" class="prep-map-picker" hidden>
-       <span>选择比赛地图</span>
-       <select id="prep-map-select" aria-label="选择比赛地图"></select>
-       <button id="prep-map-start" type="button">用此地图开始</button>
+       <span class="prep-map-picker-label">选择比赛地图</span>
+       <div id="prep-map-buttons" class="prep-map-buttons" role="group" aria-label="选择比赛地图"></div>
       </div>
       <div id="prep-insights" class="prep-insights" hidden></div>
       <div id="prep-compare" class="prep-compare" hidden></div>
@@ -295,7 +316,6 @@
       <nav id="view-switcher" class="view-switcher" role="group" aria-label="回放视图选择" hidden></nav>
       <button id="grenade-filter" type="button" class="grenade-filter-btn" title="切换道具显示">道具：全部</button>
       <div class="view-side-controls">
-       <span class="control-caption">阵营</span>
        <div class="side-toggle" role="group" aria-label="阵营筛选">
         <button id="side-ct" type="button" class="active" aria-pressed="true">CT</button>
         <button id="side-t" type="button" aria-pressed="false">T</button>

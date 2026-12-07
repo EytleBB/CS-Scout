@@ -364,8 +364,17 @@ function buildPrepRow(player, source = "", options = {}) {
   const replayViewKey = typeof options.getReplayViewKey === "function"
     ? options.getReplayViewKey(player)
     : null;
+  const liveProgress = !replayViewKey && options.teamLabel !== "ours" && typeof options.getPlayerProgress === "function"
+    ? options.getPlayerProgress(player)
+    : null;
   if (replayViewKey) {
     nameLine.append(buildPrepBadge("可看回放", "prep-badge-replay"));
+  } else if (liveProgress && liveProgress.label) {
+    const progressBadge = buildPrepBadge(liveProgress.label, "prep-badge-progress");
+    if (liveProgress.stateKind && progressBadge.dataset) {
+      progressBadge.dataset.state = String(liveProgress.stateKind);
+    }
+    nameLine.append(progressBadge);
   } else if (options.pinnedKeys && playerKey && options.pinnedKeys.has(playerKey)) {
     nameLine.append(buildPrepBadge("优先", "prep-badge-priority"));
   }
@@ -451,6 +460,29 @@ function buildPrepTeam(team, source = "", options = {}) {
     ? `均分 ${Math.round(scores.reduce((sum, value) => sum + value, 0) / scores.length)}`
     : "暂无评分";
   head.append(label, average);
+  const teamOptions = Array.isArray(options.teamOptions) ? options.teamOptions : [];
+  const inferredId = team.team_id || (team.side === 1 ? "t1" : (team.side === 2 ? "t2" : ""));
+  const matchedOption = teamOptions.find((opt) => opt && opt.id === inferredId);
+  if (
+    matchedOption &&
+    team.label !== "ours" &&
+    team.label !== "theirs" &&
+    team.label !== "unassigned" &&
+    typeof options.onSelectTeam === "function"
+  ) {
+    const selectBtn = document.createElement("button");
+    selectBtn.type = "button";
+    selectBtn.className = "prep-select-team-btn";
+    selectBtn.textContent = "这是我方";
+    if (selectBtn.dataset) selectBtn.dataset.teamId = matchedOption.id;
+    selectBtn.disabled = Boolean(options.teamSelectDisabled);
+    if (typeof selectBtn.addEventListener === "function") {
+      selectBtn.addEventListener("click", () => {
+        options.onSelectTeam(matchedOption.id, team);
+      });
+    }
+    head.append(selectBtn);
+  }
 
   const rows = document.createElement("div");
   rows.className = "prep-rows";
@@ -621,9 +653,34 @@ function renderPrepPanel(data, options = {}) {
   if (!panel || !teams) return false;
   const compare = doc.querySelector("#prep-compare");
   const insights = doc.querySelector("#prep-insights");
-  const hasTeams = Boolean(data && Array.isArray(data.teams) && data.teams.length);
+  const rawTeamOptions = Array.isArray(data && data.team_options)
+    ? data.team_options
+    : (Array.isArray(options && options.teamOptions) ? options.teamOptions : []);
+  let teamsList = Array.isArray(data && data.teams) ? data.teams : [];
+  if (!teamsList.length && rawTeamOptions.length > 0) {
+    teamsList = rawTeamOptions
+      .filter((opt) => opt && (opt.id === "t1" || opt.id === "t2"))
+      .map((opt, idx) => ({
+        side: opt.id === "t2" ? 2 : (opt.id === "t1" ? 1 : idx + 1),
+        team_id: opt.id,
+        label: "unknown",
+        aggregates: {},
+        players: Array.isArray(opt.players)
+          ? opt.players.map((p) => ({
+              nickname: (p && (p.nickname || p.username)) || "未知玩家",
+              steam_id: (p && (p.steam_id || p.steamid)) || "",
+              has_stats: Boolean(p && p.has_stats),
+              ...p
+            }))
+          : []
+      }));
+  }
+  const hasTeams = teamsList.length > 0;
   const unassignedPlayers = data && Array.isArray(data.unassigned) ? data.unassigned : [];
-  const usable = Boolean(data && data.available && (hasTeams || unassignedPlayers.length > 0));
+  const usable = Boolean(
+    data && (data.available || rawTeamOptions.length > 0) &&
+    (hasTeams || unassignedPlayers.length > 0)
+  );
   if (!usable) {
     panel.hidden = true;
     teams.replaceChildren();
@@ -639,17 +696,15 @@ function renderPrepPanel(data, options = {}) {
   }
   const keepHidden = Boolean(options && options.keepHidden);
   panel.hidden = keepHidden;
+  const needsManualMap = Boolean(
+    !data.map && (data.team_source === "ipc_pregame" || data.needs_map || options.needsMap)
+  );
   const mapEl = doc.querySelector("#prep-map");
   if (mapEl) {
     mapEl.textContent = formatPrepMapName(data.map)
-      || (data.team_source === "ipc_pregame" ? "已匹配 · 等待地图" : "未知地图");
+      || (needsManualMap ? "已匹配 · 请选择地图" : (data.team_source === "ipc_pregame" ? "已匹配 · 等待地图" : "未知地图"));
   }
   const mapPicker = doc.querySelector("#prep-map-picker");
-  const mapSelect = doc.querySelector("#prep-map-select");
-  const mapStart = doc.querySelector("#prep-map-start");
-  const needsManualMap = Boolean(
-    data.available && !data.map && data.team_source === "ipc_pregame"
-  );
   const mapOptions = needsManualMap ? prepMapOptions(options) : [];
   let mapButtons = doc.querySelector("#prep-map-buttons");
   if (needsManualMap && mapOptions.length > 0 && mapPicker) {
@@ -659,53 +714,35 @@ function renderPrepPanel(data, options = {}) {
       mapButtons.className = "prep-map-buttons";
       mapPicker.appendChild(mapButtons);
     }
-    mapButtons.style.cssText =
-      "display:flex;flex-wrap:wrap;gap:6px;flex:1 1 100%;margin-top:2px;";
     mapButtons.replaceChildren();
     for (const mapName of mapOptions) {
       const button = document.createElement("button");
       button.type = "button";
+      button.className = "prep-map-pill";
       button.dataset.prepMap = mapName;
       button.textContent = formatPrepMapName(mapName) || mapName;
-      button.style.cssText =
-        "padding:4px 9px;border-radius:8px;border:1px solid rgba(220,180,80,.55);" +
-        "background:rgba(220,180,80,.12);color:var(--text);font:inherit;cursor:pointer;";
+      if (typeof options.onSelectMap === "function" && typeof button.addEventListener === "function") {
+        button.addEventListener("click", () => {
+          options.onSelectMap(mapName);
+        });
+      }
       mapButtons.appendChild(button);
     }
   } else if (mapButtons) {
     mapButtons.replaceChildren();
   }
   if (mapPicker) {
-    mapPicker.hidden = !(needsManualMap && mapSelect && mapOptions.length > 0);
-    if (needsManualMap && mapSelect && mapOptions.length > 0) {
-      const previous = String(mapSelect.value || "");
-      mapSelect.replaceChildren();
-      const placeholder = doc.createElement("option");
-      placeholder.value = "";
-      placeholder.textContent = "选择地图…";
-      mapSelect.appendChild(placeholder);
-      for (const mapName of mapOptions) {
-        const option = doc.createElement("option");
-        option.value = mapName;
-        option.textContent = formatPrepMapName(mapName) || mapName;
-        mapSelect.appendChild(option);
-      }
-      mapSelect.value = mapOptions.includes(previous) ? previous : "";
-      if (mapStart) mapStart.disabled = !mapSelect.value;
-      if (mapSelect.dataset.prepMapBound !== "1") {
-        mapSelect.dataset.prepMapBound = "1";
-        mapSelect.addEventListener("change", () => {
-          const button = doc.querySelector("#prep-map-start");
-          if (button) button.disabled = !mapSelect.value;
-        });
-      }
-    }
+    mapPicker.hidden = !(needsManualMap && mapOptions.length > 0);
   }
   const source = String(data.source || "");
   const metaEl = doc.querySelector("#prep-meta");
   if (metaEl) {
     if (data.fresh === false) {
       metaEl.textContent = "数据可能已过期";
+    } else if (rawTeamOptions.length > 0 && hasTeams) {
+      metaEl.textContent = "请选择你所在的队伍";
+    } else if (needsManualMap) {
+      metaEl.textContent = data.team_source === "ipc_pregame" ? "已分队 · 等待地图" : "请点击下方地图开始分析";
     } else if (data.team_source === "ipc_pregame") {
       metaEl.textContent = data.map ? "已分队" : "已分队 · 等待地图";
     } else if (data.team_source === "spectator" && data.session_phase && data.session_phase !== "assigned") {
@@ -725,30 +762,31 @@ function renderPrepPanel(data, options = {}) {
       ? `已获取 ${withStats}/${total} 人资料`
       : "";
   }
+  const teamRenderOptions = { ...options, teamOptions: rawTeamOptions };
   if (hasTeams) {
-    const teamNodes = data.teams.map((team) => buildPrepTeam(team, source, options));
+    const teamNodes = teamsList.map((team) => buildPrepTeam(team, source, teamRenderOptions));
     if (unassignedPlayers.length > 0) {
       teamNodes.push(
         buildPrepTeam(
           { side: 0, label: "unassigned", pending_connect: true, players: unassignedPlayers },
           source,
-          options
+          teamRenderOptions
         )
       );
     }
     teams.replaceChildren(...teamNodes);
   } else {
     teams.replaceChildren(
-      buildPrepTeam({ side: 0, label: "unassigned", players: unassignedPlayers }, source, options)
+      buildPrepTeam({ side: 0, label: "unassigned", players: unassignedPlayers }, source, teamRenderOptions)
     );
   }
   if (compare) {
-    const rows = hasTeams ? buildPrepCompare(data.teams) : [];
+    const rows = hasTeams ? buildPrepCompare(teamsList) : [];
     compare.replaceChildren(...rows);
     compare.hidden = rows.length === 0;
   }
   if (insights) {
-    const rows = hasTeams ? buildPrepInsights(data) : [];
+    const rows = hasTeams ? buildPrepInsights({ ...data, teams: teamsList }) : [];
     insights.replaceChildren(...rows);
     insights.hidden = rows.length === 0;
   }

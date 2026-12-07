@@ -25,7 +25,11 @@ from .pwa_client import (
 )
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = (
+    Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parents[1]
+)
 SERVER_DIR = ROOT / "server"
 DEFAULT_DEMO_DIR = Path(os.getenv(
     "CS_SCOUT_PWA_DEMO_DIR",
@@ -174,6 +178,8 @@ def _parse_player_output(
     demos_found: int,
     window_start_s: float = 0.0,
     window_end_s: float | None = None,
+    *,
+    progress_step_cb: Callable[[int, str], None] | None = None,
 ) -> tuple[int, dict[str, object] | None, dict[str, str] | None]:
     """Picklable worker: parse one player's demos and write its final JSON."""
     start_s, end_s = _normalize_time_window(window_start_s, window_end_s)
@@ -181,9 +187,14 @@ def _parse_player_output(
     rounds: list[dict] = []
     parsed_stats: list[dict] = []
     parsed_demo_count = 0
+    total_dem_files = sum(len(files) for _match_id, files in demos_and_files)
+    current_dem_file = 0
 
     for _match_id, dem_files in demos_and_files:
         for dem_file in dem_files:
+            current_dem_file += 1
+            if progress_step_cb is not None and total_dem_files > 0:
+                progress_step_cb(4, f"解析 Demo {current_dem_file}/{total_dem_files}…")
             if hasattr(parse, "parse_demo_with_context") and hasattr(
                 combat, "parse_combat_stats_from_context"
             ):
@@ -237,6 +248,8 @@ def _parse_player_output(
             "reason": "历史 Demo 中没有解析出可用回合",
         }
 
+    if progress_step_cb is not None:
+        progress_step_cb(5, "生成回放数据…")
     cstats = combat.aggregate_combat_stats(parsed_stats) or DEFAULT_COMBAT_STATS.copy()
     domain = f"pwa_{player.steamid}"
     payload = _call_with_window(
@@ -408,6 +421,14 @@ def run(
     return summary
 
 
+def _accepts_progress_cb(fn) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return "progress_cb" in sig.parameters
+
+
 def run_roster(
     players: list[PerfectWorldPlayer],
     account_steamid: str,
@@ -426,6 +447,7 @@ def run_roster(
     verify_only: bool = False,
     require_public_dns: bool = True,
     progress: Callable[[str], None] | None = None,
+    progress_cb: Callable[[int, int, str, int, str], None] | None = None,
     discovery_workers: int | None = None,
     download_workers: int | None = None,
     parse_workers: int | None = None,
@@ -465,11 +487,28 @@ def run_roster(
     maps.load_map(normalized_map)
     pwa = client or PerfectWorldClient(safe_account, access_token)
     raw_emit = progress or (lambda _message: None)
+    total_players = len(ordered_players)
+    progress_lock = threading.Lock()
 
     def emit(message: str) -> None:
         _raise_if_cancelled(cancel_event)
         raw_emit(message)
         _raise_if_cancelled(cancel_event)
+
+    def emit_player(player_index: int, step: int, msg: str) -> None:
+        if progress_cb is None:
+            return
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        target_player = ordered_players[player_index]
+        with progress_lock:
+            progress_cb(
+                player_index,
+                total_players,
+                target_player.nickname,
+                step,
+                msg,
+            )
     result_dir = Path(output_dir).resolve()
     shared_demo_dir = Path(demo_dir).resolve() / "shared"
     discovery_worker_count = _worker_count(
@@ -517,6 +556,8 @@ def run_roster(
         return player_index, result
 
     completed_discoveries = 0
+    for index in range(total_players):
+        emit_player(index, 1, "正在查询对局列表…")
     with ThreadPoolExecutor(
         max_workers=min(discovery_worker_count, len(ordered_players)),
         thread_name_prefix="pwa-discovery",
@@ -541,18 +582,21 @@ def run_roster(
                         "reason": str(exc),
                         "discovered_match_ids": list(exc.discovered_match_ids),
                     }
+                    emit_player(index, 6, "失败")
                 except PerfectWorldDependencyError as exc:
                     discoveries[player.steamid] = []
                     failure_by_index[index] = {
                         "username": player.nickname,
                         "reason": str(exc),
                     }
+                    emit_player(index, 6, "失败")
                 except Exception:
                     discoveries[player.steamid] = []
                     failure_by_index[index] = {
                         "username": player.nickname,
                         "reason": "历史对局查询失败",
                     }
+                    emit_player(index, 6, "失败")
                 completed_discoveries += 1
                 emit(
                     f"历史对局查询完成（{completed_discoveries}/{len(ordered_players)}）…"
@@ -637,6 +681,7 @@ def run_roster(
                         "username": player.nickname,
                         "reason": "该地图没有可用历史 Demo",
                     }
+                    emit_player(player_index, 6, "失败")
                 continue
             checked = [
                 verify_cache[demo.match_id]
@@ -656,6 +701,7 @@ def run_roster(
                         "verified_demos": checked,
                     }
                 )
+                emit_player(player_index, 6, "完成")
             else:
                 first_reason = next(
                     (str(item["reason"]) for item in checked if item.get("reason")),
@@ -665,6 +711,7 @@ def run_roster(
                     "username": player.nickname,
                     "reason": f"发现 {len(demos)} 场 Demo，校验失败：{first_reason}",
                 }
+                emit_player(player_index, 6, "失败")
 
         failed = [failure_by_index[index] for index in sorted(failure_by_index)]
         downloadable_unique = sum(
@@ -702,14 +749,63 @@ def run_roster(
         )
         return summary
 
+    match_to_players: dict[str, list[int]] = {}
+    player_dl_total: dict[int, int] = {}
+    player_dl_done: dict[int, int] = {}
+    player_last_pct: dict[int, int] = {}
+    dl_state_lock = threading.Lock()
+    for player_index, player in enumerate(ordered_players):
+        demos = discoveries.get(player.steamid, [])
+        if not demos:
+            if player_index not in failure_by_index:
+                failure_by_index[player_index] = {
+                    "username": player.nickname,
+                    "reason": "该地图没有可用历史 Demo",
+                }
+                emit_player(player_index, 6, "失败")
+            continue
+        player_dl_total[player_index] = len(demos)
+        player_dl_done[player_index] = 0
+        player_last_pct[player_index] = -1
+        for demo in demos:
+            match_to_players.setdefault(demo.match_id, []).append(player_index)
+        emit_player(player_index, 3, f"下载 Demo 0/{len(demos)}…")
+
+    supports_dl_progress = _accepts_progress_cb(downloader)
+
+    def _on_download_bytes(match_id: str, downloaded: int, total: int) -> None:
+        if progress_cb is None or not total or total <= 0:
+            return
+        pct = int(min(100, max(0, round(100.0 * float(downloaded) / float(total)))))
+        pending: list[tuple[int, str]] = []
+        with dl_state_lock:
+            for p_idx in match_to_players.get(match_id, ()):
+                prev = player_last_pct.get(p_idx, -1)
+                if pct >= 100 or prev < 0 or (pct - prev) >= 5:
+                    player_last_pct[p_idx] = pct
+                    n = player_dl_total[p_idx]
+                    k = min(n, player_dl_done[p_idx] + 1)
+                    pending.append((p_idx, f"下载 Demo {k}/{n} · {pct}%…"))
+        for p_idx, msg in pending:
+            emit_player(p_idx, 3, msg)
+
     def download_demo(demo):
         _raise_if_cancelled(cancel_event)
+        dl_kwargs = {
+            "headers": dict(download_headers),
+            "require_public_dns": require_public_dns,
+        }
+        if supports_dl_progress:
+            dl_kwargs["progress_cb"] = (
+                lambda downloaded, total, mid=demo.match_id: _on_download_bytes(
+                    mid, downloaded, total
+                )
+            )
         result = downloader(
             demo.match_id,
             demo.demo_url,
             shared_demo_dir,
-            headers=dict(download_headers),
-            require_public_dns=require_public_dns,
+            **dl_kwargs,
         )
         _raise_if_cancelled(cancel_event)
         return demo.match_id, result
@@ -735,6 +831,16 @@ def run_roster(
                         raise
                     except Exception:
                         failed_downloads.add(demo.match_id)
+                    finished_players: list[tuple[int, int, int]] = []
+                    with dl_state_lock:
+                        for p_idx in match_to_players.get(demo.match_id, ()):
+                            player_dl_done[p_idx] += 1
+                            player_last_pct[p_idx] = -1
+                            finished_players.append(
+                                (p_idx, player_dl_done[p_idx], player_dl_total[p_idx])
+                            )
+                    for p_idx, k, n in finished_players:
+                        emit_player(p_idx, 3, f"下载 Demo {k}/{n}…")
                     completed_downloads += 1
                     emit(f"历史 Demo 准备完成（{completed_downloads}/{total_unique}）…")
             finally:
@@ -753,6 +859,7 @@ def run_roster(
                     "username": player.nickname,
                     "reason": "该地图没有可用历史 Demo",
                 }
+                emit_player(player_index, 6, "失败")
             continue
         demos_and_files = [
             (demo.match_id, download_cache.get(demo.match_id, []))
@@ -765,25 +872,40 @@ def run_roster(
     result_by_index: dict[int, dict[str, object]] = {}
     completed_players = 0
 
-    def accept_parse_result(parsed):
+    def accept_parse_result(parsed, *, emitted_build_step: bool = False):
         nonlocal completed_players
         index, result, player_failure = parsed
         if result is not None:
             result_by_index[index] = result
+            if not emitted_build_step:
+                emit_player(index, 5, "生成回放数据…")
+            emit_player(index, 6, "完成")
         if player_failure is not None:
             failure_by_index[index] = player_failure
+            emit_player(index, 6, "失败")
         completed_players += 1
         emit(f"玩家侦察数据生成完成（{completed_players}/{len(parse_jobs)}）…")
 
     if parse_worker_count == 1:
         for index, player, demos_and_files, demos_found in parse_jobs:
             _raise_if_cancelled(cancel_event)
-            accept_parse_result(_parse_player_output(
-                index, player, demos_and_files, normalized_map,
-                str(result_dir), demos_found,
-                start_s, end_s,
-            ))
+            accept_parse_result(
+                _parse_player_output(
+                    index, player, demos_and_files, normalized_map,
+                    str(result_dir), demos_found,
+                    start_s, end_s,
+                    progress_step_cb=lambda step, msg, _idx=index: emit_player(
+                        _idx, step, msg
+                    ),
+                ),
+                emitted_build_step=True,
+            )
     elif parse_jobs:
+        for index, _player, demos_and_files, _demos_found in parse_jobs:
+            total_dem = max(
+                1, sum(len(files) for _, files in demos_and_files) or len(demos_and_files)
+            )
+            emit_player(index, 4, f"解析 Demo 1/{total_dem}…")
         with ProcessPoolExecutor(
             max_workers=min(parse_worker_count, len(parse_jobs)),
             mp_context=multiprocessing.get_context("spawn"),

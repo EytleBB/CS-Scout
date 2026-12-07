@@ -183,3 +183,67 @@ def test_get_dll_status_falls_back_to_builtin_when_no_dll_and_not_forced(monkeyp
     if native_signer.os.name == "nt":
         assert dll_only_status["ready"] is False
         assert dll_only_status["code"] == "not_found"
+
+
+def test_ensure_bridge_uses_bundled_binary_when_frozen_without_csc(monkeypatch, tmp_path):
+    import sys
+
+    meipass = tmp_path / "bundle"
+    bundled_exe = (
+        meipass / "perfectworld_experiment" / "native" / "bin" / "PwaSwapBridge.exe"
+    )
+    bundled_exe.parent.mkdir(parents=True, exist_ok=True)
+    bundled_exe.write_bytes(b"MZ-bundled-bridge")
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(meipass), raising=False)
+    monkeypatch.setattr(
+        native_signer.subprocess,
+        "run",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("csc must not run")),
+    )
+
+    assert native_signer.ensure_bridge() == bundled_exe
+
+
+def test_ensure_bridge_compiles_to_localappdata_when_frozen_binary_absent(
+    monkeypatch, tmp_path
+):
+    import sys
+
+    meipass = tmp_path / "bundle"
+    bundled_src = meipass / "perfectworld_experiment" / "native" / "PwaSwapBridge.cs"
+    bundled_src.parent.mkdir(parents=True, exist_ok=True)
+    bundled_src.write_text("// stub bridge", encoding="utf-8")
+
+    fake_csc = tmp_path / "csc.exe"
+    fake_csc.write_bytes(b"MZ-csc")
+    local_app_data = tmp_path / "LocalAppData"
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(meipass), raising=False)
+    monkeypatch.setattr(native_signer, "CSC", fake_csc)
+    monkeypatch.setattr(native_signer.os, "name", "nt")
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app_data))
+
+    expected_out = local_app_data / "CS-Scout" / "bin" / "PwaSwapBridge.exe"
+    calls = []
+
+    def fake_run(cmd, **_kwargs):
+        calls.append(cmd)
+        out_arg = next(arg[5:] for arg in cmd if str(arg).startswith("/out:"))
+        Path(out_arg).parent.mkdir(parents=True, exist_ok=True)
+        Path(out_arg).write_bytes(b"MZ-compiled")
+        return type("Completed", (), {"returncode": 0, "stdout": ""})()
+
+    monkeypatch.setattr(native_signer.subprocess, "run", fake_run)
+
+    result = native_signer.ensure_bridge()
+    assert result == expected_out
+    assert expected_out.is_file()
+    assert len(calls) == 1
+    assert str(bundled_src) in calls[0]
+    assert f"/out:{expected_out}" in calls[0]
+    # Second call reuses the compiled binary without re-running csc.exe.
+    assert native_signer.ensure_bridge() == expected_out
+    assert len(calls) == 1

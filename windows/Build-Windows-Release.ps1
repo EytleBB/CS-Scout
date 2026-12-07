@@ -4,7 +4,8 @@
 param(
     [string]$Version = "",
     [string]$ProjectRoot = "",
-    [string]$OutputDirectory = ""
+    [string]$OutputDirectory = "",
+    [string]$PythonExecutable = ""
 )
 
 Set-StrictMode -Version Latest
@@ -18,6 +19,7 @@ $ExpectedReleaseVersion = ([System.IO.File]::ReadAllText($versionFilePath)).Trim
 if ([string]::IsNullOrWhiteSpace($Version)) {
     $Version = $ExpectedReleaseVersion
 }
+
 $ExpectedMaps = @(
     "de_ancient", "de_anubis", "de_dust2", "de_inferno",
     "de_mirage", "de_nuke", "de_overpass", "de_train"
@@ -40,7 +42,6 @@ function Get-NormalizedFullPath([string]$Path, [string]$BasePath = "") {
     if ([string]::IsNullOrWhiteSpace($Path)) {
         throw "A required path was empty."
     }
-
     if (-not [System.IO.Path]::IsPathRooted($Path)) {
         if ([string]::IsNullOrWhiteSpace($BasePath)) {
             $Path = Join-Path (Get-Location).Path $Path
@@ -59,7 +60,6 @@ function Get-ContainedRelativePath([string]$BasePath, [string]$FullPath) {
     )
     $candidate = [System.IO.Path]::GetFullPath($FullPath)
     $prefix = $base + [System.IO.Path]::DirectorySeparatorChar
-
     if (-not $candidate.StartsWith($prefix, $PathComparison)) {
         throw "Path escapes the allowed root: $candidate"
     }
@@ -69,7 +69,6 @@ function Get-ContainedRelativePath([string]$BasePath, [string]$FullPath) {
 function Assert-NoReparsePoint([string]$RootPath, [string]$TargetPath) {
     $root = [System.IO.Path]::GetFullPath($RootPath).TrimEnd("\", "/")
     $current = [System.IO.Path]::GetFullPath($TargetPath).TrimEnd("\", "/")
-
     while ($true) {
         $item = Get-Item -LiteralPath $current -Force
         if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
@@ -78,7 +77,6 @@ function Assert-NoReparsePoint([string]$RootPath, [string]$TargetPath) {
         if ([string]::Equals($current, $root, $PathComparison)) {
             break
         }
-
         $parent = [System.IO.Path]::GetDirectoryName($current)
         if ([string]::IsNullOrEmpty($parent) -or
             (-not ($current.StartsWith($root + [System.IO.Path]::DirectorySeparatorChar, $PathComparison)))) {
@@ -129,6 +127,44 @@ function Assert-WebPFile([string]$Path) {
     }
 }
 
+function Assert-IcoFile([string]$Path) {
+    $bytes = New-Object byte[] 6
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        Assert-True ($stream.Length -gt 22) "ICO file is empty or truncated: $Path"
+        $read = $stream.Read($bytes, 0, $bytes.Length)
+        Assert-True ($read -eq 6) "Could not read the ICO header: $Path"
+        Assert-True ($bytes[0] -eq 0 -and $bytes[1] -eq 0 -and $bytes[2] -eq 1 -and $bytes[3] -eq 0) `
+            "File does not have a valid ICO header: $Path"
+        $count = [int]$bytes[4] + ([int]$bytes[5] -shl 8)
+        Assert-True ($count -ge 1) "ICO file contains no icon images: $Path"
+    }
+    finally {
+        $stream.Dispose()
+    }
+}
+
+function Assert-X86Executable([string]$Path) {
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        Assert-True ($stream.Length -gt 128) "PE file is empty or truncated: $Path"
+        $dos = New-Object byte[] 64
+        Assert-True ($stream.Read($dos, 0, 64) -eq 64) "Could not read DOS header: $Path"
+        Assert-True ($dos[0] -eq 0x4D -and $dos[1] -eq 0x5A) "Missing MZ header: $Path"
+        $peOffset = [System.BitConverter]::ToInt32($dos, 0x3C)
+        Assert-True ($peOffset -ge 64 -and $peOffset -lt ($stream.Length - 6)) "Invalid PE offset: $Path"
+        $null = $stream.Seek($peOffset, [System.IO.SeekOrigin]::Begin)
+        $pe = New-Object byte[] 6
+        Assert-True ($stream.Read($pe, 0, 6) -eq 6) "Could not read PE header: $Path"
+        Assert-True ($pe[0] -eq 0x50 -and $pe[1] -eq 0x45 -and $pe[2] -eq 0 -and $pe[3] -eq 0) "Invalid PE signature: $Path"
+        $machine = [System.BitConverter]::ToUInt16($pe, 4)
+        Assert-True ($machine -eq 0x014C) "PwaSwapBridge.exe must be compiled as 32-bit x86 (machine=0x014C): $Path"
+    }
+    finally {
+        $stream.Dispose()
+    }
+}
+
 function Convert-ToFiniteDouble([object]$Value, [string]$Description) {
     $number = 0.0
     $text = [System.Convert]::ToString($Value, [System.Globalization.CultureInfo]::InvariantCulture)
@@ -151,7 +187,6 @@ function Assert-MapMetadata([string]$Path, [string]$MapName) {
     catch {
         throw "Invalid map metadata JSON for $MapName`: $($_.Exception.Message)"
     }
-
     Assert-True ($null -ne $metadata) "Map metadata is empty for $MapName."
     Assert-True ($null -ne $metadata.PSObject.Properties["transform"]) "Map metadata has no transform for $MapName."
     $transform = $metadata.transform
@@ -217,60 +252,51 @@ function Assert-PerfectWorldRequirements([string]$Path) {
         "Perfect World cryptography dependency must remain pinned to 46.0.7."
 }
 
+function Assert-BuildRequirements([string]$Path) {
+    $lines = @([System.IO.File]::ReadAllLines($Path, $Utf8NoBom) | ForEach-Object {
+        $_.Trim()
+    } | Where-Object { $_ -and -not $_.StartsWith("#") })
+    Assert-True ($lines.Count -ge 1) "windows\requirements-build.txt cannot be empty."
+    $hasPyInstaller = $false
+    foreach ($line in $lines) {
+        $match = [regex]::Match($line, '^([A-Za-z0-9][A-Za-z0-9_.-]*)==([A-Za-z0-9_.+!-]+)$')
+        Assert-True $match.Success "Build dependency must be strictly pinned with ==: $line"
+        if ($match.Groups[1].Value -ieq "pyinstaller") {
+            $hasPyInstaller = $true
+        }
+    }
+    Assert-True $hasPyInstaller "windows\requirements-build.txt must pin pyinstaller."
+}
+
 function Assert-AllowedRelativePath([string]$RelativePath) {
     $path = $RelativePath.Replace("\", "/")
-    $forbiddenSegmentPattern = '(?i)(^|/)(?:\.git|\.github|\.venv|venv|__pycache__|tests?|deploy|tools|docs|demos_opponents|output|\.pytest[^/]*)(?:/|$)'
-    if ($path -match $forbiddenSegmentPattern) {
+    $alwaysForbiddenSegment = '(?i)(^|/)(?:\.git|\.github|\.venv|venv|demos_opponents|output|\.pytest[^/]*)(?:/|$)'
+    if ($path -match $alwaysForbiddenSegment) {
         throw "Forbidden directory entered the Windows release: $path"
     }
-    if ($path -match '(?i)(^|/)(?:\.env(?:\..*)?|secret\.key|credentials\.json|\.demo_index\.json|AGENTS\.md|CLAUDE\.md|replay_test\.html|server(?:_run)?\.log)$') {
+    if ($path -match '(?i)^(?:_internal/(?:server|perfectworld_experiment|windows)/)?(?:__pycache__|tests?|deploy|tools|docs)(?:/|$)') {
+        throw "Forbidden repository directory entered the Windows release: $path"
+    }
+    if ($path -match '(?i)(^|/)(?:\.env(?:\..*)?|secret\.key|credentials\.json|\.demo_index\.json|AGENTS\.md|CLAUDE\.md|replay_test\.html|prep_test\.html|server(?:_run)?\.log)$') {
         throw "Forbidden file entered the Windows release: $path"
     }
     if ($path -match '(?i)\.(?:zip|7z|rar|tar|gz|bz2|xz)$') {
-        throw "Nested archive entered the Windows release: $path"
+        if ($path -notmatch '(?i)^_internal/' -or $path -match '(?i)^_internal/(?:server|perfectworld_experiment|windows)/') {
+            throw "Nested archive entered the Windows release: $path"
+        }
     }
-}
-
-function Copy-ReleaseFile(
-    [string]$SourceRoot,
-    [string]$DestinationRoot,
-    [string]$RelativePath,
-    [System.Collections.Generic.HashSet[string]]$ExpectedRelativePaths
-) {
-    if ([System.IO.Path]::IsPathRooted($RelativePath) -or $RelativePath -match '(^|[\\/])\.\.([\\/]|$)') {
-        throw "Unsafe release allowlist path: $RelativePath"
-    }
-
-    $normalized = $RelativePath.Replace("\", "/").TrimStart("/")
-    Assert-AllowedRelativePath $normalized
-    if (-not $ExpectedRelativePaths.Add($normalized)) {
-        throw "Duplicate release allowlist path: $normalized"
-    }
-
-    $sourcePath = Get-NormalizedFullPath $RelativePath $SourceRoot
-    [void](Get-ContainedRelativePath $SourceRoot $sourcePath)
-    Assert-True (Test-Path -LiteralPath $sourcePath -PathType Leaf) "Required release file is missing: $RelativePath"
-    Assert-NoReparsePoint $SourceRoot $sourcePath
-    $sourceItem = Get-Item -LiteralPath $sourcePath -Force
-    Assert-True ($sourceItem.Length -gt 0) "Required release file is empty: $RelativePath"
-
-    $destinationPath = Get-NormalizedFullPath $RelativePath $DestinationRoot
-    [void](Get-ContainedRelativePath $DestinationRoot $destinationPath)
-    $destinationParent = [System.IO.Path]::GetDirectoryName($destinationPath)
-    [void][System.IO.Directory]::CreateDirectory($destinationParent)
-    [System.IO.File]::Copy($sourcePath, $destinationPath, $false)
 }
 
 function Test-IsTextReleaseFile([string]$Path) {
     $extension = [System.IO.Path]::GetExtension($Path).ToLowerInvariant()
-    if ($extension -in @(".py", ".js", ".html", ".ps1", ".cmd", ".md", ".txt", ".json", ".svg")) {
+    if ($extension -in @(".py", ".js", ".html", ".ps1", ".cmd", ".md", ".txt", ".json", ".svg", ".spec", ".cs")) {
         return $true
     }
     $name = [System.IO.Path]::GetFileName($Path)
-    return $name -in @("LICENSE", "THIRD_PARTY_NOTICES")
+    return $name -in @("LICENSE", "THIRD_PARTY_NOTICES", "VERSION")
 }
 
-function Assert-NoEmbeddedSecrets([string]$PackageRoot) {
+function Assert-NoEmbeddedSecrets([string[]]$ScanPaths, [string]$BaseRoot) {
     $patterns = @(
         [pscustomobject]@{ Name = "private key"; Pattern = '-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----' },
         [pscustomobject]@{ Name = "GitHub token"; Pattern = '(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})' },
@@ -284,103 +310,233 @@ function Assert-NoEmbeddedSecrets([string]$PackageRoot) {
         [pscustomobject]@{ Name = "cloud account key"; Pattern = '(?i)AccountKey\s*=\s*[A-Za-z0-9+/]{40,}={0,2}' }
     )
 
-    foreach ($file in Get-ChildItem -LiteralPath $PackageRoot -Recurse -File -Force) {
-        if (-not (Test-IsTextReleaseFile $file.FullName)) {
+    foreach ($scanPath in $ScanPaths) {
+        if (-not (Test-Path -LiteralPath $scanPath)) {
             continue
         }
-        $content = Read-Utf8Text $file.FullName
-        foreach ($secretPattern in $patterns) {
-            if ([regex]::IsMatch($content, $secretPattern.Pattern)) {
-                $relativePath = Get-ContainedRelativePath $PackageRoot $file.FullName
-                throw "Possible $($secretPattern.Name) found in release file: $relativePath"
+        $files = if (Test-Path -LiteralPath $scanPath -PathType Leaf) {
+            @(Get-Item -LiteralPath $scanPath -Force)
+        }
+        else {
+            @(Get-ChildItem -LiteralPath $scanPath -Recurse -File -Force | Where-Object {
+                $_.FullName -notmatch '(\\|/)(tests?|__pycache__|\.venv)(\\|/)'
+            })
+        }
+        foreach ($file in $files) {
+            if (-not (Test-IsTextReleaseFile $file.FullName)) {
+                continue
+            }
+            $content = Read-Utf8Text $file.FullName
+            foreach ($secretPattern in $patterns) {
+                if ([regex]::IsMatch($content, $secretPattern.Pattern)) {
+                    $relativePath = Get-ContainedRelativePath $BaseRoot $file.FullName
+                    throw "Possible $($secretPattern.Name) found in release file: $relativePath"
+                }
             }
         }
     }
 }
 
-function Assert-StagedPackage(
-    [string]$PackageRoot,
-    [System.Collections.Generic.HashSet[string]]$ExpectedRelativePaths
-) {
+function Resolve-BuildPython([string]$SourceRoot, [string]$ExplicitPython) {
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitPython)) {
+        $resolved = Get-NormalizedFullPath $ExplicitPython $SourceRoot
+        Assert-True (Test-Path -LiteralPath $resolved -PathType Leaf) "Specified Python executable not found: $resolved"
+        return $resolved
+    }
+    $venvPython = Join-Path $SourceRoot ".venv\Scripts\python.exe"
+    if (Test-Path -LiteralPath $venvPython -PathType Leaf) {
+        return $venvPython
+    }
+    $cmd = Get-Command python -ErrorAction SilentlyContinue
+    Assert-True ($null -ne $cmd) "Could not find Python executable (checked .venv\Scripts\python.exe and PATH)."
+    return $cmd.Source
+}
+
+function Resolve-CscCompiler {
+    $candidates = @()
+    if (-not [string]::IsNullOrWhiteSpace($env:CS_SCOUT_PWA_CSC)) {
+        $candidates += $env:CS_SCOUT_PWA_CSC
+    }
+    $candidates += "C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe"
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            return $candidate
+        }
+    }
+    throw "Could not find .NET Framework x86 C# compiler (csc.exe)."
+}
+
+function Assert-StagedExeRelease([string]$PackageRoot) {
     foreach ($directory in Get-ChildItem -LiteralPath $PackageRoot -Recurse -Directory -Force) {
         if (($directory.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
             throw "Link or junction found in staged release: $($directory.FullName)"
         }
     }
-
-    $actual = New-Object "System.Collections.Generic.HashSet[string]" ([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($file in Get-ChildItem -LiteralPath $PackageRoot -Recurse -File -Force) {
         if (($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
             throw "Linked file found in staged release: $($file.FullName)"
         }
         $relativePath = Get-ContainedRelativePath $PackageRoot $file.FullName
         Assert-AllowedRelativePath $relativePath
-        if (-not $ExpectedRelativePaths.Contains($relativePath)) {
-            throw "Unexpected file in staged release: $relativePath"
-        }
-        if (-not $actual.Add($relativePath)) {
-            throw "Duplicate path in staged release: $relativePath"
-        }
     }
 
-    foreach ($expectedPath in $ExpectedRelativePaths) {
-        if (-not $actual.Contains($expectedPath)) {
-            throw "Allowlisted file was not staged: $expectedPath"
-        }
+    foreach ($rootFile in @("CS-Scout.exe", "README-PLAYER-ZH.md", "LICENSE", "SECURITY.md", "THIRD_PARTY_NOTICES.md")) {
+        $path = Join-Path $PackageRoot $rootFile
+        Assert-True (Test-Path -LiteralPath $path -PathType Leaf) "Missing release root file: $rootFile"
+        Assert-True ((Get-Item -LiteralPath $path -Force).Length -gt 0) "Release root file is empty: $rootFile"
     }
-    Assert-True ($actual.Count -eq $ExpectedRelativePaths.Count) "Staged release file count does not match the allowlist."
-    Assert-NoEmbeddedSecrets $PackageRoot
-}
 
-function Assert-StagedRuntimeIntegrity([string]$PackageRoot, [string]$ArchiveName) {
-    $readmePath = Join-Path $PackageRoot "README.md"
-    $playerReadmePath = Join-Path $PackageRoot "windows\README-PLAYER-ZH.md"
-    $indexPath = Join-Path $PackageRoot "server\templates\index.html"
-    Assert-True ((Read-Utf8Text $readmePath) -match '(?m)^# CS-Scout ') `
-        "Staged README.md does not identify CS-Scout."
-    Assert-True ((Read-Utf8Text $playerReadmePath).Length -gt 0) `
-        "Staged Windows player guide is empty."
-    Assert-True ((Read-Utf8Text $indexPath).Contains("<title>CS-Scout")) `
-        "Staged Web UI title does not identify CS-Scout."
+    $internalDir = Join-Path $PackageRoot "_internal"
+    Assert-True (Test-Path -LiteralPath $internalDir -PathType Container) "PyInstaller _internal directory is missing."
 
-    Assert-RuntimeRequirements (Join-Path $PackageRoot "server\requirements-runtime.txt")
-    Assert-PerfectWorldRequirements (Join-Path $PackageRoot "perfectworld_experiment\requirements.txt")
-    Assert-WebPFile (Join-Path $PackageRoot "server\static\logo.webp")
+    foreach ($bundledAsset in @(
+        "VERSION",
+        "server\templates\index.html",
+        "server\static\app.js",
+        "server\static\prep.js",
+        "server\static\replay.js",
+        "server\static\style.css",
+        "server\static\logo.webp",
+        "perfectworld_experiment\native\PwaSwapBridge.cs",
+        "perfectworld_experiment\native\bin\PwaSwapBridge.exe",
+        "windows\cs-scout.ico"
+    )) {
+        $assetPath = Join-Path $internalDir $bundledAsset
+        Assert-True (Test-Path -LiteralPath $assetPath -PathType Leaf) "Missing bundled asset in _internal: $bundledAsset"
+        Assert-True ((Get-Item -LiteralPath $assetPath -Force).Length -gt 0) "Bundled asset is empty in _internal: $bundledAsset"
+    }
+
     foreach ($mapName in $ExpectedMaps) {
-        Assert-MapMetadata `
-            (Join-Path $PackageRoot "server\data\maps\$mapName\meta.json") `
-            $mapName
-        Assert-PngFile (Join-Path $PackageRoot "server\data\maps\$mapName\radar.png")
+        Assert-MapMetadata (Join-Path $internalDir "server\data\maps\$mapName\meta.json") $mapName
+        Assert-PngFile (Join-Path $internalDir "server\data\maps\$mapName\radar.png")
     }
     foreach ($iconFile in $ExpectedIconFiles) {
-        $iconPath = Join-Path $PackageRoot "radar\icons\$iconFile"
-        Assert-True ((Read-Utf8Text $iconPath) -match '(?i)<svg\b') `
-            "Staged icon is not recognizable SVG: $iconFile"
+        $iconPath = Join-Path $internalDir "radar\icons\$iconFile"
+        Assert-True ((Read-Utf8Text $iconPath) -match '(?i)<svg\b') "Bundled icon is not valid SVG: $iconFile"
+    }
+    Assert-X86Executable (Join-Path $internalDir "perfectworld_experiment\native\bin\PwaSwapBridge.exe")
+}
+
+function Invoke-ExeSmokeTest([string]$PackageRoot, [string]$SmokeWorkRoot) {
+    $exePath = Join-Path $PackageRoot "CS-Scout.exe"
+    $smokeLocalAppData = Join-Path $SmokeWorkRoot "localappdata"
+    [void][System.IO.Directory]::CreateDirectory($smokeLocalAppData)
+    $smokeStartupInfo = Join-Path $SmokeWorkRoot "smoke-startup.json"
+    $smokeToken = [guid]::NewGuid().ToString("N")
+
+    $envKeys = @(
+        "LOCALAPPDATA",
+        "CS_SCOUT_HEADLESS_SMOKE",
+        "CS_SCOUT_INSTANCE_ID",
+        "CS_SCOUT_STARTUP_INFO",
+        "CS_SCOUT_STARTUP_TOKEN"
+    )
+    $savedEnv = @{}
+    foreach ($key in $envKeys) {
+        $savedEnv[$key] = [System.Environment]::GetEnvironmentVariable($key, [System.EnvironmentVariableTarget]::Process)
     }
 
-    $powerShellFiles = @(Get-ChildItem -LiteralPath (Join-Path $PackageRoot "windows") -Filter "*.ps1" -File)
-    Assert-True ($powerShellFiles.Count -eq 5) "The staged Windows workflow must contain exactly five packaged PowerShell scripts."
-    foreach ($scriptFile in $powerShellFiles) {
-        $tokens = $null
-        $parseErrors = $null
-        [void][System.Management.Automation.Language.Parser]::ParseFile(
-            $scriptFile.FullName,
-            [ref]$tokens,
-            [ref]$parseErrors
-        )
-        if ($parseErrors.Count -ne 0) {
-            throw "PowerShell syntax error in staged file $($scriptFile.Name): $($parseErrors -join '; ')"
+    $process = $null
+    try {
+        [System.Environment]::SetEnvironmentVariable("LOCALAPPDATA", $smokeLocalAppData, [System.EnvironmentVariableTarget]::Process)
+        [System.Environment]::SetEnvironmentVariable("CS_SCOUT_HEADLESS_SMOKE", "1", [System.EnvironmentVariableTarget]::Process)
+        [System.Environment]::SetEnvironmentVariable("CS_SCOUT_INSTANCE_ID", "smoke-$smokeToken", [System.EnvironmentVariableTarget]::Process)
+        [System.Environment]::SetEnvironmentVariable("CS_SCOUT_STARTUP_INFO", $smokeStartupInfo, [System.EnvironmentVariableTarget]::Process)
+        [System.Environment]::SetEnvironmentVariable("CS_SCOUT_STARTUP_TOKEN", $smokeToken, [System.EnvironmentVariableTarget]::Process)
+
+        Write-Host "Running standalone EXE smoke test..." -ForegroundColor Cyan
+        $process = Start-Process -FilePath $exePath -WorkingDirectory $PackageRoot -PassThru
+        Assert-True ($null -ne $process) "Failed to launch CS-Scout.exe for smoke test."
+
+        $deadline = [System.DateTime]::UtcNow.AddSeconds(30)
+        $startup = $null
+        while ([System.DateTime]::UtcNow -lt $deadline) {
+            if ($process.HasExited) {
+                throw "CS-Scout.exe exited prematurely during smoke startup (code=$($process.ExitCode))."
+            }
+            if (Test-Path -LiteralPath $smokeStartupInfo -PathType Leaf) {
+                $rawStartup = [System.IO.File]::ReadAllText($smokeStartupInfo, $Utf8NoBom)
+                if (-not [string]::IsNullOrWhiteSpace($rawStartup)) {
+                    $startup = $rawStartup | ConvertFrom-Json
+                    break
+                }
+            }
+            Start-Sleep -Milliseconds 150
         }
-    }
 
-    $pythonCmd = Get-Command python -ErrorAction SilentlyContinue
-    if ($null -ne $pythonCmd) {
-        $probeScript = "import importlib.util; raise SystemExit(0 if all(importlib.util.find_spec(m) for m in ('flask','cryptography','requests','pandas','numpy','demoparser2')) else 2)"
-        & $pythonCmd.Source -c $probeScript 2>$null
-        if ($LASTEXITCODE -eq 0) {
-            $smokeScript = "import os, sys; root = os.path.abspath(sys.argv[1]); srv = os.path.join(root, 'server'); cwd = os.path.abspath(os.getcwd()); sys.path = [root, srv] + [p for p in sys.path if p and os.path.abspath(p) not in (cwd, root, srv)]; import web_server, fivee_monitor, fivee_prep, local_demo_pipeline, perfectworld_experiment.web_server, perfectworld_experiment.ipc_cache, perfectworld_experiment.pwa_auth, perfectworld_experiment.pwa_web_api, perfectworld_experiment.watch_stage; print('Staged package imports: OK')"
-            & $pythonCmd.Source -B -c $smokeScript $PackageRoot
-            Assert-True ($LASTEXITCODE -eq 0) "Staged package import smoke check failed."
+        Assert-True ($null -ne $startup) "CS-Scout.exe did not write startup info within 30 seconds."
+        Assert-True (([string]$startup.token) -ceq $smokeToken) "Smoke startup token mismatch."
+        $port = [int]$startup.port
+        Assert-True ($port -ge 1 -and $port -le 65535) "Invalid smoke server port: $port"
+        $baseUri = "http://127.0.0.1:$port"
+
+        $ready = $false
+        while ([System.DateTime]::UtcNow -lt $deadline) {
+            if ($process.HasExited) {
+                throw "CS-Scout.exe exited while waiting for /readyz (code=$($process.ExitCode))."
+            }
+            try {
+                $readyDoc = Invoke-RestMethod -UseBasicParsing -Uri "$baseUri/readyz" -TimeoutSec 2
+                if ($null -ne $readyDoc -and $readyDoc.status -eq "ready") {
+                    $ready = $true
+                    break
+                }
+            }
+            catch {
+                Start-Sleep -Milliseconds 200
+            }
+        }
+        Assert-True $ready "CS-Scout.exe /readyz did not become ready within 30 seconds."
+
+        $mapsDoc = Invoke-RestMethod -UseBasicParsing -Uri "$baseUri/api/maps" -TimeoutSec 5
+        Assert-True ($null -ne $mapsDoc -and $null -ne $mapsDoc.maps) "/api/maps returned invalid JSON."
+        foreach ($mapName in $ExpectedMaps) {
+            Assert-True ($mapsDoc.maps -contains $mapName) "/api/maps missing expected map: $mapName"
+        }
+
+        $statusResp = Invoke-WebRequest -UseBasicParsing -Uri "$baseUri/api/status" -TimeoutSec 5
+        Assert-True ($statusResp.StatusCode -eq 200) "/api/status returned HTTP $($statusResp.StatusCode)"
+
+        $fiveeDoc = Invoke-RestMethod -UseBasicParsing -Uri "$baseUri/api/5e/status" -TimeoutSec 5
+        Assert-True ($null -ne $fiveeDoc) "/api/5e/status returned empty response."
+        Assert-True ($fiveeDoc.phase -eq "standby") `
+            "Expected /api/5e/status phase='standby' (no auto-launch), got '$($fiveeDoc.phase)'."
+
+        $shutdownResp = Invoke-WebRequest `
+            -UseBasicParsing `
+            -Method Post `
+            -Uri "$baseUri/api/local/shutdown" `
+            -Headers @{ "X-CS-Scout-Request" = "1" } `
+            -TimeoutSec 5
+        Assert-True ($shutdownResp.StatusCode -eq 200) "/api/local/shutdown returned HTTP $($shutdownResp.StatusCode)"
+
+        $exited = $process.WaitForExit(15000)
+        Assert-True $exited "CS-Scout.exe did not exit within 15 seconds after /api/local/shutdown."
+        Assert-True ($process.ExitCode -eq 0) "CS-Scout.exe exited with non-zero code $($process.ExitCode)."
+
+        $runtimeInstanceFile = Join-Path $smokeLocalAppData "CS-Scout\runtime-instance.json"
+        Assert-True (-not (Test-Path -LiteralPath $runtimeInstanceFile)) `
+            "runtime-instance.json was not cleaned up on shutdown."
+
+        Write-Host "EXE smoke test passed on port $port." -ForegroundColor Green
+    }
+    catch {
+        $smokeLog = Join-Path $smokeLocalAppData "CS-Scout\logs\cs-scout.log"
+        if (Test-Path -LiteralPath $smokeLog -PathType Leaf) {
+            Write-Warning "--- Smoke test log tail ---"
+            Get-Content -LiteralPath $smokeLog -Tail 60 | ForEach-Object { Write-Warning $_ }
+        }
+        throw
+    }
+    finally {
+        if ($null -ne $process -and -not $process.HasExited) {
+            try {
+                Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            }
+            catch {}
+        }
+        foreach ($key in $envKeys) {
+            [System.Environment]::SetEnvironmentVariable($key, $savedEnv[$key], [System.EnvironmentVariableTarget]::Process)
         }
     }
 }
@@ -388,18 +544,19 @@ function Assert-StagedRuntimeIntegrity([string]$PackageRoot, [string]$ArchiveNam
 function Assert-ZipArchive(
     [string]$ZipPath,
     [string]$PackageDirectoryName,
-    [string]$PackageRoot,
-    [System.Collections.Generic.HashSet[string]]$ExpectedRelativePaths
+    [string]$PackageRoot
 ) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $expectedEntries = New-Object "System.Collections.Generic.HashSet[string]" ([System.StringComparer]::OrdinalIgnoreCase)
     $expectedLengths = @{}
-    foreach ($relativePath in $ExpectedRelativePaths) {
-        $entryName = "$PackageDirectoryName/$relativePath"
+    foreach ($file in Get-ChildItem -LiteralPath $PackageRoot -Recurse -File -Force) {
+        $rel = Get-ContainedRelativePath $PackageRoot $file.FullName
+        $entryName = "$PackageDirectoryName/$rel"
         [void]$expectedEntries.Add($entryName)
-        $localPath = Join-Path $PackageRoot $relativePath.Replace("/", "\")
-        $expectedLengths[$entryName] = (Get-Item -LiteralPath $localPath -Force).Length
+        $expectedLengths[$entryName] = $file.Length
     }
+    Assert-True ($expectedEntries.Contains("$PackageDirectoryName/CS-Scout.exe")) `
+        "ZIP archive must contain $PackageDirectoryName/CS-Scout.exe."
 
     $seen = New-Object "System.Collections.Generic.HashSet[string]" ([System.StringComparer]::OrdinalIgnoreCase)
     $archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
@@ -433,13 +590,7 @@ function Assert-ZipArchive(
     finally {
         $archive.Dispose()
     }
-
-    foreach ($expectedEntry in $expectedEntries) {
-        if (-not $seen.Contains($expectedEntry)) {
-            throw "ZIP entry is missing: $expectedEntry"
-        }
-    }
-    Assert-True ($seen.Count -eq $expectedEntries.Count) "ZIP entry count does not match the allowlist."
+    Assert-True ($seen.Count -eq $expectedEntries.Count) "ZIP entry count does not match staged release."
 }
 
 function Remove-OwnedTemporaryFile([string]$Path, [string]$ExpectedDirectory, [string]$BuildId) {
@@ -509,7 +660,6 @@ function Publish-ArtifactSet([array]$Artifacts, [string]$BuildId) {
             }
         }
         foreach ($state in $states) {
-            # Each move is an atomic rename because temporary and final files share a directory.
             [System.IO.File]::Move($state.Temporary, $state.Final)
             $state.Published = $true
         }
@@ -536,8 +686,6 @@ function Publish-ArtifactSet([array]$Artifacts, [string]$BuildId) {
                 [System.IO.File]::Delete($state.Backup)
             }
             catch {
-                # The new artifact set is already complete. Keep the old backup rather
-                # than report a failed/partial release after a successful transaction.
                 Write-Warning "Could not remove obsolete artifact backup: $($state.Backup)"
             }
         }
@@ -556,7 +704,7 @@ try {
     $semverIdentifier = '(?:(?:0|[1-9][0-9]*)|(?:[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))'
     $semverPattern = "^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-$semverIdentifier(?:\.$semverIdentifier)*)?$"
     if ($Version -notmatch $semverPattern) {
-        throw "Version must be a canonical semantic version, optionally with a prerelease suffix (for example, 2.1.1-alpha.1)."
+        throw "Version must be a canonical semantic version, optionally with a prerelease suffix (for example, 2.5.0-alpha.4)."
     }
     if (-not [string]::Equals($Version, $ExpectedReleaseVersion, [System.StringComparison]::Ordinal)) {
         throw "This release definition is locked to v$ExpectedReleaseVersion; requested v$Version."
@@ -600,16 +748,31 @@ try {
     $temporaryRoot = Join-Path $systemTemp "cs-scout-windows-release-$buildId"
     Assert-True (-not (Test-Path -LiteralPath $temporaryRoot)) "Unique staging directory already exists: $temporaryRoot"
     [void][System.IO.Directory]::CreateDirectory($temporaryRoot)
-    $packageRoot = Join-Path $temporaryRoot $packageDirectoryName
-    [void][System.IO.Directory]::CreateDirectory($packageRoot)
+    $stagingParent = Join-Path $temporaryRoot "stage"
+    $packageRoot = Join-Path $stagingParent $packageDirectoryName
+    $pyInstallerDist = Join-Path $temporaryRoot "pyi-dist"
+    $pyInstallerWork = Join-Path $temporaryRoot "pyi-work"
+    $smokeWorkRoot = Join-Path $temporaryRoot "smoke"
+    foreach ($dir in @($stagingParent, $pyInstallerDist, $pyInstallerWork, $smokeWorkRoot)) {
+        [void][System.IO.Directory]::CreateDirectory($dir)
+    }
 
-    Write-Host "Building $archiveName from a strict runtime allowlist..." -ForegroundColor Cyan
+    Write-Host "Building standalone $archiveName via PyInstaller..." -ForegroundColor Cyan
 
     $rootReadme = Join-Path $sourceRoot "README.md"
     $playerReadme = Join-Path $sourceRoot "windows\README-PLAYER-ZH.md"
     $indexTemplate = Join-Path $sourceRoot "server\templates\index.html"
-    foreach ($path in @($rootReadme, $playerReadme, $indexTemplate)) {
-        Assert-True (Test-Path -LiteralPath $path -PathType Leaf) "Version validation file is missing: $path"
+    $licenseFile = Join-Path $sourceRoot "LICENSE"
+    $securityFile = Join-Path $sourceRoot "SECURITY.md"
+    $noticesFile = Join-Path $sourceRoot "THIRD_PARTY_NOTICES.md"
+    $icoFile = Join-Path $sourceRoot "windows\cs-scout.ico"
+    $specFile = Join-Path $sourceRoot "windows\cs-scout.spec"
+
+    foreach ($path in @(
+        $rootReadme, $playerReadme, $indexTemplate, $licenseFile,
+        $securityFile, $noticesFile, $icoFile, $specFile
+    )) {
+        Assert-True (Test-Path -LiteralPath $path -PathType Leaf) "Required build file is missing: $path"
     }
     Assert-True ((Read-Utf8Text $rootReadme) -match '(?m)^# CS-Scout ') `
         "README.md does not identify CS-Scout."
@@ -617,15 +780,22 @@ try {
         "Windows player guide is empty."
     Assert-True ((Read-Utf8Text $indexTemplate).Contains("<title>CS-Scout")) `
         "Web UI title does not identify CS-Scout."
+    Assert-IcoFile $icoFile
 
     $requirementsPath = Join-Path $sourceRoot "server\requirements-runtime.txt"
     Assert-True (Test-Path -LiteralPath $requirementsPath -PathType Leaf) `
         "Pinned runtime requirements are missing: $requirementsPath"
     Assert-RuntimeRequirements $requirementsPath
+
     $perfectWorldRequirementsPath = Join-Path $sourceRoot "perfectworld_experiment\requirements.txt"
     Assert-True (Test-Path -LiteralPath $perfectWorldRequirementsPath -PathType Leaf) `
         "Pinned Perfect World requirements are missing: $perfectWorldRequirementsPath"
     Assert-PerfectWorldRequirements $perfectWorldRequirementsPath
+
+    $buildRequirementsPath = Join-Path $sourceRoot "windows\requirements-build.txt"
+    Assert-True (Test-Path -LiteralPath $buildRequirementsPath -PathType Leaf) `
+        "Pinned build requirements are missing: $buildRequirementsPath"
+    Assert-BuildRequirements $buildRequirementsPath
 
     foreach ($mapName in $ExpectedMaps) {
         $metaPath = Join-Path $sourceRoot "server\data\maps\$mapName\meta.json"
@@ -635,90 +805,72 @@ try {
         Assert-MapMetadata $metaPath $mapName
         Assert-PngFile $radarPath
     }
+    foreach ($iconFile in $ExpectedIconFiles) {
+        $iconPath = Join-Path $sourceRoot "radar\icons\$iconFile"
+        Assert-True (Test-Path -LiteralPath $iconPath -PathType Leaf) "Missing grenade icon: $iconFile"
+        Assert-True ((Read-Utf8Text $iconPath) -match '(?i)<svg\b') "Grenade icon is not valid SVG: $iconFile"
+    }
     Assert-WebPFile (Join-Path $sourceRoot "server\static\logo.webp")
 
-    $expectedRelativePaths = New-Object "System.Collections.Generic.HashSet[string]" ([System.StringComparer]::OrdinalIgnoreCase)
-    $requiredFiles = @(
-        "LICENSE",
-        "README.md",
-        "SECURITY.md",
-        "THIRD_PARTY_NOTICES.md",
-        "VERSION",
-        "windows\Collect-Diagnostics.cmd",
-        "windows\Collect-Diagnostics.ps1",
-        "windows\Install-CS-Scout.cmd",
-        "windows\Install-CS-Scout.ps1",
-        "windows\README-PLAYER-ZH.md",
-        "windows\Start-CS-Scout.cmd",
-        "windows\Start-CS-Scout.ps1",
-        "windows\Windows-Privilege.ps1",
-        "windows\Verify-Windows-Package.ps1",
-        "server\api_client.py",
-        "server\combat.py",
-        "server\config.py",
-        "server\fivee_capture.py",
-        "server\fivee_monitor.py",
-        "server\fivee_prep.py",
-        "server\local_demo_pipeline.py",
-        "server\maps.py",
-        "server\parse.py",
-        "server\pipeline.py",
-        "server\player_json.py",
-        "server\requirements-runtime.txt",
-        "server\web_server.py",
-        "server\static\app.js",
-        "server\static\logo.webp",
-        "server\static\prep.js",
-        "server\static\replay.js",
-        "server\static\style.css",
-        "server\templates\index.html",
-        "perfectworld_experiment\__init__.py",
-        "perfectworld_experiment\auto_scout.py",
-        "perfectworld_experiment\current_match.py",
-        "perfectworld_experiment\demo_io.py",
-        "perfectworld_experiment\ipc_cache.py",
-        "perfectworld_experiment\native_signer.py",
-        "perfectworld_experiment\pipeline.py",
-        "perfectworld_experiment\player_stats.py",
-        "perfectworld_experiment\prep_panel.py",
-        "perfectworld_experiment\pwa_auth.py",
-        "perfectworld_experiment\pwa_client.py",
-        "perfectworld_experiment\pwa_protocol.py",
-        "perfectworld_experiment\pwa_web_api.py",
-        "perfectworld_experiment\requirements.txt",
-        "perfectworld_experiment\watch_stage.py",
-        "perfectworld_experiment\web_server.py",
-        "perfectworld_experiment\native\PwaSwapBridge.cs"
-    )
-    foreach ($relativePath in $requiredFiles) {
-        Copy-ReleaseFile $sourceRoot $packageRoot $relativePath $expectedRelativePaths
-    }
+    Assert-NoEmbeddedSecrets @(
+        (Join-Path $sourceRoot "server"),
+        (Join-Path $sourceRoot "perfectworld_experiment"),
+        (Join-Path $sourceRoot "windows"),
+        $licenseFile,
+        $securityFile,
+        $noticesFile,
+        $rootReadme
+    ) $sourceRoot
 
-    foreach ($mapName in $ExpectedMaps) {
-        foreach ($fileName in @("meta.json", "radar.png")) {
-            Copy-ReleaseFile `
-                $sourceRoot `
-                $packageRoot `
-                "server\data\maps\$mapName\$fileName" `
-                $expectedRelativePaths
-        }
-    }
-    foreach ($iconFile in $ExpectedIconFiles) {
-        Copy-ReleaseFile $sourceRoot $packageRoot "radar\icons\$iconFile" $expectedRelativePaths
-    }
+    $bridgeSource = Join-Path $sourceRoot "perfectworld_experiment\native\PwaSwapBridge.cs"
+    $bridgeOutDir = Join-Path $sourceRoot "perfectworld_experiment\native\bin"
+    $bridgeOut = Join-Path $bridgeOutDir "PwaSwapBridge.exe"
+    Assert-True (Test-Path -LiteralPath $bridgeSource -PathType Leaf) "Missing PwaSwapBridge.cs: $bridgeSource"
+    [void][System.IO.Directory]::CreateDirectory($bridgeOutDir)
+    $cscPath = Resolve-CscCompiler
+    Write-Host "Pre-compiling PwaSwapBridge.exe (x86) via $cscPath..." -ForegroundColor Cyan
+    & $cscPath /nologo /target:exe /platform:x86 /optimize+ "/out:$bridgeOut" "$bridgeSource"
+    Assert-True ($LASTEXITCODE -eq 0) "Failed to compile PwaSwapBridge.exe (exit code $LASTEXITCODE)."
+    Assert-True (Test-Path -LiteralPath $bridgeOut -PathType Leaf) "Compiled PwaSwapBridge.exe not found: $bridgeOut"
+    Assert-X86Executable $bridgeOut
 
-    Assert-StagedPackage $packageRoot $expectedRelativePaths
-    Assert-StagedRuntimeIntegrity $packageRoot $archiveName
+    $pythonExe = Resolve-BuildPython $sourceRoot $PythonExecutable
+    Write-Host "Using Python: $pythonExe" -ForegroundColor Cyan
+    & $pythonExe -m PyInstaller --version | Out-Null
+    Assert-True ($LASTEXITCODE -eq 0) "PyInstaller is not installed in $pythonExe. Install windows\requirements-build.txt first."
+
+    & $pythonExe -m PyInstaller `
+        --noconfirm `
+        --clean `
+        --distpath $pyInstallerDist `
+        --workpath $pyInstallerWork `
+        $specFile
+    Assert-True ($LASTEXITCODE -eq 0) "PyInstaller build failed with exit code $LASTEXITCODE."
+
+    $builtDir = Join-Path $pyInstallerDist "CS-Scout"
+    Assert-True (Test-Path -LiteralPath (Join-Path $builtDir "CS-Scout.exe") -PathType Leaf) `
+        "PyInstaller did not produce CS-Scout.exe in $builtDir"
+
+    Write-Host "Staging $packageDirectoryName..." -ForegroundColor Cyan
+    [System.IO.Directory]::Move($builtDir, $packageRoot)
+
+    [System.IO.File]::Copy($playerReadme, (Join-Path $packageRoot "README-PLAYER-ZH.md"), $true)
+    [System.IO.File]::Copy($licenseFile, (Join-Path $packageRoot "LICENSE"), $true)
+    [System.IO.File]::Copy($securityFile, (Join-Path $packageRoot "SECURITY.md"), $true)
+    [System.IO.File]::Copy($noticesFile, (Join-Path $packageRoot "THIRD_PARTY_NOTICES.md"), $true)
+
+    Assert-StagedExeRelease $packageRoot
+    Invoke-ExeSmokeTest $packageRoot $smokeWorkRoot
 
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [System.IO.Compression.ZipFile]::CreateFromDirectory(
-        $temporaryRoot,
+        $stagingParent,
         $temporaryZip,
         [System.IO.Compression.CompressionLevel]::Optimal,
         $false
     )
     Assert-True ((Get-Item -LiteralPath $temporaryZip -Force).Length -gt 0) "Generated ZIP is empty."
-    Assert-ZipArchive $temporaryZip $packageDirectoryName $packageRoot $expectedRelativePaths
+    Assert-ZipArchive $temporaryZip $packageDirectoryName $packageRoot
 
     $hash = (Get-FileHash -LiteralPath $temporaryZip -Algorithm SHA256).Hash.ToLowerInvariant()
     Assert-True ($hash -match '^[0-9a-f]{64}$') "Generated SHA256 value is invalid."

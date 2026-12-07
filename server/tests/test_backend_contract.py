@@ -335,3 +335,33 @@ def test_parse_demo_and_multi_record_pre_window_death_and_death_pos(monkeypatch)
     assert multi_records["765"][0]["death_pos"] == [123.4, -56.8]
     assert multi_records["888"][0]["death_t"] == 25.0
     assert "death_pos" not in multi_records["888"][0]
+
+
+def test_config_frozen_bundle_root_and_version_resolution(monkeypatch, tmp_path):
+    import importlib
+    from pathlib import Path
+
+    assert config.APP_VERSION == "2.5.0-alpha.4"
+    assert config.IS_FROZEN is False
+    assert config.BUNDLE_ROOT == Path(config.__file__).resolve().parent.parent
+
+    meipass = tmp_path / "_internal"
+    (meipass / "server" / "data").mkdir(parents=True)
+    (meipass / "VERSION").write_text("2.5.0-alpha.4\n", encoding="utf-8")
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(meipass), raising=False)
+    reloaded = importlib.reload(config)
+    try:
+        assert reloaded.IS_FROZEN is True
+        assert reloaded.BUNDLE_ROOT == meipass
+        assert Path(reloaded.BASE_DIR) == meipass / "server"
+        assert Path(reloaded.DATA_DIR) == meipass / "server" / "data"
+        assert reloaded.APP_VERSION == "2.5.0-alpha.4"
+
+        # Missing VERSION falls back cleanly to 2.5.0-alpha.4
+        (meipass / "VERSION").unlink()
+        assert reloaded._load_app_version() == "2.5.0-alpha.4"
+    finally:
+        monkeypatch.undo()
+        importlib.reload(config)

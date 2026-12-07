@@ -997,8 +997,7 @@ const elements = {
   "#prep-meta": element(),
   "#prep-coverage": element(),
   "#prep-map-picker": element({ hidden: true }),
-  "#prep-map-select": element(),
-  "#prep-map-start": element({ disabled: true }),
+  "#prep-map-buttons": element(),
   "#empty-state": element({ hidden: false })
 };
 global.document = {
@@ -1016,22 +1015,17 @@ const team = {
     party: null, party_size: 1
   }]
 };
+const selectedMaps = [];
 renderPrepPanel({
   available: true, map: "", team_source: "ipc_pregame",
   stats_coverage: { with_stats: 0, total: 10 }, teams: [team]
-}, { mapOptions: ["de_dust2", "de_mirage"] });
+}, {
+  mapOptions: ["de_dust2", "de_mirage"],
+  onSelectMap(mapName) { selectedMaps.push(mapName); }
+});
 
 if (elements["#prep-map-picker"].hidden) throw new Error("map picker stayed hidden");
-if (elements["#prep-map-select"].children.length !== 3) {
-  throw new Error("expected placeholder + 2 map options");
-}
-if (elements["#prep-map-start"].disabled !== true) {
-  throw new Error("start button must stay disabled before a map is selected");
-}
-const buttonBox = elements["#prep-map-picker"].children.find(
-  (child) => child.id === "prep-map-buttons"
-);
-if (!buttonBox) throw new Error("quick map buttons were not created");
+const buttonBox = elements["#prep-map-buttons"];
 if (buttonBox.children.length !== 2) {
   throw new Error("expected one quick button per map");
 }
@@ -1039,10 +1033,21 @@ if (buttonBox.children[0].dataset.prepMap !== "de_dust2" ||
     buttonBox.children[1].dataset.prepMap !== "de_mirage") {
   throw new Error("quick map buttons carry wrong map keys");
 }
-elements["#prep-map-select"].value = "de_dust2";
-elements["#prep-map-select"].listeners.change();
-if (elements["#prep-map-start"].disabled !== false) {
-  throw new Error("start button did not unlock after selection");
+if (buttonBox.children[0].style.cssText) {
+  throw new Error("map pill must use CSS classes, not inline cssText");
+}
+buttonBox.children[0].listeners.click();
+if (JSON.stringify(selectedMaps) !== '["de_dust2"]') {
+  throw new Error("clicking map pill did not fire onSelectMap");
+}
+
+// 5E needs_map also shows the unified map buttons
+renderPrepPanel({
+  available: true, map: "", needs_map: true,
+  stats_coverage: { with_stats: 0, total: 10 }, teams: [team]
+}, { mapOptions: ["de_dust2", "de_mirage"] });
+if (elements["#prep-map-picker"].hidden || buttonBox.children.length !== 2) {
+  throw new Error("5E needs_map did not show unified map buttons");
 }
 
 renderPrepPanel({
@@ -1058,7 +1063,7 @@ renderPrepPanel({
   stats_coverage: { with_stats: 0, total: 10 }, teams: [team]
 }, { mapOptions: ["de_dust2", "de_mirage"] });
 if (!elements["#prep-map-picker"].hidden) {
-  throw new Error("map picker must only appear for IPC pre-game matches");
+  throw new Error("map picker must hide for spectator without needs_map");
 }
 """
     script = script.replace("__PREP_JS__", json.dumps(os.path.abspath(PREP_JS)))
@@ -1074,21 +1079,19 @@ if (!elements["#prep-map-picker"].hidden) {
 
 def test_manual_map_button_posts_to_pregame_map_and_starts_analysis():
     script = f"""
+global.setTimeout = () => 0;
+global.clearTimeout = () => {{}};
 global.document = {{
   readyState: "loading",
   addEventListener() {{}},
   querySelector() {{ return null; }}
 }};
-const {{ handlePrepMapStart }} = require({json.dumps(os.path.abspath(APP_JS))});
+const {{ applyPrepMap, setPlatform }} = require({json.dumps(os.path.abspath(APP_JS))});
 
-const select = {{ value: "de_dust2" }};
-const button = {{ disabled: false }};
 const status = {{ textContent: "" }};
 global.document = {{
   body: {{ dataset: {{ localAnalysis: "true" }} }},
   querySelector(selector) {{
-    if (selector === "#prep-map-select") return select;
-    if (selector === "#prep-map-start") return button;
     if (selector === "#status") return status;
     return null;
   }},
@@ -1098,14 +1101,22 @@ global.document = {{
 const requests = [];
 global.fetch = async (url, options) => {{
   requests.push([url, options]);
-  return {{
-    ok: true, status: 200,
-    async json() {{ return {{ accepted: true, map: "de_dust2", start: true }}; }}
-  }};
+  if (url === "/api/pwa/config") return {{ ok: true, status: 200, async json() {{ return {{ max_demos: 6 }}; }} }};
+  if (url === "/api/prep/current") return {{ ok: true, status: 200, async json() {{ return {{ available: false, teams: [] }}; }} }};
+  if (url === "/api/pwa/status") return {{ ok: true, status: 200, async json() {{ return {{ platform: "perfectworld", phase: "waiting", signer: {{ ready: true }}, targets: [], results: [], failed: [], analysis_busy: false }}; }} }};
+  if (url === "/api/pwa/pregame-map") {{
+    return {{
+      ok: true, status: 200,
+      async json() {{ return {{ accepted: true, map: "de_dust2", start: true }}; }}
+    }};
+  }}
+  throw new Error(`unexpected URL: ${{url}}`);
 }};
 
 (async () => {{
-  await handlePrepMapStart();
+  await setPlatform("perfectworld");
+  requests.length = 0;
+  await applyPrepMap("de_dust2");
   if (requests.length !== 1 || requests[0][0] !== "/api/pwa/pregame-map") {{
     throw new Error(`unexpected requests: ${{JSON.stringify(requests)}}`);
   }}
@@ -1113,8 +1124,8 @@ global.fetch = async (url, options) => {{
   if (body.map !== "de_dust2" || body.start !== true) {{
     throw new Error(`wrong pregame-map body: ${{requests[0][1].body}}`);
   }}
-  if (!status.textContent.includes("开始分析") || button.disabled) {{
-    throw new Error("manual map action did not report progress/unlock");
+  if (!status.textContent.includes("开始分析")) {{
+    throw new Error("manual map action did not report progress");
   }}
 }})().catch(error => {{ console.error(error); process.exitCode = 1; }});
 """
@@ -1130,6 +1141,8 @@ global.fetch = async (url, options) => {{
 
 def test_quick_map_button_applies_map_without_native_select():
     script = f"""
+global.setTimeout = () => 0;
+global.clearTimeout = () => {{}};
 global.document = {{
   readyState: "loading",
   addEventListener() {{}},
@@ -1137,11 +1150,10 @@ global.document = {{
 }};
 const {{ applyPrepMap }} = require({json.dumps(os.path.abspath(APP_JS))});
 
-const button = {{ disabled: false }};
 const status = {{ textContent: "" }};
 global.document = {{
+  body: {{ dataset: {{ localAnalysis: "true" }} }},
   querySelector(selector) {{
-    if (selector === "#prep-map-start") return button;
     if (selector === "#status") return status;
     return null;
   }},
@@ -1151,23 +1163,25 @@ global.document = {{
 const requests = [];
 global.fetch = async (url, options) => {{
   requests.push([url, options]);
-  return {{
+  if (url === "/api/5e/config") return {{ ok: true, status: 200, async json() {{ return {{ max_demos: 6, mode: "fast" }}; }} }};
+  if (url === "/api/5e/analyze") return {{ ok: true, status: 200, async json() {{ return {{ status: "started" }}; }} }};
+  if (url === "/api/5e/status") return {{
     ok: true, status: 200,
-    async json() {{ return {{ accepted: true, map: "de_mirage", start: true }}; }}
+    async json() {{ return {{ platform: "fivee", phase: "analyzing", targets: [], team_options: [], analysis_busy: false }}; }}
   }};
+  throw new Error(`unexpected URL: ${{url}}`);
 }};
 
 (async () => {{
+  // Default platform is 5E -> clicking prep map pill starts /api/5e/analyze with map override
   await applyPrepMap("de_mirage");
-  if (requests.length !== 1 || requests[0][0] !== "/api/pwa/pregame-map") {{
-    throw new Error(`unexpected requests: ${{JSON.stringify(requests)}}`);
+  const fiveeAnalyze = requests.find(r => r[0] === "/api/5e/analyze");
+  if (!fiveeAnalyze) {{
+    throw new Error(`expected /api/5e/analyze call: ${{JSON.stringify(requests)}}`);
   }}
-  const body = JSON.parse(requests[0][1].body);
-  if (body.map !== "de_mirage" || body.start !== true) {{
-    throw new Error(`wrong quick-map body: ${{requests[0][1].body}}`);
-  }}
-  if (!status.textContent.includes("开始分析") || button.disabled) {{
-    throw new Error("quick map action did not report progress/unlock");
+  const body = JSON.parse(fiveeAnalyze[1].body);
+  if (body.map !== "de_mirage") {{
+    throw new Error(`wrong 5E quick-map body: ${{fiveeAnalyze[1].body}}`);
   }}
 }})().catch(error => {{ console.error(error); process.exitCode = 1; }});
 """
@@ -2213,12 +2227,19 @@ renderAnalysisProgress({{
   results: [{{ username: "P1", domain: "d1" }}],
   failed: [{{ username: "P2", reason: "未找到" }}]
 }}, true);
-if (!elements["#status"].textContent.includes("已完成 1/2")) {{
+if (!elements["#status"].textContent.includes("已出 1/2")) {{
   throw new Error(`partial-ready status missing: ${{elements["#status"].textContent}}`);
+}}
+if (elements["#progress-players"].hidden || elements["#progress-players"].children.length !== 2) {{
+  throw new Error("progress players did not auto-expand while running");
+}}
+elements["#progress-toggle"].listeners.click();
+if (!elements["#progress-players"].hidden) {{
+  throw new Error("progress player collapse failed");
 }}
 elements["#progress-toggle"].listeners.click();
 if (elements["#progress-players"].hidden || elements["#progress-players"].children.length !== 2) {{
-  throw new Error("progress player expansion failed");
+  throw new Error("progress player re-expansion failed");
 }}
 
 // Failures & retry payload
@@ -2421,6 +2442,9 @@ global.document = {{
   createElement(tag) {{ return el(tag); }}
 }};
 global.fetch = async (url) => {{
+  if (url === "/api/5e/config") {{
+    return {{ ok: true, status: 200, async json() {{ return {{ max_demos: 6, mode: "fast" }}; }} }};
+  }}
   if (url === "/api/status") {{
     return {{ ok: true, status: 200, async json() {{ return {{ status: "idle", platform: "localdemos", results: [], failed: [] }}; }} }};
   }}
@@ -2509,7 +2533,6 @@ if (Math.abs(currentGameTime() - 45) > 1e-9) {{
     assert result.returncode == 0, result.stderr or result.stdout
 
 
-
 def test_local_demos_platform_selection_run_gating_and_colors():
     script = f"""
 global.setTimeout = () => 0;
@@ -2553,11 +2576,13 @@ const platformBtns = [
 ];
 const fiveEOnly = [el("mode-group")];
 const elements = {{
-  ".scout-mode-picker": el("scout-mode-picker"),
+  "#app-mode-match": el("mode-match", {{ dataset: {{ appMode: "match" }} }}),
   "#manual-form-section": el("manual-form-section"),
   "#depth-field": el("depth-field"),
   "#settings-clients-group": el("settings-clients-group"),
-  "#local-demo-controls": el("local-demo-controls", {{ hidden: true }}),
+  "#local-demo-workspace": el("local-demo-workspace", {{ hidden: true }}),
+  "#local-demo-sidebar-summary": el("local-demo-sidebar-summary", {{ hidden: true }}),
+  "#local-demo-summary-text": el("local-demo-summary-text"),
   "#local-demo-dropzone": el("local-demo-dropzone"),
   "#local-demo-files": el("local-demo-files"),
   "#local-demo-status": el("local-demo-status", {{ hidden: true }}),
@@ -2621,10 +2646,10 @@ global.fetch = async (url, options = {{}}) => {{
   if (prepSupportedForActivePlatform()) {{
     throw new Error("prepSupportedForActivePlatform must be false for localdemos");
   }}
-  if (elements["#local-demo-controls"].hidden) {{
-    throw new Error("#local-demo-controls stayed hidden on localdemos platform");
+  if (elements["#local-demo-workspace"].hidden || elements["#local-demo-sidebar-summary"].hidden) {{
+    throw new Error("#local-demo-workspace or summary stayed hidden on localdemos platform");
   }}
-  if (!elements[".scout-mode-picker"].hidden || !elements["#manual-form-section"].hidden ||
+  if (!elements["#manual-form-section"].hidden ||
       !fiveEOnly[0].hidden || !elements["#depth-field"].hidden ||
       !elements["#settings-clients-group"].hidden) {{
     throw new Error("5E/PW controls were not hidden on localdemos platform");
@@ -2708,7 +2733,6 @@ global.fetch = async (url, options = {{}}) => {{
         [NODE, "-e", script], capture_output=True, text=True, timeout=15, check=False
     )
     assert result.returncode == 0, result.stderr or result.stdout
-
 
 
 def test_local_demos_multimap_selector_and_round_count_sort():
@@ -2863,7 +2887,7 @@ global.fetch = async (url, options = {{}}) => {{
 
 def test_fivee_connection_guide_retry_and_status_dedup():
     script = f"""
-const {{ wireControls, poll }} = require({json.dumps(os.path.abspath(APP_JS))});
+const {{ wireControls, poll, launchFiveEClient }} = require({json.dumps(os.path.abspath(APP_JS))});
 
 function el(id, extra = {{}}) {{
   const classes = new Set();
@@ -2886,14 +2910,14 @@ const elements = {{
   "#run": el("run"),
   "#status": el("status"),
   "#failed": el("failed"),
-  "#fivee-component": el("fivee-component", {{ hidden: true }}),
-  "#fivee-component-status": el("fivee-component-status"),
-  "#fivee-select-executable": el("fivee-select-executable"),
-  "#connection-guide": el("connection-guide", {{ hidden: true }}),
-  "#connection-guide-text": el("connection-guide-text"),
-  "#connection-guide-retry": el("connection-guide-retry", {{ hidden: true }}),
-  "#connection-guide-manual": el("connection-guide-manual"),
-  "#empty-title": el("empty-title")
+  "#fivee-client-bar": el("fivee-client-bar", {{ hidden: true }}),
+  "#fivee-client-dot": el("fivee-client-dot"),
+  "#fivee-client-text": el("fivee-client-text"),
+  "#fivee-launch-btn": el("fivee-launch-btn", {{ hidden: true }}),
+  "#fivee-select-executable": el("fivee-select-executable", {{ hidden: true }}),
+  "#empty-fivee-action": el("empty-fivee-action", {{ hidden: true }}),
+  "#empty-title": el("empty-title"),
+  "#empty-hint": el("empty-hint")
 }};
 
 global.document = {{
@@ -2907,24 +2931,24 @@ global.document = {{
 
 let statusPayload = {{
   platform: "fivee",
-  phase: "manual",
-  connection_code: "launch_cancelled",
-  message: "未确认 5E 管理员权限，可重试启动或切换手动模式",
-  manual_fallback: true,
+  phase: "standby",
+  connection_code: "client_not_running",
+  message: "5E 未启动，请点击打开 5E",
   needs_executable: false,
   executable_found: true,
+  cdp_listening: false,
   mode: "fast",
   max_demos: 6
 }};
-const configCalls = [];
+const launchCalls = [];
 global.fetch = async (url, options = {{}}) => {{
   if (url === "/api/5e/status") {{
     return {{ ok: true, status: 200, async json() {{ return statusPayload; }} }};
   }}
-  if (url === "/api/5e/config") {{
+  if (url === "/api/5e/client/launch") {{
     const body = JSON.parse(options.body);
-    configCalls.push(body);
-    return {{ ok: true, status: 200, async json() {{ return {{ ...body, busy: false }}; }} }};
+    launchCalls.push([body, options.headers]);
+    return {{ ok: true, status: 200, async json() {{ return {{ accepted: true, action: body.action, code: body.action === "restart" ? "restarting" : "launching", message: "正在启动 5E" }}; }} }};
   }}
   throw new Error(`unexpected URL: ${{url}}`);
 }};
@@ -2932,55 +2956,64 @@ global.fetch = async (url, options = {{}}) => {{
 (async () => {{
   wireControls();
   await poll(0);
-  if (!elements["#fivee-component"].hidden) {{
-    throw new Error("#fivee-component should stay hidden when needs_executable is false");
+  if (elements["#fivee-client-bar"].hidden) {{
+    throw new Error("#fivee-client-bar should be visible in match + 5E");
   }}
-  if (elements["#connection-guide"].hidden) {{
-    throw new Error("#connection-guide should be visible on launch_cancelled");
+  if (elements["#fivee-launch-btn"].hidden || elements["#fivee-launch-btn"].textContent !== "打开 5E") {{
+    throw new Error(`expected launch button: ${{elements["#fivee-launch-btn"].textContent}}`);
   }}
-  if (elements["#connection-guide-retry"].hidden) {{
-    throw new Error("#connection-guide-retry should be visible on launch_cancelled");
+  if (elements["#empty-fivee-action"].hidden || elements["#empty-fivee-action"].textContent !== "打开 5E") {{
+    throw new Error("expected mirrored #empty-fivee-action CTA");
   }}
-  if (elements["#status"].textContent === elements["#connection-guide-text"].textContent) {{
-    throw new Error("footer #status should not duplicate the full #connection-guide banner text");
-  }}
-  if (elements["#status"].textContent !== "未确认 5E 启动权限") {{
-    throw new Error(`unexpected concise status: ${{elements["#status"].textContent}}`);
+  if (!elements["#fivee-select-executable"].hidden) {{
+    throw new Error("select executable button should stay hidden when executable is found");
   }}
 
-  // Clicking retry sends retry_launch: true
-  statusPayload = {{
-    ...statusPayload,
-    phase: "connecting",
-    connection_code: "launching",
-    message: "正在启动 5E，请确认 Windows 权限提示…",
-    manual_fallback: false
-  }};
-  elements["#connection-guide-retry"].listeners.click();
+  // Clicking launch calls POST /api/5e/client/launch {{action: "launch"}}
+  elements["#fivee-launch-btn"].listeners.click();
   await new Promise(resolve => setImmediate(resolve));
   await new Promise(resolve => setImmediate(resolve));
-  if (configCalls.length !== 1 || configCalls[0].retry_launch !== true) {{
-    throw new Error(`retry button should POST retry_launch=true: ${{JSON.stringify(configCalls)}}`);
+  if (launchCalls.length !== 1 || launchCalls[0][0].action !== "launch" ||
+      launchCalls[0][1]["X-CS-Scout-Request"] !== "1") {{
+    throw new Error(`wrong launch call: ${{JSON.stringify(launchCalls)}}`);
   }}
 
-  // Running client without CDP shows running-client message and hides retry button
+  // client_running_without_cdp shows amber dot and 重启 5E button
   statusPayload = {{
     ...statusPayload,
-    phase: "manual",
+    phase: "standby",
     connection_code: "client_running_without_cdp",
-    message: "5E 已启动但未开放自动侦察，请完全退出 5E；CS-Scout 随后会自动启动它",
-    manual_fallback: true,
-    needs_executable: false
+    client_running: true,
+    cdp_listening: false,
+    message: "5E 未开启监听，请点击重启 5E"
   }};
   await poll(0);
-  if (elements["#connection-guide"].hidden) {{
-    throw new Error("#connection-guide should be visible on client_running_without_cdp");
+  if (elements["#fivee-client-dot"].dataset.state !== "warn" ||
+      elements["#fivee-launch-btn"].textContent !== "重启 5E" ||
+      elements["#empty-fivee-action"].textContent !== "重启 5E") {{
+    throw new Error("client_running_without_cdp did not show restart UI");
   }}
-  if (!elements["#connection-guide-retry"].hidden) {{
-    throw new Error("#connection-guide-retry should be hidden when 5E is already running");
+  elements["#empty-fivee-action"].listeners.click();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  if (launchCalls.length !== 2 || launchCalls[1][0].action !== "restart") {{
+    throw new Error(`empty CTA click did not send restart action: ${{JSON.stringify(launchCalls)}}`);
   }}
-  if (!elements["#connection-guide-text"].textContent.includes("完全退出 5E")) {{
-    throw new Error(`unexpected running-client guide text: ${{elements["#connection-guide-text"].textContent}}`);
+
+  // connected hides launch buttons and empty CTA
+  statusPayload = {{
+    ...statusPayload,
+    phase: "waiting",
+    connection_code: "connected",
+    cdp_listening: true,
+    message: "已连接 5E"
+  }};
+  await poll(0);
+  if (elements["#fivee-client-dot"].dataset.state !== "connected" ||
+      elements["#fivee-client-text"].textContent !== "已连接 5E" ||
+      !elements["#fivee-launch-btn"].hidden ||
+      !elements["#empty-fivee-action"].hidden) {{
+    throw new Error("connected state did not update bar and hide action buttons");
   }}
 }})().catch(error => {{ console.error(error); process.exitCode = 1; }});
 """
@@ -2988,5 +3021,786 @@ global.fetch = async (url, options = {{}}) => {{
         [NODE, "-e", script], capture_output=True, text=True, timeout=15, check=False
     )
     assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_dual_mode_architecture_prefs_migration_and_decluttered_html():
+    with open(INDEX_HTML, encoding="utf-8") as source:
+        html_source = source.read()
+    with open(APP_JS, encoding="utf-8") as source:
+        app_source = source.read()
+
+    # Removed clutter labels/controls from index.html & app.js
+    for removed in [
+        "platform-caption",
+        "settings-summary",
+        "settings-shortcuts",
+        "fivee-team-choice",
+        "control-caption",
+        "pwa-auto-analyze-row",
+        "fivee-auto-analyze-row",
+    ]:
+        assert removed not in html_source, f"redundant element {removed} still in index.html"
+    assert 'class="buy-label"' not in app_source
+
+    # New dual-mode & workspace elements exist
+    for expected in [
+        'data-app-mode="match"',
+        'data-app-mode="review"',
+        'id="fivee-client-bar"',
+        'id="empty-fivee-action"',
+        'id="local-demo-workspace"',
+        'id="local-demo-pick-btn"',
+        'id="local-demo-sidebar-summary"',
+        'id="analysis-board"',
+        'id="auto-analyze"',
+    ]:
+        assert expected in html_source, f"missing {expected} in index.html"
+
+    script = f"""
+global.setTimeout = () => 0;
+global.clearTimeout = () => {{}};
+const storage = new Map();
+storage.set("cs_scout_prefs_v1", JSON.stringify({{
+  platform: "5e",
+  scoutModeByPlatform: {{ "5e": "manual", perfectworld: "auto" }},
+  analysisMode: "normal"
+}}));
+global.localStorage = {{
+  getItem(k) {{ return storage.has(k) ? storage.get(k) : null; }},
+  setItem(k, v) {{ storage.set(k, v); }}
+}};
+
+const {{
+  applySavedPrefsOnBoot, wireControls, setAppMode, setPlatform,
+  loadPrefs, savePrefs
+}} = require({json.dumps(os.path.abspath(APP_JS))});
+
+function el(id = "", overrides = {{}}) {{
+  const classes = new Set();
+  return Object.assign({{
+    id, hidden: false, value: "", checked: false, disabled: false, readOnly: false,
+    textContent: "", dataset: {{}}, attributes: {{}}, listeners: {{}}, children: [],
+    style: {{ setProperty(n, v) {{ this[n] = v; }} }},
+    classList: {{
+      toggle(n, en) {{ if (en) classes.add(n); else classes.delete(n); }},
+      contains(n) {{ return classes.has(n); }}
+    }},
+    setAttribute(n, v) {{ this.attributes[n] = String(v); }},
+    addEventListener(n, h) {{ this.listeners[n] = h; }},
+    replaceChildren(...nodes) {{ this.children = nodes; }},
+  }}, overrides);
+}}
+
+const appModeBtns = [
+  el("mode-match", {{ dataset: {{ appMode: "match" }} }}),
+  el("mode-review", {{ dataset: {{ appMode: "review" }} }}),
+];
+const platformBtns = [
+  el("platform-5e", {{ dataset: {{ platform: "5e" }} }}),
+  el("platform-perfectworld", {{ dataset: {{ platform: "perfectworld" }} }}),
+  el("platform-local-demos", {{ dataset: {{ platform: "localdemos" }} }}),
+];
+const analysisModeBtns = [
+  el("mode-normal", {{ dataset: {{ analysisMode: "normal" }} }}),
+  el("mode-fast", {{ dataset: {{ analysisMode: "fast" }} }}),
+];
+const elements = {{
+  "#analysis-mode-field": el("analysis-mode-field"),
+  "#auto-analyze-row": el("auto-analyze-row", {{ hidden: true }}),
+  "#auto-analyze": el("auto-analyze"),
+  "#run": el("run"),
+  "#status": el("status"),
+  "#failed": el("failed"),
+  "#depth": el("depth", {{ value: "6" }}),
+  "#u0": el("u0"), "#u1": el("u1"), "#u2": el("u2"), "#u3": el("u3"), "#u4": el("u4"),
+}};
+global.document = {{
+  activeElement: null,
+  body: {{ dataset: {{ localAnalysis: "true" }} }},
+  querySelector(sel) {{ return elements[sel] || null; }},
+  querySelectorAll(sel) {{
+    if (sel === "[data-app-mode]") return appModeBtns;
+    if (sel === "[data-platform]") return platformBtns;
+    if (sel === "[data-analysis-mode]") return analysisModeBtns;
+    return [];
+  }},
+  createElement(tag) {{ return el(tag); }},
+  addEventListener() {{}}
+}};
+
+const configCalls = [];
+global.fetch = async (url, options = {{}}) => {{
+  if (url === "/api/5e/config") {{
+    const body = JSON.parse(options.body);
+    configCalls.push(body);
+    return {{ ok: true, status: 200, async json() {{ return {{ ...body, busy: false }}; }} }};
+  }}
+  if (url === "/api/5e/status") {{
+    return {{ ok: true, status: 200, async json() {{ return {{ platform: "fivee", phase: "standby", connection_code: "client_not_running", targets: [], team_options: [], analysis_busy: false }}; }} }};
+  }}
+  if (url === "/api/status") {{
+    return {{ ok: true, status: 200, async json() {{ return {{ status: "idle", results: [], failed: [] }}; }} }};
+  }}
+  throw new Error(`unexpected URL: ${{url}}`);
+}};
+
+(async () => {{
+  applySavedPrefsOnBoot();
+  wireControls();
+  // Migrated from legacy scoutModeByPlatform["5e"] === "manual" -> review mode, forced fast
+  if (!appModeBtns[1].classList.contains("active") || appModeBtns[0].classList.contains("active")) {{
+    throw new Error("legacy manual scoutMode did not migrate to review mode");
+  }}
+  if (!elements["#analysis-mode-field"].hidden || analysisModeBtns.some(b => !b.hidden)) {{
+    throw new Error("analysis mode toggle was not hidden in local mode");
+  }}
+  if (platformBtns[2].hidden) {{
+    throw new Error("localdemos platform button should be visible in review mode");
+  }}
+  if (!elements["#auto-analyze-row"].hidden) {{
+    throw new Error("#auto-analyze-row must stay hidden in review mode");
+  }}
+
+  await setPlatform("localdemos");
+  await setAppMode("match");
+  if (!platformBtns[0].classList.contains("active") || !platformBtns[2].hidden) {{
+    throw new Error("switching from localdemos to match did not auto-switch to 5e and hide localdemos");
+  }}
+  if (elements["#auto-analyze-row"].hidden) {{
+    throw new Error("#auto-analyze-row did not appear in match mode");
+  }}
+  if (configCalls.some(c => c.retry_launch !== false || c.mode !== "fast")) {{
+    throw new Error(`match switch sent wrong 5e config: ${{JSON.stringify(configCalls)}}`);
+  }}
+  if (loadPrefs().appMode !== "match") {{
+    throw new Error("appMode was not persisted in prefs");
+  }}
+}})().catch(error => {{ console.error(error); process.exitCode = 1; }});
+"""
+    result = subprocess.run(
+        [NODE, "-e", script], capture_output=True, text=True, timeout=15, check=False
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_local_demo_native_picker_and_xhr_upload_progress():
+    script = f"""
+global.setTimeout = () => 0;
+global.clearTimeout = () => {{}};
+const prepMod = require({json.dumps(os.path.abspath(PREP_JS))});
+Object.assign(global, prepMod);
+const {{
+  wireControls, setPlatform, pickLocalDemoFiles, handleLocalDemoFiles, getLocalDemoState
+}} = require({json.dumps(os.path.abspath(APP_JS))});
+
+function el(id = "", overrides = {{}}) {{
+  const classes = new Set();
+  return Object.assign({{
+    id, hidden: false, value: "", checked: false, disabled: false, textContent: "",
+    dataset: {{}}, attributes: {{}}, listeners: {{}}, children: [],
+    style: {{ setProperty(n, v) {{ this[n] = v; }} }},
+    classList: {{
+      toggle(n, en) {{ if (en) classes.add(n); else classes.delete(n); }},
+      contains(n) {{ return classes.has(n); }}
+    }},
+    setAttribute(n, v) {{ this.attributes[n] = String(v); }},
+    addEventListener(n, h) {{ this.listeners[n] = h; }},
+    replaceChildren(...nodes) {{ this.children = nodes; }},
+    append(...nodes) {{ this.children.push(...nodes); }},
+  }}, overrides);
+}}
+
+const elements = {{
+  "#local-demo-workspace": el("local-demo-workspace", {{ hidden: true }}),
+  "#local-demo-progress": el("local-demo-progress", {{ hidden: true }}),
+  "#local-demo-progress-fill": el("local-demo-progress-fill"),
+  "#local-demo-status": el("local-demo-status", {{ hidden: true }}),
+  "#local-demo-session-box": el("local-demo-session-box", {{ hidden: true }}),
+  "#local-demo-map": el("local-demo-map", {{ hidden: true }}),
+  "#local-demo-file-list": el("local-demo-file-list"),
+  "#local-demo-players": el("local-demo-players"),
+  "#local-demo-sidebar-summary": el("local-demo-sidebar-summary", {{ hidden: true }}),
+  "#local-demo-summary-text": el("local-demo-summary-text"),
+  "#local-demo-pick-btn": el("local-demo-pick-btn"),
+  "#run": el("run"),
+  "#status": el("status"),
+  "#failed": el("failed"),
+}};
+global.document = {{
+  activeElement: null,
+  body: {{ dataset: {{ localAnalysis: "true" }} }},
+  querySelector(sel) {{ return elements[sel] || null; }},
+  querySelectorAll() {{ return []; }},
+  createElement(tag) {{ return el(tag); }},
+  addEventListener() {{}}
+}};
+
+global.FormData = class FakeFormData {{
+  constructor() {{ this.entries = []; }}
+  append(k, v, n) {{ this.entries.push([k, n]); }}
+}};
+
+const progressLog = [];
+global.XMLHttpRequest = class FakeXHR {{
+  constructor() {{
+    this.upload = {{}};
+    this.headers = {{}};
+  }}
+  open(method, url) {{ this.method = method; this.url = url; }}
+  setRequestHeader(k, v) {{ this.headers[k] = v; }}
+  send() {{
+    if (this.upload.onprogress) {{
+      this.upload.onprogress({{ lengthComputable: true, loaded: 65, total: 100 }});
+      progressLog.push(elements["#local-demo-status"].textContent);
+      this.upload.onprogress({{ lengthComputable: true, loaded: 100, total: 100 }});
+      progressLog.push(elements["#local-demo-status"].textContent);
+    }}
+    this.status = 200;
+    this.responseText = JSON.stringify({{
+      session_id: "sess_xhr",
+      map: "de_mirage",
+      files: [{{ name: "match.dem", size_bytes: 1024 }}],
+      players: [{{ steamid: "76561198000000001", username: "Tester", appearances: 1, rounds: 18 }}]
+    }});
+    if (this.onload) this.onload();
+  }}
+}};
+
+let pickResponses = [
+  {{
+    cancelled: false,
+    session_id: "sess_pick",
+    map: "de_dust2",
+    files: [{{ name: "picked.dem", size_bytes: 2048 }}],
+    players: [{{ steamid: "76561198000000002", username: "PickedP", appearances: 1, rounds: 20 }}]
+  }},
+  {{ cancelled: true }}
+];
+const requests = [];
+global.fetch = async (url, options = {{}}) => {{
+  requests.push([url, options]);
+  if (url === "/api/status") return {{ ok: true, status: 200, async json() {{ return {{ status: "idle", platform: "localdemos", results: [], failed: [] }}; }} }};
+  if (url === "/api/local-demos/pick") {{
+    const next = pickResponses.shift();
+    return {{ ok: true, status: 200, async json() {{ return next; }} }};
+  }}
+  if (url.startsWith("/api/local-demos/session/")) return {{ ok: true, status: 200, async json() {{ return {{ deleted: true }}; }} }};
+  throw new Error(`unexpected URL: ${{url}}`);
+}};
+
+(async () => {{
+  wireControls();
+  await setPlatform("localdemos");
+  await pickLocalDemoFiles();
+  if (getLocalDemoState().sessionId !== "sess_pick") {{
+    throw new Error("native pick did not load session");
+  }}
+  if (!elements["#local-demo-summary-text"].textContent.includes("Dust2")) {{
+    throw new Error(`sidebar summary missing map: ${{elements["#local-demo-summary-text"].textContent}}`);
+  }}
+  // Cancelled pick preserves existing session
+  await pickLocalDemoFiles();
+  if (getLocalDemoState().sessionId !== "sess_pick") {{
+    throw new Error("cancelled pick wiped active session");
+  }}
+
+  // Drag-and-drop uses XMLHttpRequest with upload progress
+  await handleLocalDemoFiles([{{ name: "match.dem" }}]);
+  if (!progressLog.some(t => t.includes("65%")) || !progressLog.some(t => t.includes("正在读取地图与玩家"))) {{
+    throw new Error(`upload progress text missing: ${{JSON.stringify(progressLog)}}`);
+  }}
+  if (getLocalDemoState().sessionId !== "sess_xhr") {{
+    throw new Error("XHR inspect did not apply new session");
+  }}
+}})().catch(error => {{ console.error(error); process.exitCode = 1; }});
+"""
+    result = subprocess.run(
+        [NODE, "-e", script], capture_output=True, text=True, timeout=15, check=False
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_prep_panel_team_selection_and_live_player_progress_badges():
+    script = """
+const { renderPrepPanel } = require(__PREP_JS__);
+
+function el(id = "", overrides = {}) {
+  return Object.assign({
+    id, hidden: false, textContent: "", value: "", disabled: false,
+    children: [], dataset: {}, listeners: {}, className: "", title: "",
+    attributes: {}, style: { setProperty(n, v) { this[n] = v; } },
+    replaceChildren(...nodes) { this.children = nodes; },
+    appendChild(node) { this.children.push(node); },
+    append(...nodes) { this.children.push(...nodes); },
+    setAttribute(name, value) { this.attributes[name] = String(value); },
+    addEventListener(name, handler) { this.listeners[name] = handler; },
+    get childElementCount() { return this.children.length; },
+    getContext() { return null; }
+  }, overrides);
+}
+
+const elements = {
+  "#prep-panel": el("prep-panel", { hidden: true }),
+  "#prep-teams": el("prep-teams"),
+  "#prep-compare": el("prep-compare", { hidden: true }),
+  "#prep-insights": el("prep-insights", { hidden: true }),
+  "#prep-map": el("prep-map"),
+  "#prep-meta": el("prep-meta"),
+  "#prep-coverage": el("prep-coverage"),
+  "#empty-state": el("empty-state"),
+};
+global.document = {
+  querySelector(sel) { return elements[sel] || null; },
+  createElement(tag) { return el(tag); }
+};
+
+// Case 1: team_options present even when teams is empty -> renders teams with 这是我方 button
+const selectedTeams = [];
+const ok = renderPrepPanel({
+  available: true,
+  map: "de_mirage",
+  teams: [],
+  team_options: [
+    { id: "t1", players: [{ username: "Me" }] },
+    { id: "t2", players: [{ username: "Enemy" }] }
+  ]
+}, {
+  onSelectTeam(teamId) { selectedTeams.push(teamId); }
+});
+if (!ok || elements["#prep-panel"].hidden || elements["#prep-teams"].children.length !== 2) {
+  throw new Error("team_options did not render teams when teams array was empty");
+}
+const t1Head = elements["#prep-teams"].children[0].children[0];
+const selectBtn = t1Head.children[2];
+if (!selectBtn || selectBtn.textContent !== "这是我方") {
+  throw new Error("这是我方 button missing from .prep-team-head");
+}
+selectBtn.listeners.click();
+if (JSON.stringify(selectedTeams) !== '["t1"]') {
+  throw new Error("clicking 这是我方 did not fire onSelectTeam('t1')");
+}
+
+// Case 2: live per-player progress badges appear on opponent rows only
+renderPrepPanel({
+  available: true,
+  map: "de_mirage",
+  teams: [
+    { side: 1, label: "ours", players: [{ nickname: "Ally", has_stats: false }] },
+    { side: 2, label: "theirs", players: [{ nickname: "Target", has_stats: false }] }
+  ]
+}, {
+  getPlayerProgress(player) {
+    return { stateKind: "running", label: `下载 2/6` };
+  }
+});
+const oursNameLine = elements["#prep-teams"].children[0].children[1].children[0].children[0].children[1].children[0];
+const theirsNameLine = elements["#prep-teams"].children[1].children[1].children[0].children[0].children[1].children[0];
+if (oursNameLine.children.some(c => c.textContent === "下载 2/6")) {
+  throw new Error("progress badge leaked onto ally row");
+}
+const badge = theirsNameLine.children.find(c => c.className && c.className.includes("prep-badge-progress"));
+if (!badge || badge.textContent !== "下载 2/6" || badge.dataset.state !== "running") {
+  throw new Error("opponent row missing live progress badge");
+}
+"""
+    script = script.replace("__PREP_JS__", json.dumps(os.path.abspath(PREP_JS)))
+    result = subprocess.run(
+        [NODE, "-e", script], capture_output=True, text=True, timeout=15, check=False
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_review_analysis_board_non_disruptive_replay_and_dynamic_inputs():
+    script = f"""
+global.setTimeout = () => 0;
+global.clearTimeout = () => {{}};
+global.Image = class {{ set src(v) {{}} }};
+const {{
+  ReplayPlayer
+}} = require({json.dumps(os.path.abspath(REPLAY_JS))});
+global.ReplayPlayer = ReplayPlayer;
+const prepMod = require({json.dumps(os.path.abspath(PREP_JS))});
+Object.assign(global, prepMod);
+const {{
+  wireControls, setAppMode, runAnalysis, addPlayer, applyPrepPanel, poll,
+  registerReplayView, activateReplayView, syncManualInputRows, handleManualPaste
+}} = require({json.dumps(os.path.abspath(APP_JS))});
+
+function el(id = "", overrides = {{}}) {{
+  const classes = new Set();
+  return Object.assign({{
+    id, hidden: false, value: "", disabled: false, readOnly: false, textContent: "",
+    children: [], dataset: {{}}, attributes: {{}}, listeners: {{}},
+    style: {{ setProperty(n, v) {{ this[n] = v; }} }},
+    classList: {{
+      toggle(n, en) {{ if (en) classes.add(n); else classes.delete(n); }},
+      contains(n) {{ return classes.has(n); }}
+    }},
+    setAttribute(n, v) {{ this.attributes[n] = String(v); }},
+    addEventListener(n, h) {{ this.listeners[n] = h; }},
+    append(...nodes) {{ for (const c of nodes) this.children.push(c); }},
+    appendChild(c) {{ this.children.push(c); }},
+    prepend(c) {{ this.children.unshift(c); }},
+    replaceChildren(...nodes) {{ this.children = nodes; }},
+    getContext() {{
+      return {{
+        clearRect() {{}}, fillRect() {{}}, drawImage() {{}}, save() {{}}, restore() {{}},
+        beginPath() {{}}, moveTo() {{}}, lineTo() {{}}, stroke() {{}}, arc() {{}}, fill() {{}},
+        fillText() {{}}
+      }};
+    }},
+    get childElementCount() {{ return this.children.length; }}
+  }}, overrides);
+}}
+
+const rows = [0, 1, 2, 3, 4].map(i => el(`row-${{i}}`, {{ hidden: i >= 2 }}));
+const clearBtns = [0, 1, 2, 3, 4].map(i => el(`clr-${{i}}`, {{ hidden: true }}));
+const elements = {{
+  "#map": el("map", {{ value: "de_mirage" }}),
+  "#depth": el("depth", {{ value: "2" }}),
+  "#run": el("run"),
+  "#status": el("status"),
+  "#failed": el("failed"),
+  "#empty-state": el("empty-state"),
+  "#analysis-board": el("analysis-board", {{ hidden: true }}),
+  "#analysis-board-title": el("analysis-board-title"),
+  "#analysis-board-sub": el("analysis-board-sub"),
+  "#analysis-board-grid": el("analysis-board-grid"),
+  "#prep-panel": el("prep-panel", {{ hidden: true }}),
+  "#prep-teams": el("prep-teams"),
+  "#prep-compare": el("prep-compare", {{ hidden: true }}),
+  "#prep-insights": el("prep-insights", {{ hidden: true }}),
+  "#prep-map": el("prep-map"),
+  "#prep-meta": el("prep-meta"),
+  "#prep-coverage": el("prep-coverage"),
+  "#view-switcher": el("view-switcher", {{ hidden: true }}),
+  "#view-toolbar": el("view-toolbar", {{ hidden: true }}),
+  "#cards": el("cards"),
+  "#buy-all": el("buy-all", {{ hidden: true }}),
+  "#buy-all-canvas": el("buy-all-canvas"),
+  "#buy-all-legend": el("buy-all-legend"),
+  "#pistol": el("pistol", {{ hidden: true }}),
+  "#pistol-canvas": el("pistol-canvas"),
+  "#pistol-legend": el("pistol-legend"),
+  "#u0": el("u0"), "#u1": el("u1"), "#u2": el("u2"), "#u3": el("u3"), "#u4": el("u4"),
+}};
+global.document = {{
+  activeElement: null,
+  body: {{ dataset: {{ localAnalysis: "true" }} }},
+  querySelector(sel) {{
+    if (elements[sel]) return elements[sel];
+    const rowMatch = sel.match(/^\\[data-player-row="(\\d+)"\\]$/);
+    if (rowMatch) return rows[Number(rowMatch[1])] || null;
+    const clrMatch = sel.match(/^\\[data-clear-user="(\\d+)"\\]$/);
+    if (clrMatch) return clearBtns[Number(clrMatch[1])] || null;
+    return null;
+  }},
+  querySelectorAll() {{ return []; }},
+  createElement(tag) {{ return el(tag); }},
+  addEventListener() {{}}
+}};
+
+let statusResp = {{ status: "running", total_players: 2, progress: [], results: [], failed: [] }};
+global.fetch = async (url) => {{
+  if (url === "/api/analyze") return {{ ok: true, status: 200, async json() {{ return {{ status: "started" }}; }} }};
+  if (url === "/api/status") return {{ ok: true, status: 200, async json() {{ return statusResp; }} }};
+  if (url === "/api/5e/config") return {{ ok: true, status: 200, async json() {{ return {{ max_demos: 2, mode: "fast" }}; }} }};
+  if (url === "/api/5e/status") return {{ ok: true, status: 200, async json() {{ return {{ platform: "fivee", phase: "waiting", connection_code: "connected", cdp_listening: true, targets: [], team_options: [], analysis_busy: false }}; }} }};
+  if (url === "/api/player/dom1") return {{
+    ok: true, status: 200,
+    async json() {{ return {{ username: "Alice", domain: "dom1", radar: "/r.png", transform: {{ pos_x: 0, pos_y: 0, scale: 1 }}, rounds: [] }}; }}
+  }};
+  throw new Error(`unexpected URL: ${{url}}`);
+}};
+
+(async () => {{
+  wireControls();
+  await setAppMode("review");
+  if (rows[0].hidden || rows[1].hidden || !rows[2].hidden || !rows[3].hidden || !rows[4].hidden) {{
+    throw new Error("initial dynamic rows did not show exactly 2 rows");
+  }}
+  handleManualPaste({{
+    clipboardData: {{ getData() {{ return "Alice\\nBob\\nCarol"; }} }},
+    preventDefault() {{}}
+  }}, 0);
+  if (rows[2].hidden || rows[3].hidden || !rows[4].hidden || clearBtns[0].hidden) {{
+    throw new Error("paste did not expand rows dynamically to 4 and show clear buttons");
+  }}
+
+  // Submit review analysis -> #analysis-board opens immediately
+  await runAnalysis();
+  if (elements["#analysis-board"].hidden || elements["#analysis-board-grid"].children.length !== 3) {{
+    throw new Error("review mode analysis board did not appear immediately with 3 player cards");
+  }}
+
+  // First player loads -> #analysis-board hides automatically
+  await addPlayer({{ username: "Alice", domain: "dom1" }}, 2);
+  if (!elements["#analysis-board"].hidden) {{
+    throw new Error("#analysis-board did not hide when first player replay loaded");
+  }}
+
+  // Finish review analysis before switching to match mode
+  statusResp = {{ status: "done", results: [], failed: [], progress: [] }};
+  await poll(2);
+
+  // Match mode non-disruptive replay indicator (.has-new-replay)
+  await setAppMode("match");
+  applyPrepPanel({{
+    available: true, map: "de_mirage",
+    teams: [{{ side: 1, label: "ours", players: [{{ nickname: "Me", has_stats: false }}] }}]
+  }});
+  const tabBtn = registerReplayView("buy:test", "Enemy1", el("c"), {{ drawAt() {{}} }}).button;
+  if (elements["#prep-panel"].hidden) {{
+    throw new Error("prep panel should stay active in match mode when replay arrives");
+  }}
+  if (!tabBtn.classList.contains("has-new-replay")) {{
+    throw new Error("newly arrived replay tab did not get has-new-replay indicator while viewing prep");
+  }}
+  activateReplayView("buy:test");
+  if (tabBtn.classList.contains("has-new-replay")) {{
+    throw new Error("has-new-replay indicator did not clear when tab was activated");
+  }}
+}})().catch(error => {{ console.error(error); process.exitCode = 1; }});
+"""
+    result = subprocess.run(
+        [NODE, "-e", script], capture_output=True, text=True, timeout=15, check=False
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_incremental_retry_preserves_existing_replays_across_platforms():
+    script = f"""
+global.setTimeout = () => 0;
+global.clearTimeout = () => {{}};
+global.Image = class {{ set src(v) {{}} }};
+const {{ ReplayPlayer }} = require({json.dumps(os.path.abspath(REPLAY_JS))});
+global.ReplayPlayer = ReplayPlayer;
+const {{
+  wireControls, poll, addPlayer, retryFailedPlayers, setPlatform, setAppMode
+}} = require({json.dumps(os.path.abspath(APP_JS))});
+
+function el(id = "", overrides = {{}}) {{
+  const classes = new Set();
+  return Object.assign({{
+    id, hidden: false, value: "", disabled: false, textContent: "",
+    children: [], dataset: {{}}, attributes: {{}}, listeners: {{}},
+    style: {{ setProperty(n, v) {{ this[n] = v; }} }},
+    classList: {{
+      toggle(n, en) {{ if (en) classes.add(n); else classes.delete(n); }},
+      contains(n) {{ return classes.has(n); }}
+    }},
+    setAttribute(n, v) {{ this.attributes[n] = String(v); }},
+    addEventListener(n, h) {{ this.listeners[n] = h; }},
+    append(...nodes) {{ for (const c of nodes) this.children.push(c); }},
+    appendChild(c) {{ this.children.push(c); }},
+    replaceChildren(...nodes) {{ this.children = nodes; }},
+    getContext() {{
+      return {{
+        clearRect() {{}}, fillRect() {{}}, drawImage() {{}}, save() {{}}, restore() {{}},
+        beginPath() {{}}, moveTo() {{}}, lineTo() {{}}, stroke() {{}}, arc() {{}}, fill() {{}},
+        fillText() {{}}
+      }};
+    }},
+    get childElementCount() {{ return this.children.length; }}
+  }}, overrides);
+}}
+
+const elements = {{
+  "#map": el("map", {{ value: "de_mirage" }}),
+  "#depth": el("depth", {{ value: "4" }}),
+  "#run": el("run"),
+  "#status": el("status"),
+  "#failed": el("failed"),
+  "#failure-details": el("failure-details", {{ hidden: true }}),
+  "#failure-summary": el("failure-summary"),
+  "#retry-failed": el("retry-failed", {{ hidden: true }}),
+  "#empty-state": el("empty-state"),
+  "#view-switcher": el("view-switcher", {{ hidden: true }}),
+  "#view-toolbar": el("view-toolbar", {{ hidden: true }}),
+  "#cards": el("cards"),
+  "#buy-all": el("buy-all", {{ hidden: true }}),
+  "#buy-all-canvas": el("buy-all-canvas"),
+  "#buy-all-legend": el("buy-all-legend"),
+  "#pistol": el("pistol", {{ hidden: true }}),
+  "#pistol-canvas": el("pistol-canvas"),
+  "#pistol-legend": el("pistol-legend"),
+}};
+global.document = {{
+  activeElement: null,
+  body: {{ dataset: {{ localAnalysis: "true" }} }},
+  querySelector(sel) {{ return elements[sel] || null; }},
+  querySelectorAll() {{ return []; }},
+  createElement(tag) {{ return el(tag); }},
+  addEventListener() {{}}
+}};
+
+const requests = [];
+let fiveeStatusResp = {{
+  platform: "fivee",
+  phase: "ready",
+  map: "de_mirage",
+  cdp_listening: true,
+  connection_code: "connected",
+  targets: [],
+  team_options: [],
+  analysis_busy: false,
+  analysis: {{
+    status: "done",
+    map: "de_mirage",
+    results: [{{ username: "Winner", domain: "dom_win" }}],
+    failed: [{{ username: "Loser", reason: "下载超时" }}],
+    progress: []
+  }}
+}};
+
+global.fetch = async (url, options = {{}}) => {{
+  requests.push([url, options]);
+  if (url === "/api/5e/status") return {{ ok: true, status: 200, async json() {{ return fiveeStatusResp; }} }};
+  if (url === "/api/5e/analyze") return {{ ok: true, status: 200, async json() {{ return {{ status: "started" }}; }} }};
+  if (url === "/api/5e/config") return {{ ok: true, status: 200, async json() {{ return {{ max_demos: 4, mode: "fast" }}; }} }};
+  if (url === "/api/player/dom_win") return {{
+    ok: true, status: 200,
+    async json() {{ return {{ username: "Winner", domain: "dom_win", radar: "/r.png", transform: {{ pos_x: 0, pos_y: 0, scale: 1 }}, rounds: [] }}; }}
+  }};
+  if (url === "/api/player/dom_lose") return {{
+    ok: true, status: 200,
+    async json() {{ return {{ username: "Loser", domain: "dom_lose", radar: "/r.png", transform: {{ pos_x: 0, pos_y: 0, scale: 1 }}, rounds: [] }}; }}
+  }};
+  if (url === "/api/analyze") return {{ ok: true, status: 200, async json() {{ return {{ status: "started" }}; }} }};
+  if (url === "/api/status") return {{
+    ok: true, status: 200,
+    async json() {{ return {{ status: "done", map: "de_mirage", results: [], failed: [{{ username: "FailReview", reason: "err" }}] }}; }}
+  }};
+  if (url === "/api/pwa/config") return {{ ok: true, status: 200, async json() {{ return {{ max_demos: 4 }}; }} }};
+  if (url === "/api/prep/current") return {{ ok: true, status: 200, async json() {{ return {{ available: false, teams: [] }}; }} }};
+  if (url === "/api/pwa/status") return {{
+    ok: true, status: 200,
+    async json() {{ return {{ platform: "perfectworld", phase: "ready", map: "de_mirage", signer: {{ ready: true }}, targets: [], analysis_busy: false, analysis: {{ status: "done", results: [], failed: [{{ username: "FailPW", reason: "err" }}] }} }}; }}
+  }};
+  if (url === "/api/pwa/manual/analyze") return {{ ok: true, status: 200, async json() {{ return {{ status: "started" }}; }} }};
+  throw new Error(`unexpected URL: ${{url}}`);
+}};
+
+(async () => {{
+  wireControls();
+  await poll(0);
+  if (elements["#cards"].children.length !== 1) {{
+    throw new Error("initial winner player was not loaded");
+  }}
+
+  // Incremental retry in match + 5e: submits ONLY Loser to /api/5e/analyze, keeps Winner card
+  fiveeStatusResp = {{
+    ...fiveeStatusResp,
+    phase: "analyzing",
+    analysis_busy: true,
+    analysis: {{
+      status: "running",
+      map: "de_mirage",
+      results: [{{ username: "Loser", domain: "dom_lose" }}],
+      failed: [],
+      progress: []
+    }}
+  }};
+  await retryFailedPlayers();
+  const retry5eReq = requests.find(r => r[0] === "/api/5e/analyze");
+  if (!retry5eReq) throw new Error("match + 5e incremental retry did not call /api/5e/analyze");
+  const retry5eBody = JSON.parse(retry5eReq[1].body);
+  if (JSON.stringify(retry5eBody.usernames) !== '["Loser"]' || retry5eBody.map !== "de_mirage") {{
+    throw new Error(`wrong 5e retry payload: ${{retry5eReq[1].body}}`);
+  }}
+  if (elements["#cards"].children.length !== 2) {{
+    throw new Error(`expected Winner preserved + Loser merged = 2 cards, got ${{elements["#cards"].children.length}}`);
+  }}
+  if (elements["#failed"].children.length !== 0) {{
+    throw new Error("resolved failure was not cleared after incremental retry");
+  }}
+
+  // Finish run, switch to review + 5e -> retries via /api/analyze
+  fiveeStatusResp.analysis_busy = false;
+  fiveeStatusResp.phase = "ready";
+  fiveeStatusResp.analysis.status = "done";
+  await poll(1);
+  fiveeStatusResp.analysis.failed = [{{ username: "FailReview", reason: "err" }}];
+  await setAppMode("review");
+  await retryFailedPlayers();
+  const retryReviewReq = requests.find(r => r[0] === "/api/analyze");
+  if (!retryReviewReq || JSON.parse(retryReviewReq[1].body).usernames[0] !== "FailReview") {{
+    throw new Error("review + 5e incremental retry did not call /api/analyze with failed player");
+  }}
+
+  // Switch to perfectworld -> retries via /api/pwa/manual/analyze
+  await setPlatform("perfectworld");
+  await retryFailedPlayers();
+  const retryPwaReq = requests.find(r => r[0] === "/api/pwa/manual/analyze");
+  if (!retryPwaReq || JSON.parse(retryPwaReq[1].body).usernames[0] !== "FailPW") {{
+    throw new Error("perfectworld incremental retry did not call /api/pwa/manual/analyze");
+  }}
+}})().catch(error => {{ console.error(error); process.exitCode = 1; }});
+"""
+    result = subprocess.run(
+        [NODE, "-e", script], capture_output=True, text=True, timeout=15, check=False
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_progress_panel_hides_when_idle_and_shows_live_step_with_results():
+    script = f"""
+const {{ renderAnalysisProgress }} = require({json.dumps(os.path.abspath(APP_JS))});
+
+function el(id = "", overrides = {{}}) {{
+  return Object.assign({{
+    id, hidden: false, textContent: "", dataset: {{}}, style: {{}},
+    attributes: {{}}, children: [],
+    setAttribute(n, v) {{ this.attributes[n] = String(v); }},
+    append(...nodes) {{ for (const c of nodes) this.children.push(c); }},
+    replaceChildren(...nodes) {{ this.children = nodes; }},
+  }}, overrides);
+}}
+
+const elements = {{
+  "#progress-panel": el("progress-panel"),
+  "#progress-toggle": el("progress-toggle"),
+  "#progress-chevron": el("progress-chevron"),
+  "#progress-track": el("progress-track"),
+  "#progress-fill": el("progress-fill"),
+  "#progress-count": el("progress-count"),
+  "#progress-players": el("progress-players", {{ hidden: true }}),
+  "#status": el("status"),
+}};
+global.document = {{
+  querySelector(sel) {{ return elements[sel] || null; }},
+  createElement(tag) {{ return el(tag); }}
+}};
+
+renderAnalysisProgress({{ status: "idle", results: [], failed: [], progress: [] }}, false);
+if (!elements["#progress-panel"].hidden) {{
+  throw new Error("#progress-panel must be hidden when idle");
+}}
+
+renderAnalysisProgress({{
+  status: "running",
+  total_players: 5,
+  progress: [
+    {{ id: "p1", step: 6, msg: "完成", updated_at: 1 }},
+    {{ id: "p2", step: 3, msg: "下载 2/6 · 45%...", updated_at: 5 }}
+  ],
+  results: [{{ username: "p1", domain: "d1" }}],
+  failed: []
+}}, true);
+if (elements["#progress-panel"].hidden) {{
+  throw new Error("#progress-panel stayed hidden while running");
+}}
+if (elements["#status"].textContent !== "已出 1/5 · p2 下载 2/6 · 45%") {{
+  throw new Error(`unexpected live progress text: ${{elements["#status"].textContent}}`);
+}}
+if (elements["#progress-chevron"].textContent !== "▾" || elements["#progress-players"].hidden) {{
+  throw new Error("running state did not default-expand #progress-players with down chevron");
+}}
+"""
+    result = subprocess.run(
+        [NODE, "-e", script], capture_output=True, text=True, timeout=15, check=False
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
 
 

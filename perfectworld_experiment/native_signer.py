@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import threading
 import time
 
@@ -16,7 +17,33 @@ DEFAULT_INSTALL_DIRS = (
     Path(r"C:\Program Files (x86)\perfectworldarena"),
     Path(r"C:\Program Files\perfectworldarena"),
 )
-SOURCE = Path(__file__).resolve().parent / "native" / "PwaSwapBridge.cs"
+_DEV_SOURCE = Path(__file__).resolve().parent / "native" / "PwaSwapBridge.cs"
+_DEV_BRIDGE = _DEV_SOURCE.parent / "bin" / "PwaSwapBridge.exe"
+
+
+def _is_frozen() -> bool:
+    return bool(getattr(sys, "frozen", False))
+
+
+def _frozen_native_dir() -> Path:
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        return Path(meipass) / "perfectworld_experiment" / "native"
+    return Path(__file__).resolve().parent / "native"
+
+
+def _user_bridge_path() -> Path:
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        return Path(local_app_data) / "CS-Scout" / "bin" / "PwaSwapBridge.exe"
+    return Path.home() / "AppData" / "Local" / "CS-Scout" / "bin" / "PwaSwapBridge.exe"
+
+
+SOURCE = (
+    _frozen_native_dir() / "PwaSwapBridge.cs"
+    if _is_frozen()
+    else _DEV_SOURCE
+)
 BIN_DIR = SOURCE.parent / "bin"
 BRIDGE = BIN_DIR / "PwaSwapBridge.exe"
 CSC = Path(os.environ.get(
@@ -219,45 +246,79 @@ def _authenticode_info(path: Path) -> tuple[str, str]:
     return str(payload.get("Status") or ""), str(payload.get("Subject") or "")
 
 
+def _compile_bridge(
+    source: Path,
+    target: Path,
+    *,
+    bin_dir: Path | None = None,
+) -> Path:
+    if os.name != "nt":
+        raise PerfectWorldSigningError(
+            "完美平台组件目前只能在 Windows 使用", code="unsupported_platform"
+        )
+    if not source.is_file():
+        raise PerfectWorldSigningError(
+            "缺少本地签名桥源码", code="bridge_unavailable"
+        )
+    if not CSC.is_file():
+        raise PerfectWorldSigningError(
+            "缺少 Windows 32 位运行组件", code="bridge_unavailable"
+        )
+    (bin_dir or target.parent).mkdir(parents=True, exist_ok=True)
+    completed = subprocess.run(
+        [
+            str(CSC),
+            "/nologo",
+            "/target:exe",
+            "/platform:x86",
+            "/optimize+",
+            f"/out:{target}",
+            str(source),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+        creationflags=_hidden_creation_flags(),
+    )
+    if completed.returncode != 0 or not target.is_file():
+        raise PerfectWorldSigningError(
+            "本地签名桥编译失败", code="bridge_unavailable"
+        )
+    return target
+
+
 def ensure_bridge() -> Path:
-    """Compile the committed bridge source when the binary is absent or stale."""
+    """Return the bundled bridge when frozen, or compile from source when needed."""
     with _BUILD_LOCK:
+        if _is_frozen():
+            bundled_bridge = (
+                BRIDGE
+                if BRIDGE != _DEV_BRIDGE
+                else _frozen_native_dir() / "bin" / "PwaSwapBridge.exe"
+            )
+            bundled_source = (
+                SOURCE
+                if SOURCE != _DEV_SOURCE
+                else _frozen_native_dir() / "PwaSwapBridge.cs"
+            )
+            if bundled_bridge.is_file():
+                return bundled_bridge
+            user_bridge = _user_bridge_path()
+            if user_bridge.is_file() and (
+                not bundled_source.is_file()
+                or user_bridge.stat().st_mtime_ns >= bundled_source.stat().st_mtime_ns
+            ):
+                return user_bridge
+            return _compile_bridge(bundled_source, user_bridge)
+
         if BRIDGE.is_file() and BRIDGE.stat().st_mtime_ns >= SOURCE.stat().st_mtime_ns:
             return BRIDGE
-        if os.name != "nt":
-            raise PerfectWorldSigningError(
-                "完美平台组件目前只能在 Windows 使用", code="unsupported_platform"
-            )
-        if not CSC.is_file():
-            raise PerfectWorldSigningError(
-                "缺少 Windows 32 位运行组件", code="bridge_unavailable"
-            )
-        BIN_DIR.mkdir(parents=True, exist_ok=True)
-        completed = subprocess.run(
-            [
-                str(CSC),
-                "/nologo",
-                "/target:exe",
-                "/platform:x86",
-                "/optimize+",
-                f"/out:{BRIDGE}",
-                str(SOURCE),
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-            check=False,
-            creationflags=_hidden_creation_flags(),
-        )
-        if completed.returncode != 0 or not BRIDGE.is_file():
-            raise PerfectWorldSigningError(
-                "本地签名桥编译失败", code="bridge_unavailable"
-            )
-        return BRIDGE
+        return _compile_bridge(SOURCE, BRIDGE, bin_dir=BIN_DIR)
 
 
 def _probe_swap_data_export(path: Path) -> tuple[bool, str]:

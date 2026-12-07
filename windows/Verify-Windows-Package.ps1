@@ -1,10 +1,19 @@
+﻿#requires -Version 5.1
+
 [CmdletBinding()]
 param(
-    [string]$ProjectRoot = ""
+    [string]$ProjectRoot = "",
+    [string]$StagedDir = ""
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false, $true)
+
+function Read-Utf8Text([string]$Path) {
+    return [System.IO.File]::ReadAllText($Path, $Utf8NoBom)
+}
 
 function Assert-True([bool]$Condition, [string]$Message) {
     if (-not $Condition) {
@@ -31,6 +40,22 @@ function Assert-PngFile([string]$Path, [string]$RelativePath) {
     for ($index = 0; $index -lt 8; $index++) {
         Assert-True ($actual[$index] -eq $expected[$index]) "Invalid PNG signature: $RelativePath"
     }
+}
+
+function Assert-IcoFile([string]$Path, [string]$RelativePath) {
+    Assert-NonEmptyFile $Path $RelativePath
+    $header = New-Object byte[] 6
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        Assert-True ($stream.Read($header, 0, 6) -eq 6) "Truncated ICO: $RelativePath"
+    }
+    finally {
+        $stream.Dispose()
+    }
+    Assert-True ($header[0] -eq 0 -and $header[1] -eq 0 -and $header[2] -eq 1 -and $header[3] -eq 0) `
+        "Invalid ICO signature: $RelativePath"
+    $count = [int]$header[4] + ([int]$header[5] -shl 8)
+    Assert-True ($count -ge 1) "ICO contains no image entries: $RelativePath"
 }
 
 function Assert-MapMetadata([string]$Path, [string]$RelativePath) {
@@ -84,25 +109,39 @@ $windowsRoot = Join-Path $root "windows"
 Assert-True ($PSVersionTable.PSVersion.Major -ge 5) "Use Windows PowerShell 5.1 or newer to verify the package."
 
 $requiredWindowsFiles = @(
-    "Install-CS-Scout.ps1", "Start-CS-Scout.ps1",
-    "Install-CS-Scout.cmd", "Start-CS-Scout.cmd",
-    "Collect-Diagnostics.ps1", "Collect-Diagnostics.cmd",
-    "README-PLAYER-ZH.md", "Windows-Privilege.ps1", "Verify-Windows-Package.ps1"
+    "launcher.py",
+    "tray.py",
+    "cs-scout.spec",
+    "cs-scout.ico",
+    "requirements-build.txt",
+    "Build-Windows-Release.ps1",
+    "Verify-Windows-Package.ps1",
+    "Collect-Diagnostics.ps1",
+    "Collect-Diagnostics.cmd",
+    "README-PLAYER-ZH.md"
 )
 foreach ($fileName in $requiredWindowsFiles) {
     Assert-NonEmptyFile (Join-Path $windowsRoot $fileName) "windows\$fileName"
 }
 
-foreach ($fileName in @("Install-CS-Scout.cmd", "Start-CS-Scout.cmd")) {
-    $wrapper = Get-Content -LiteralPath (Join-Path $windowsRoot $fileName) -Raw
-    Assert-True ($wrapper -match '%~dp0') "$fileName must resolve files relative to itself."
-    Assert-True ($wrapper -match '-NoProfile') "$fileName must not load the player's PowerShell profile."
-    Assert-True ($wrapper -match '-ExecutionPolicy Bypass') "$fileName must launch its packaged script reliably."
+$obsoleteWindowsFiles = @(
+    "Install-CS-Scout.cmd",
+    "Install-CS-Scout.ps1",
+    "Start-CS-Scout.cmd",
+    "Start-CS-Scout.ps1",
+    "Windows-Privilege.ps1"
+)
+foreach ($fileName in $obsoleteWindowsFiles) {
+    $obsoletePath = Join-Path $windowsRoot $fileName
+    Assert-True (-not (Test-Path -LiteralPath $obsoletePath)) "Obsolete script must be removed: windows\$fileName"
 }
 
+Assert-IcoFile (Join-Path $windowsRoot "cs-scout.ico") "windows\cs-scout.ico"
+
 foreach ($fileName in @(
-    "Install-CS-Scout.ps1", "Start-CS-Scout.ps1", "Collect-Diagnostics.ps1",
-    "Windows-Privilege.ps1", "Verify-Windows-Package.ps1"
+    "Build-Windows-Release.ps1",
+    "Verify-Windows-Package.ps1",
+    "Collect-Diagnostics.ps1"
 )) {
     $tokens = $null
     $errors = $null
@@ -126,6 +165,10 @@ foreach ($fileName in $runtimePython) {
 
 foreach ($relativePath in @(
     "VERSION",
+    "LICENSE",
+    "SECURITY.md",
+    "THIRD_PARTY_NOTICES.md",
+    "README.md",
     "server\requirements-runtime.txt",
     "server\templates\index.html",
     "server\static\app.js",
@@ -135,6 +178,7 @@ foreach ($relativePath in @(
 )) {
     Assert-NonEmptyFile (Join-Path $root $relativePath) $relativePath
 }
+
 $perfectWorldRuntime = @(
     "perfectworld_experiment\__init__.py",
     "perfectworld_experiment\auto_scout.py",
@@ -183,220 +227,103 @@ foreach ($map in $maps) {
     Assert-PngFile (Join-Path $root $pngRelative) $pngRelative
 }
 
-$installScript = Get-Content -LiteralPath (Join-Path $windowsRoot "Install-CS-Scout.ps1") -Raw
-$startScript = Get-Content -LiteralPath (Join-Path $windowsRoot "Start-CS-Scout.ps1") -Raw
-$privilegeScript = Get-Content -LiteralPath (Join-Path $windowsRoot "Windows-Privilege.ps1") -Raw
-$configScript = Get-Content -LiteralPath (Join-Path $root "server\config.py") -Raw
-$webServerScript = Get-Content -LiteralPath (Join-Path $root "server\web_server.py") -Raw
-$appScript = Get-Content -LiteralPath (Join-Path $root "server\static\app.js") -Raw
-$nativeSignerScript = Get-Content -LiteralPath (Join-Path $root "perfectworld_experiment\native_signer.py") -Raw
-$pwaBridgeSource = Get-Content -LiteralPath (Join-Path $root "perfectworld_experiment\native\PwaSwapBridge.cs") -Raw
-$runtimeRequirements = Get-Content -LiteralPath (Join-Path $root "server\requirements-runtime.txt") -Raw
+$specScript = Read-Utf8Text (Join-Path $windowsRoot "cs-scout.spec")
+$launcherScript = Read-Utf8Text (Join-Path $windowsRoot "launcher.py")
+$trayScript = Read-Utf8Text (Join-Path $windowsRoot "tray.py")
+$buildScript = Read-Utf8Text (Join-Path $windowsRoot "Build-Windows-Release.ps1")
+$configScript = Read-Utf8Text (Join-Path $root "server\config.py")
+$webServerScript = Read-Utf8Text (Join-Path $root "server\web_server.py")
+$appScript = Read-Utf8Text (Join-Path $root "server\static\app.js")
+$nativeSignerScript = Read-Utf8Text (Join-Path $root "perfectworld_experiment\native_signer.py")
+$pwaBridgeSource = Read-Utf8Text (Join-Path $root "perfectworld_experiment\native\PwaSwapBridge.cs")
+$runtimeRequirements = Read-Utf8Text (Join-Path $root "server\requirements-runtime.txt")
+$buildRequirements = Read-Utf8Text (Join-Path $windowsRoot "requirements-build.txt")
 
-foreach ($fileName in $runtimePython) {
-    Assert-True ($installScript -match [regex]::Escape($fileName)) "Installer does not validate runtime Python file: $fileName"
-}
-foreach ($relativePath in @(
+Assert-True ($specScript -match 'exclude_binaries\s*=\s*True' -and $specScript -match 'COLLECT\(') `
+    "cs-scout.spec must configure PyInstaller onedir output."
+Assert-True ($specScript -match 'console\s*=\s*False') "cs-scout.spec must build a windowed GUI binary (console=False)."
+Assert-True ($specScript -match 'cs-scout\.ico') "cs-scout.spec must reference cs-scout.ico."
+foreach ($bundled in @(
     "VERSION",
-    "server\requirements-runtime.txt",
-    "server\templates\index.html",
-    "server\static\app.js",
-    "server\static\prep.js",
-    "server\static\replay.js",
-    "server\static\style.css",
-    "server\static\logo.webp"
+    "server/templates",
+    "server/static",
+    "server/data/maps",
+    "radar/icons",
+    "PwaSwapBridge.exe",
+    "PwaSwapBridge.cs",
+    "demoparser2",
+    "cryptography",
+    "websocket"
 )) {
-    Assert-True ($installScript -match [regex]::Escape($relativePath)) "Installer does not validate runtime asset: $relativePath"
+    Assert-True ($specScript -match [regex]::Escape($bundled)) "cs-scout.spec is missing bundled asset/import: $bundled"
+}
+foreach ($fileName in $runtimePython) {
+    $modName = [System.IO.Path]::GetFileNameWithoutExtension($fileName)
+    Assert-True ($specScript -match [regex]::Escape("`"$modName`"")) "cs-scout.spec hiddenimports missing server module: $modName"
 }
 foreach ($relativePath in $perfectWorldRuntime) {
-    Assert-True ($installScript -match [regex]::Escape($relativePath)) `
-        "Installer does not validate Perfect World runtime file: $relativePath"
+    if ($relativePath.EndsWith(".py")) {
+        $mod = $relativePath.Replace("\", ".").Substring(0, $relativePath.Length - 3)
+        if ($mod.EndsWith(".__init__")) {
+            $mod = $mod.Substring(0, $mod.Length - 9)
+        }
+        Assert-True ($specScript -match [regex]::Escape("`"$mod`"")) "cs-scout.spec hiddenimports missing module: $mod"
+    }
 }
-Assert-True ($installScript -match 'perfectworld_experiment\\requirements\.txt') `
-    "Installer must install Perfect World dependencies."
+
+Assert-True ($buildRequirements -match '(?m)^pyinstaller==') "windows\requirements-build.txt must pin pyinstaller."
 Assert-True ($runtimeRequirements -match '(?m)^websocket-client==[^;]+;\s*platform_system\s*==\s*["'']Windows["'']') `
     "Windows runtime must contain one pinned websocket-client dependency."
-Assert-True ($installScript -match 'import[^\r\n]*websocket[^\r\n]*fivee_monitor') `
-    "Installer must import-check websocket and the 5E monitor."
-Assert-True ($installScript -match 'sys\.path\.insert\(0, sys\.argv\[1\]\)') `
-    "Installer must import-check packages from the packaged project root."
-Assert-True ($installScript -match 'sys\.path\.insert\(0, sys\.argv\[2\]\)') `
-    "Installer must import-check the 5E monitor from the packaged server directory."
-Assert-True ($installScript -match 'import[^\r\n]*fivee_prep[^\r\n]*web_server[^\r\n]*perfectworld_experiment\.web_server') `
-    "Installer must import-check fivee_prep, web_server, and perfectworld_experiment.web_server."
-$buildScript = Get-Content -LiteralPath (Join-Path $windowsRoot "Build-Windows-Release.ps1") -Raw
-foreach ($fileName in $runtimePython) {
-    Assert-True ($buildScript -match [regex]::Escape("server\$fileName")) `
-        "Build script allowlist is missing server\$fileName"
+
+Assert-True ($launcherScript -match 'multiprocessing\.freeze_support\(\)') "launcher.py must call multiprocessing.freeze_support()."
+Assert-True ($launcherScript -match 'privilege_requires_block') "launcher.py must validate Windows privilege elevation."
+Assert-True ($launcherScript -match [regex]::Escape('Local\\CS-Scout-')) "launcher.py must acquire Local\\CS-Scout-<UserSID> mutex."
+Assert-True ($launcherScript -match 'runtime-instance\.json') "launcher.py must manage runtime-instance.json."
+Assert-True ($launcherScript -match '/healthz') "launcher.py must probe /healthz on existing instance."
+Assert-True ($launcherScript -match '/readyz') "launcher.py must poll /readyz."
+Assert-True ($launcherScript -match 'CS_SCOUT_LOCAL_MODE') "launcher.py must enable CS_SCOUT_LOCAL_MODE=1."
+Assert-True ($launcherScript -match 'CS_SCOUT_5E_AUTO_LAUNCH') "launcher.py must configure CS_SCOUT_5E_AUTO_LAUNCH=0."
+Assert-True ($launcherScript -match 'CS_SCOUT_HEADLESS_SMOKE') "launcher.py must support CS_SCOUT_HEADLESS_SMOKE."
+Assert-True ($launcherScript -match 'RotatingFileHandler') "launcher.py must configure RotatingFileHandler."
+
+Assert-True ($trayScript -match 'Shell_NotifyIconW') "tray.py must use Shell_NotifyIconW."
+Assert-True ($trayScript -match 'CreatePopupMenu' -and $trayScript -match 'TrackPopupMenu') `
+    "tray.py must build and show a Win32 popup menu."
+Assert-True ($trayScript -match 'WM_USER \+ 20') "tray.py must define WM_USER + 20 callback message."
+foreach ($escapedLabel in @("\u6253\u5f00 CS-Scout", "\u6253\u5f00\u65e5\u5fd7\u76ee\u5f55", "\u9000\u51fa CS-Scout")) {
+    $label = [regex]::Unescape($escapedLabel)
+    Assert-True ($trayScript -match [regex]::Escape($label)) "tray.py menu is missing label: $escapedLabel"
 }
-foreach ($relativePath in $perfectWorldRuntime) {
-    Assert-True ($buildScript -match [regex]::Escape($relativePath)) `
-        "Build script allowlist is missing $relativePath"
+
+Assert-True ($buildScript -match 'PwaSwapBridge\.exe') "Build-Windows-Release.ps1 must pre-compile PwaSwapBridge.exe."
+Assert-True ($buildScript -match 'CS_SCOUT_HEADLESS_SMOKE') "Build-Windows-Release.ps1 must run headless EXE smoke test."
+Assert-True ($buildScript -match '/api/5e/status') "Build-Windows-Release.ps1 smoke test must check /api/5e/status."
+Assert-True ($buildScript -match '/api/local/shutdown') "Build-Windows-Release.ps1 smoke test must check /api/local/shutdown."
+
+Assert-True ($webServerScript -match '/api/pwa/dll/select') "Local server must expose /api/pwa/dll/select."
+Assert-True ($appScript -match '/api/pwa/dll/select') "Desktop UI must call /api/pwa/dll/select."
+Assert-True ($webServerScript -match '/api/5e/exe/select') "Local server must expose /api/5e/exe/select."
+Assert-True ($appScript -match '/api/5e/exe/select') "Desktop UI must call /api/5e/exe/select."
+Assert-True ($nativeSignerScript -match 'Get-AuthenticodeSignature') "Perfect World DLL validation must verify Authenticode."
+Assert-True ($nativeSignerScript -match 'X86_PE_MACHINE') "Perfect World DLL validation must verify x86 PE."
+Assert-True ($pwaBridgeSource -match '--probe') "Perfect World bridge must support --probe."
+Assert-True ($configScript -match 'CS_SCOUT_PORT') "Server config must accept CS_SCOUT_PORT."
+Assert-True ($webServerScript -match 'make_server') "Server must expose make_server."
+
+if (-not [string]::IsNullOrWhiteSpace($StagedDir)) {
+    $staged = [System.IO.Path]::GetFullPath($StagedDir)
+    Assert-True (Test-Path -LiteralPath $staged -PathType Container) "Staged directory not found: $staged"
+    foreach ($rootFile in @("CS-Scout.exe", "README-PLAYER-ZH.md", "LICENSE", "SECURITY.md", "THIRD_PARTY_NOTICES.md")) {
+        Assert-NonEmptyFile (Join-Path $staged $rootFile) $rootFile
+    }
+    $internal = Join-Path $staged "_internal"
+    Assert-True (Test-Path -LiteralPath $internal -PathType Container) "Staged _internal directory is missing."
+    Assert-NonEmptyFile (Join-Path $internal "VERSION") "_internal\VERSION"
+    Assert-NonEmptyFile (Join-Path $internal "perfectworld_experiment\native\bin\PwaSwapBridge.exe") "_internal\perfectworld_experiment\native\bin\PwaSwapBridge.exe"
+    foreach ($map in $maps) {
+        Assert-MapMetadata (Join-Path $internal "server\data\maps\$map\meta.json") "_internal\server\data\maps\$map\meta.json"
+        Assert-PngFile (Join-Path $internal "server\data\maps\$map\radar.png") "_internal\server\data\maps\$map\radar.png"
+    }
 }
-Assert-True ($startScript -match 'CS_SCOUT_5E_CDP_PORT') `
-    "Starter must pass the validated 5E CDP port to the local service."
-Assert-True ($startScript -match 'CS_SCOUT_5E_AUTO_LAUNCH') `
-    "Starter must pass the 5E auto-launch preference to the local service."
-Assert-True ($installScript -match 'Windows-Privilege\.ps1') `
-    "Installer must use the shared Windows privilege classifier."
-Assert-True ($startScript -match 'Windows-Privilege\.ps1') `
-    "Starter must use the shared Windows privilege classifier."
-Assert-True ($privilegeScript -match 'GetTokenInformation') `
-    "Privilege classifier must inspect the Windows token elevation type."
-Assert-True ($privilegeScript -match '\-500\$') `
-    "Privilege classifier must recognize the built-in Administrator SID."
-. (Join-Path $windowsRoot "Windows-Privilege.ps1")
-Assert-True (-not (Test-CSScoutPrivilegeRequiresBlock `
-    -IsAdministrator $false -Sid "S-1-5-21-1-1001" -ElevationType "Limited")) `
-    "A standard or filtered user token must be accepted."
-Assert-True (Test-CSScoutPrivilegeRequiresBlock `
-    -IsAdministrator $true -Sid "S-1-5-21-1-1001" -ElevationType "Full") `
-    "An explicitly elevated regular administrator token must be blocked."
-Assert-True (-not (Test-CSScoutPrivilegeRequiresBlock `
-    -IsAdministrator $true -Sid "S-1-5-21-1-500" -ElevationType "Full")) `
-    "The built-in Administrator account must have a compatibility path."
-Assert-True (-not (Test-CSScoutPrivilegeRequiresBlock `
-    -IsAdministrator $true -Sid "S-1-5-21-1-1001" -ElevationType "Default")) `
-    "An always-elevated session with UAC disabled must have a compatibility path."
-Assert-True ($startScript -match 'CS_SCOUT_PWA_DEMO_DIR') `
-    "Starter must place Perfect World Demo data outside the release directory."
-Assert-True ($startScript -match 'CS_SCOUT_PWA_OUTPUT_DIR') `
-    "Starter must place Perfect World output outside the release directory."
-Assert-True ($webServerScript -match '/api/pwa/dll/select') `
-    "Local server must expose the Perfect World directory picker endpoint."
-Assert-True ($appScript -match '/api/pwa/dll/select') `
-    "Desktop UI must call the Perfect World directory picker endpoint."
-Assert-True ($webServerScript -match '/api/5e/exe/select') `
-    "Local server must expose the 5E executable picker endpoint."
-Assert-True ($appScript -match '/api/5e/exe/select') `
-    "Desktop UI must call the 5E executable picker endpoint."
-$fiveEMonitorScript = Get-Content -LiteralPath (Join-Path $root "server\fivee_monitor.py") -Raw
-Assert-True ($fiveEMonitorScript -match 'fivee-install\.json') `
-    "5E monitor must persist a selected non-default installation path."
-Assert-True ($fiveEMonitorScript -match 'OpenFileDialog') `
-    "5E monitor must provide a graphical executable picker."
-Assert-True ($fiveEMonitorScript -match 'CurrentVersion\\Uninstall') `
-    "5E monitor must inspect Windows installation records."
-Assert-True ($nativeSignerScript -match 'Get-AuthenticodeSignature') `
-    "Perfect World DLL validation must verify the Authenticode signature."
-Assert-True ($nativeSignerScript -match 'X86_PE_MACHINE') `
-    "Perfect World DLL validation must verify the x86 PE architecture."
-Assert-True ($pwaBridgeSource -match '--probe') `
-    "Perfect World bridge must support probing the required swapData export."
-foreach ($fileName in $replayIcons) {
-    Assert-True ($installScript -match [regex]::Escape($fileName)) "Installer does not validate replay icon: $fileName"
-}
-Assert-True ($installScript -match 'function Assert-PngFile') "Installer must validate PNG signatures."
-Assert-True ($installScript -match 'function Assert-MapMetadata') "Installer must validate map transforms."
-Assert-True ($installScript -match 'function Assert-WebpFile') "Installer must validate the logo WebP signature."
-
-# Python and recoverable environment checks.
-foreach ($script in @($installScript, $startScript)) {
-    Assert-True ($script -match "struct\.calcsize\('P'\) \* 8") "Python checks must verify a 64-bit runtime."
-    Assert-True ($script -match "base64\.b64encode\(sys\.executable\.encode\('utf-8'\)\)\.decode\('ascii'\)") "Python probes must emit executable paths as UTF-8 Base64 ASCII."
-    Assert-True ($script -match 'Convert\]::FromBase64String') "PowerShell probes must decode the Base64 executable path."
-    Assert-True ($script -match 'UTF8Encoding\]::new\(\$false, \$true\)') "PowerShell probes must use strict UTF-8 decoding."
-    Assert-True ($script -match '3\.11') "Python checks must allow Python 3.11."
-    Assert-True ($script -match '3\.12') "Python checks must allow Python 3.12."
-    Assert-True (
-        $script -match '(?s)function Get-PythonInfo.*?\$savedErrorActionPreference = \$ErrorActionPreference.*?try\s*\{.*?\$ErrorActionPreference = "SilentlyContinue".*?\$probeExitCode = \$LASTEXITCODE.*?\}\s*catch\s*\{.*?\$probeExitCode = -1.*?\}\s*finally\s*\{.*?\$ErrorActionPreference = \$savedErrorActionPreference.*?\}.*?if \(\$probeExitCode -ne 0'
-    ) "Python probes must isolate native stderr/nonzero failures and restore ErrorActionPreference."
-}
-Assert-True ($installScript -match 'function Remove-SafeVenv') "Installer must have a bounded venv cleanup function."
-Assert-True ($installScript -match 'OrdinalIgnoreCase') "Installer must verify the exact .venv cleanup target."
-Assert-True ($installScript -match 'Remove-SafeVenv \$projectRoot \$venvDir') "Installer must rebuild invalid and partial environments safely."
-Assert-True ($installScript -match 'if \(\$null -eq \$venvInfo\)') "Installer must handle a failed venv probe without calling Trim on null."
-Assert-True ($installScript -match '\$env:PYTHONUTF8\s*=\s*"1"') "Installer must force UTF-8 Python output for non-ASCII extraction paths."
-Assert-True ($installScript -match '\$env:PYTHONIOENCODING\s*=\s*"utf-8"') "Installer must force UTF-8 pip output for non-ASCII extraction paths."
-Assert-True ($installScript -match 'https://www\.python\.org/ftp/python/3\.12\.10/python-3\.12\.10-amd64\.exe') `
-    "Installer must bootstrap Python only from the pinned official URL."
-Assert-True ($installScript -match '67B5635E80EA51072B87941312D00EC8927C4DB9BA18938F7AD2D27B328B95FB') `
-    "Installer must pin the official Python installer SHA-256."
-Assert-True ($installScript -match 'Get-FileHash.*SHA256') `
-    "Installer must verify the managed Python download hash."
-Assert-True ($installScript -match 'Get-AuthenticodeSignature') `
-    "Installer must verify the managed Python Authenticode signature."
-Assert-True ($installScript -match 'Python Software Foundation') `
-    "Installer must require the Python Software Foundation signer."
-Assert-True ($installScript -match 'InstallAllUsers=0') `
-    "Managed Python must install only for the current Windows user."
-Assert-True ($installScript -match 'PrependPath=0') `
-    "Managed Python must not modify the player's PATH."
-Assert-True ($installScript -match 'Include_launcher=0') `
-    "Managed Python must not replace the player's Python launcher."
-Assert-True ($installScript -match 'function Install-ManagedPython') `
-    "Installer must provide automatic Python preparation."
-Assert-True ($installScript -match '\.cs-scout-managed-venv') "Installer must use a dedicated managed-venv marker."
-Assert-True ($installScript -match 'function Test-ManagedVenv') "Installer must validate its managed-venv marker."
-Assert-True ($installScript -match 'if \(-not \(Test-ManagedVenv \$actual\)\)') "Venv cleanup must require the managed marker."
-Assert-True ($installScript -match 'Refusing to remove an unmanaged, linked, or unmarked \.venv') "Venv cleanup must reject unknown directories."
-Assert-True ($installScript -match '(?s)if \(\$isReparsePoint\).*?throw .*?will not be changed') "Installer must refuse a linked .venv without deleting it."
-Assert-True ($installScript -match 'if \(-not \$venvItem\.PSIsContainer\)') "Installer must require .venv to be an ordinary directory."
-Assert-True ($installScript -match 'has no valid CS-Scout managed marker and will not be deleted') "Installer must refuse an unmarked existing .venv."
-$managedCheckIndex = $installScript.IndexOf('if (-not (Test-ManagedVenv $venvDir))')
-$existingProbeIndex = $installScript.IndexOf('$venvInfo = Get-PythonInfo $venvPython @()')
-Assert-True ($managedCheckIndex -ge 0 -and $existingProbeIndex -gt $managedCheckIndex) "Existing venv must have a valid marker before its Python is accepted."
-$createDirIndex = $installScript.IndexOf('[void](New-Item -ItemType Directory -Path $venvDir)')
-$createMarkerIndex = $installScript.IndexOf('$markerPath = Join-Path $venvDir $ManagedVenvMarkerName')
-$createPythonIndex = $installScript.IndexOf('& $python.Command @venvArguments')
-Assert-True ($createDirIndex -ge 0 -and $createMarkerIndex -gt $createDirIndex -and $createPythonIndex -gt $createMarkerIndex) "Installer must create the exact .venv and marker before invoking Python venv."
-Assert-True ($installScript -match '(?s)catch\s*\{.*?if \(Test-ManagedVenv \$venvDir\)\s*\{.*?Remove-SafeVenv \$projectRoot \$venvDir') "Failed creation cleanup must be guarded by the managed marker."
-
-# Single-instance and kernel-assigned local port controls.
-Assert-True ($startScript -match 'System\.Threading\.Mutex') "Starter must use a named mutex."
-Assert-True ($startScript -match 'Local\\CS-Scout-') "Mutex must be local to the current Windows session and user SID."
-Assert-True ($startScript -match '\.WaitOne\(0, \$false\)') "Mutex acquisition must be non-blocking."
-Assert-True ($startScript -match '\.ReleaseMutex\(\)') "Starter must release its mutex."
-Assert-True ($startScript -match '\.Dispose\(\)') "Starter must dispose its mutex."
-Assert-True ($startScript -notmatch 'Test-LocalPortOpen') "Starter must not race another process with a probe-then-bind port check."
-Assert-True ($startScript -match '"CS_SCOUT_PORT" = "0"') "Starter must ask Windows to atomically assign a free port."
-Assert-True ($startScript -match '"CS_SCOUT_STARTUP_INFO" = \$startupInfoPath') "Starter must request authenticated startup information."
-Assert-True ($startScript -match '"CS_SCOUT_STARTUP_TOKEN" = \$startupToken') "Starter must pass a one-time startup token."
-Assert-True ($startScript -match 'Read-ValidatedStartupInfo') "Starter must validate the server's selected port."
-Assert-True ($startScript -match '\[string\]\$document\.token.*?-cne \$ExpectedToken') "Starter must compare the startup token case-sensitively."
-Assert-True ($startScript -match '\$reportedProcessId -eq \$ExpectedProcessId -or') "Starter must accept a direct Python child PID."
-Assert-True ($startScript -match '\$reportedParentProcessId -eq \$ExpectedProcessId') "Starter must accept a Python runtime whose launcher is its parent."
-Assert-True ($startScript -match 'foreach \(\$name in @\("token", "pid", "parent_pid", "port"\)\)') "Starter must require all authenticated startup fields."
-Assert-True ($startScript -match 'ProcessId = \$reportedProcessId') "Starter must retain the actual Python runtime PID for cleanup."
-Assert-True ($startScript -match '\$reportedPort -lt 1 -or \$reportedPort -gt 65535') "Starter must reject an invalid reported port."
-Assert-True ($startScript -match '\$baseUri = "http://127\.0\.0\.1:\$\(\$startupInfo\.Port\)"') "Starter must derive one loopback base URI from the reported port."
-Assert-True ($startScript -notmatch 'http://127\.0\.0\.1:5000') "Starter must not retain a fixed local URL."
-Assert-True ($startScript -match 'Remove-Item -LiteralPath \$startupInfoPath') "Starter must remove its one-time startup file."
-
-# Child-only environment injection and restoration before browser launch.
-Assert-True ($startScript -match '"CS_SCOUT_HOST" = "127\.0\.0\.1"') "Starter must force loopback binding."
-Assert-True ($startScript -notmatch 'CS_SCOUT_HOST\s*=\s*"0\.0\.0\.0"') "Starter must never bind to all interfaces."
-Assert-True ($startScript -match '"CS_SCOUT_LOCAL_MODE" = "1"') "Starter must enable loopback-only keyless analysis."
-Assert-True ($startScript -notmatch 'CS_SCOUT_SECRET_KEY') "Starter must not create or inject a local analysis key."
-Assert-True ($startScript -match '\$savedEnvironment') "Starter must save the original process environment."
-Assert-True ($startScript -match 'EnvironmentVariableTarget\]::Process') "Environment changes must be process-local."
-Assert-True ($startScript -match '(?s)try\s*\{.*?Start-Process.*?-FilePath \$venvPython.*?\}\s*finally\s*\{.*?\$savedEnvironment\[\$name\]') "Starter must restore the environment immediately after spawning Python."
-$restoreIndex = $startScript.IndexOf('$savedEnvironment[$name],')
-$browserIndex = $startScript.IndexOf('Start-Process "$baseUri/"')
-Assert-True ($restoreIndex -ge 0 -and $browserIndex -gt $restoreIndex) "Browser must launch only after environment restoration."
-Assert-True ($startScript -match '-Uri "\$baseUri/readyz"') "Readiness must use the reported base URI."
-Assert-True ($startScript -match '-Uri "\$baseUri/api/status"') "Status probe must use the reported base URI."
-
-# The Python entry point must bind port zero atomically and publish the actual port.
-Assert-True ($configScript -match 'CS_SCOUT_PORT') "Server config must accept the starter's port override."
-Assert-True ($webServerScript -match 'make_server') "Local entry point must use a server object that exposes the bound port."
-Assert-True ($webServerScript -match '\.server_port') "Local entry point must report the kernel-assigned port."
-Assert-True ($webServerScript -match 'CS_SCOUT_STARTUP_INFO') "Local entry point must support the startup-information file."
-Assert-True ($webServerScript -match 'CS_SCOUT_STARTUP_TOKEN') "Local entry point must echo the one-time startup token."
-Assert-True ($webServerScript -match 'os\.getppid\(\)') "Local entry point must report the Python launcher's parent PID."
-Assert-True ($webServerScript -match 'os\.replace') "Startup information must be published atomically."
-Assert-True ($webServerScript -match '\.serve_forever\(\)') "Local entry point must serve after publishing its port."
-
-# Real deadline, JSON readiness, status, and process-liveness checks.
-Assert-True ($startScript -match 'UtcNow\.AddSeconds\(30\)') "Starter must use a real 30-second deadline."
-Assert-True ($startScript -match 'UtcNow -lt \$deadline') "Starter must stop polling at its deadline."
-Assert-True ($startScript -match 'Invoke-RestMethod.*') "Starter must decode the readiness JSON."
-Assert-True ($startScript -match '\$readyDocument\.status -eq "ready"') "Starter must require status=ready."
-Assert-True ($startScript -match '\$statusResponse\.StatusCode -eq 200') "Starter must require a status HTTP 200."
-Assert-True (($startScript | Select-String -Pattern '\$serverProcess\.HasExited' -AllMatches).Matches.Count -ge 5) "Starter must repeatedly check child-process liveness."
-
-# Exit must remove only the process tree created by this starter.
-Assert-True ($startScript -match '/PID \$serverProcess\.Id /T /F') "Starter must clean up its own parser process tree."
-Assert-True ($startScript -match '(?s)Stop-Process\s+`\s*-InputObject \$serverRuntimeProcess') "Starter must directly stop the original runtime process object when taskkill is restricted."
 
 Write-Host "Windows player package validation passed." -ForegroundColor Green

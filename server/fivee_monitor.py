@@ -1256,17 +1256,83 @@ def _free_loopback_port() -> int:
         return int(listener.getsockname()[1])
 
 
-def launch_5e_with_cdp(executable: str, port: int) -> None:
-    """Start (never restart) the official client with loopback-only CDP."""
+def _run_elevated_powershell(script: str, working_dir: Path) -> None:
+    """Run a hidden elevated PowerShell helper script via ShellExecuteW."""
+    import ctypes
+
+    encoded_script = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    powershell = str(
+        Path(os.getenv("WINDIR", r"C:\Windows"))
+        / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    )
+    shell_execute = ctypes.windll.shell32.ShellExecuteW
+    shell_execute.restype = ctypes.c_void_p
+    result = shell_execute(
+        None,
+        "runas",
+        powershell,
+        subprocess.list2cmdline([
+            "-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+            "-EncodedCommand", encoded_script,
+        ]),
+        str(working_dir),
+        0,
+    )
+    result_code = int(result or 0)
+    if result_code <= 32:
+        raise OSError(result_code, "Windows did not start 5E with elevation")
+
+
+def launch_5e_with_cdp(
+    executable: str, port: int, *, restart: bool = False
+) -> None:
+    """Start or restart the official client with loopback-only CDP."""
     path = Path(executable).resolve(strict=True)
     if path.name.casefold() != "5eclient.exe":
         raise ValueError("invalid 5E executable")
     if not _official_5e_signature(str(path)):
         raise PermissionError("5E executable does not have the expected official signature")
     arguments = [
-        f"--remote-debugging-port={port}",
+        f"--remote-debugging-port={int(port)}",
         "--remote-debugging-address=127.0.0.1",
     ]
+    launch_data = base64.b64encode(json.dumps({
+        "path": str(path),
+        "cwd": str(path.parent),
+        "arguments": subprocess.list2cmdline(arguments),
+    }).encode("utf-8")).decode("ascii")
+    start_block = (
+        f"$d=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{launch_data}'))|ConvertFrom-Json;"
+        "$p=New-Object Diagnostics.ProcessStartInfo;"
+        "$p.FileName=$d.path;$p.WorkingDirectory=$d.cwd;$p.Arguments=$d.arguments;"
+        "$p.UseShellExecute=$false;$p.CreateNoWindow=$true;"
+        "$p.RedirectStandardOutput=$true;$p.RedirectStandardError=$true;"
+        "$c=[Diagnostics.Process]::Start($p);"
+        "$c.BeginOutputReadLine();$c.BeginErrorReadLine();$c.WaitForExit()"
+    )
+    if restart and sys.platform == "win32":
+        restart_script = (
+            "$ErrorActionPreference='Stop';"
+            "$procs=@(Get-Process -Name 5EClient -ErrorAction SilentlyContinue);"
+            "foreach($proc in $procs){try{$null=$proc.CloseMainWindow()}catch{}};"
+            "$deadline=(Get-Date).AddSeconds(3);"
+            "while((Get-Date) -lt $deadline){"
+            "if(@(Get-Process -Name 5EClient -ErrorAction SilentlyContinue).Count -eq 0){break};"
+            "Start-Sleep -Milliseconds 150"
+            "};"
+            "if(@(Get-Process -Name 5EClient -ErrorAction SilentlyContinue).Count -gt 0){"
+            "Stop-Process -Name 5EClient -Force -ErrorAction SilentlyContinue;"
+            "$deadline=(Get-Date).AddSeconds(5);"
+            "while((Get-Date) -lt $deadline){"
+            "if(@(Get-Process -Name 5EClient -ErrorAction SilentlyContinue).Count -eq 0){break};"
+            "Start-Sleep -Milliseconds 150"
+            "}"
+            "};"
+            + start_block
+        )
+        _run_elevated_powershell(restart_script, path.parent)
+        return
+
     try:
         subprocess.Popen(
             [str(path), *arguments],
@@ -1285,44 +1351,7 @@ def launch_5e_with_cdp(executable: str, port: int) -> None:
     # Launch through a hidden elevated PowerShell helper which drains the child
     # stdout/stderr.  Direct ShellExecute inheritance lets 5E print its bearer
     # token into the CS-Scout console, which is both noisy and unsafe to share.
-    import ctypes
-
-    launch_data = base64.b64encode(json.dumps({
-        "path": str(path),
-        "cwd": str(path.parent),
-        "arguments": subprocess.list2cmdline(arguments),
-    }).encode("utf-8")).decode("ascii")
-    script = (
-        "$ErrorActionPreference='Stop';"
-        f"$d=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{launch_data}'))|ConvertFrom-Json;"
-        "$p=New-Object Diagnostics.ProcessStartInfo;"
-        "$p.FileName=$d.path;$p.WorkingDirectory=$d.cwd;$p.Arguments=$d.arguments;"
-        "$p.UseShellExecute=$false;$p.CreateNoWindow=$true;"
-        "$p.RedirectStandardOutput=$true;$p.RedirectStandardError=$true;"
-        "$c=[Diagnostics.Process]::Start($p);"
-        "$c.BeginOutputReadLine();$c.BeginErrorReadLine();$c.WaitForExit()"
-    )
-    encoded_script = base64.b64encode(script.encode("utf-16le")).decode("ascii")
-    powershell = str(
-        Path(os.getenv("WINDIR", r"C:\Windows"))
-        / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
-    )
-    shell_execute = ctypes.windll.shell32.ShellExecuteW
-    shell_execute.restype = ctypes.c_void_p
-    result = shell_execute(
-        None,
-        "runas",
-        powershell,
-        subprocess.list2cmdline([
-            "-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
-            "-EncodedCommand", encoded_script,
-        ]),
-        str(path.parent),
-        0,
-    )
-    result_code = int(result or 0)
-    if result_code <= 32:
-        raise OSError(result_code, "Windows did not start 5E with elevation")
+    _run_elevated_powershell("$ErrorActionPreference='Stop';" + start_block, path.parent)
 
 
 def _matching_roster_uuid_in_page(ws_url: str, roster: list[str], websocket_module) -> str:
@@ -1407,8 +1436,8 @@ class FiveEAutoScoutService:
         )
         self.cdp_port = cdp_port or _port_from_environment()
         if auto_launch is None:
-            auto_launch = os.getenv("CS_SCOUT_5E_AUTO_LAUNCH", "1").strip().casefold() not in {
-                "0", "false", "no", "off",
+            auto_launch = os.getenv("CS_SCOUT_5E_AUTO_LAUNCH", "0").strip().casefold() in {
+                "1", "true", "yes", "on",
             }
         self.auto_launch = bool(auto_launch)
         if auto_analyze is None:
@@ -1446,6 +1475,8 @@ class FiveEAutoScoutService:
         self._next_match_retry = 0.0
         self._targets_first_seen = 0.0
         self._launched_by_scout = False
+        self._launch_requested = False
+        self._launch_is_restart = False
         self._launch_started_at = 0.0
         self._last_launch_failed = False
         self._launch_failure: dict[str, object] | None = None
@@ -1460,8 +1491,8 @@ class FiveEAutoScoutService:
         self._resolved_own_team: str | None = None
         self._state = {
             "platform": "fivee",
-            "phase": "connecting",
-            "message": "正在连接 5E 自动侦察…",
+            "phase": "standby" if not self.auto_launch else "connecting",
+            "message": "正在检测 5E 客户端…" if not self.auto_launch else "正在连接 5E 自动侦察…",
             "auto_available": False,
             "manual_fallback": False,
             "client_running": False,
@@ -1560,6 +1591,59 @@ class FiveEAutoScoutService:
         self._last_launch_failed = False
         self._launch_failure = None
 
+    def _publish_recorded_launch_failure(
+        self,
+        *,
+        phase: str,
+        manual_fallback: bool,
+        client_running: bool,
+        default_failure: dict[str, object],
+    ) -> None:
+        failure = self._launch_failure or default_failure
+        extra = {
+            key: value for key, value in failure.items()
+            if key not in {
+                "connection_code", "message", "last_error", "needs_executable",
+            }
+        }
+        self._connection_state(
+            phase=phase,
+            message=str(failure["message"]),
+            connection_code=str(failure["connection_code"]),
+            last_error=str(failure["last_error"]),
+            auto_available=False,
+            manual_fallback=manual_fallback,
+            client_running=client_running,
+            cdp_listening=False,
+            launched_by_scout=False,
+            needs_executable=bool(failure.get("needs_executable", False)),
+            **extra,
+        )
+
+    def _record_and_publish_standby_timeout(self, *, client_running: bool) -> None:
+        failure = self._record_launch_failure(
+            connection_code="launch_timeout",
+            message=(
+                "5E 在 30 秒内未能开启监听，请重试"
+                if client_running
+                else "5E 在 30 秒内未能启动，请重试"
+            ),
+            last_error=(
+                "5E did not open CDP within 30 seconds"
+                if client_running
+                else "5E did not start within 30 seconds"
+            ),
+            needs_executable=False,
+        )
+        self._launch_requested = False
+        self._launch_is_restart = False
+        self._publish_recorded_launch_failure(
+            phase="standby",
+            manual_fallback=False,
+            client_running=client_running,
+            default_failure=failure,
+        )
+
     def configure(
         self,
         *,
@@ -1595,7 +1679,7 @@ class FiveEAutoScoutService:
                     self._state["window_start_s"] = self.window_start_s
                     self._state["window_end_s"] = self.window_end_s
                 self._state["updated_at"] = time.time()
-                if retry_launch and self._state.get("phase") in {"manual", "connecting"}:
+                if self.auto_launch and retry_launch and self._state.get("phase") in {"manual", "connecting"}:
                     self._clear_launch_failure()
                     self._next_launch_attempt = 0.0
                     self._waiting_for_client_exit = False
@@ -1629,35 +1713,235 @@ class FiveEAutoScoutService:
         selected = choose_5e_executable()
         executable = selected.get("executable", {})
         if selected.get("selected") and executable.get("ready"):
+            exe_path = str(executable.get("path") or "")
+            running = False if self.auto_launch else (is_5e_running() is True)
             with self._lock:
                 self._launched_by_scout = False
+                self._launch_requested = False
+                self._launch_is_restart = False
                 self._launch_started_at = 0.0
                 self._clear_launch_failure()
                 self._next_launch_attempt = 0.0
                 self._waiting_for_client_exit = False
                 self._exit_relaunches = 0
-                self._state.update({
-                    "phase": "connecting",
-                    "message": "已选择 5E，正在准备自动启动…",
-                    "connection_code": "executable_selected",
-                    "last_error": "",
-                    "needs_executable": False,
-                    "executable_found": True,
-                    "executable_path": str(executable.get("path") or ""),
-                    "manual_fallback": False,
-                    "updated_at": time.time(),
-                })
+                if self.auto_launch:
+                    self._state.update({
+                        "phase": "connecting",
+                        "message": "已选择 5E，正在准备自动启动…",
+                        "connection_code": "executable_selected",
+                        "last_error": "",
+                        "needs_executable": False,
+                        "executable_found": True,
+                        "executable_path": exe_path,
+                        "manual_fallback": False,
+                        "updated_at": time.time(),
+                    })
+                elif running:
+                    self._client_was_running = True
+                    self._state.update({
+                        "phase": "standby",
+                        "message": "5E 未开启监听，请点击重启 5E",
+                        "connection_code": "client_running_without_cdp",
+                        "last_error": "",
+                        "auto_available": False,
+                        "client_running": True,
+                        "cdp_listening": False,
+                        "launched_by_scout": False,
+                        "needs_executable": False,
+                        "executable_found": True,
+                        "executable_path": exe_path,
+                        "manual_fallback": False,
+                        "updated_at": time.time(),
+                    })
+                else:
+                    self._client_was_running = False
+                    self._state.update({
+                        "phase": "standby",
+                        "message": "5E 未启动，请点击打开 5E",
+                        "connection_code": "client_not_running",
+                        "last_error": "",
+                        "auto_available": False,
+                        "client_running": False,
+                        "cdp_listening": False,
+                        "launched_by_scout": False,
+                        "needs_executable": False,
+                        "executable_found": True,
+                        "executable_path": exe_path,
+                        "manual_fallback": False,
+                        "updated_at": time.time(),
+                    })
         elif not selected.get("cancelled"):
+            msg = str(executable.get("message") or "所选 5E 程序不可用")
+            code = str(executable.get("code") or "invalid_executable")
+            with self._lock:
+                self._record_launch_failure(
+                    connection_code=code,
+                    message=msg,
+                    last_error=str(executable.get("message") or "invalid executable"),
+                    needs_executable=True,
+                    extra={"executable_found": False},
+                )
             self._connection_state(
-                phase="manual",
-                message=str(executable.get("message") or "所选 5E 程序不可用"),
-                connection_code=str(executable.get("code") or "invalid_executable"),
+                phase="standby" if not self.auto_launch else "manual",
+                message=msg,
+                connection_code=code,
                 last_error=str(executable.get("message") or "invalid executable"),
                 needs_executable=True,
                 executable_found=False,
-                manual_fallback=True,
+                manual_fallback=bool(self.auto_launch),
             )
         return selected
+
+    def request_client_launch(self, *, restart: bool = False) -> dict[str, object]:
+        """Explicitly launch or restart 5EClient.exe with loopback CDP enabled."""
+        with self._lock:
+            if self._state.get("phase") in self._BUSY_PHASES:
+                return {
+                    "accepted": False,
+                    "code": "busy",
+                    "message": "分析进行中，请稍后再操作 5E",
+                }
+            was_running = bool(self._state.get("client_running"))
+
+        located = locate_5e_executable()
+        if not located.get("found"):
+            message = str(located.get("message") or "未找到 5E 客户端，请选择 5EClient.exe")
+            with self._lock:
+                self._launch_requested = False
+                self._launch_is_restart = False
+                self._record_launch_failure(
+                    connection_code="executable_not_found",
+                    message=message,
+                    last_error="5EClient.exe was not found",
+                    needs_executable=True,
+                    extra={"executable_found": False, "executable_path": ""},
+                )
+            self._connection_state(
+                phase="standby" if not self.auto_launch else "manual",
+                message=message,
+                connection_code="executable_not_found",
+                last_error="5EClient.exe was not found",
+                auto_available=False,
+                manual_fallback=bool(self.auto_launch),
+                cdp_listening=False,
+                launched_by_scout=False,
+                needs_executable=True,
+                executable_found=False,
+                executable_path="",
+            )
+            return {
+                "accepted": False,
+                "code": "executable_not_found",
+                "needs_executable": True,
+                "message": message,
+            }
+
+        executable = str(located["path"])
+        if _loopback_port_in_use(self.cdp_port) and not cdp_listener_is_5e(self.cdp_port):
+            previous_port = self.cdp_port
+            new_port = _free_loopback_port()
+            with self._lock:
+                self.cdp_port = new_port
+                self._state["cdp_port"] = new_port
+            log.info("5E CDP port %s was occupied; selected %s", previous_port, new_port)
+
+        try:
+            launch_5e_with_cdp(executable, self.cdp_port, restart=restart)
+        except Exception as exc:
+            log.exception("Could not %s 5E with loopback CDP", "restart" if restart else "launch")
+            if isinstance(exc, PermissionError):
+                code = "invalid_signature"
+                message = "5E 客户端未通过官方签名验证，请重新选择 5E"
+                last_error = type(exc).__name__
+                needs_executable = True
+                executable_found = False
+            elif isinstance(exc, OSError) and getattr(exc, "errno", None) in {5, 1223}:
+                code = "launch_cancelled"
+                message = "未确认 5E 管理员权限，请重试"
+                last_error = "Windows elevation prompt was declined"
+                needs_executable = False
+                executable_found = True
+            else:
+                code = "relaunch_failed" if restart else "launch_failed"
+                message = "无法重启 5E，请重试" if restart else "无法启动 5E，请重试"
+                last_error = type(exc).__name__
+                needs_executable = False
+                executable_found = True
+
+            with self._lock:
+                self._launch_requested = False
+                self._launch_is_restart = False
+                if restart or was_running:
+                    self._client_was_running = True
+                self._record_launch_failure(
+                    connection_code=code,
+                    message=message,
+                    last_error=last_error,
+                    needs_executable=needs_executable,
+                    extra={
+                        "executable_found": executable_found,
+                        "executable_path": executable,
+                    },
+                )
+            self._connection_state(
+                phase="standby",
+                message=message,
+                connection_code=code,
+                last_error=last_error,
+                auto_available=False,
+                manual_fallback=False,
+                cdp_listening=False,
+                launched_by_scout=False,
+                needs_executable=needs_executable,
+                executable_found=executable_found,
+                executable_path=executable,
+            )
+            response: dict[str, object] = {
+                "accepted": False,
+                "code": code,
+                "message": message,
+            }
+            if needs_executable:
+                response["needs_executable"] = True
+            return response
+
+        now = time.monotonic()
+        action = "restart" if restart else "launch"
+        code = "restarting" if restart else "launching"
+        message = (
+            "正在重启 5E，请确认 Windows 权限提示…"
+            if restart
+            else "正在启动 5E，请确认 Windows 权限提示…"
+        )
+        with self._lock:
+            self._launched_by_scout = True
+            self._launch_requested = True
+            self._launch_is_restart = bool(restart)
+            self._launch_started_at = now
+            self._clear_launch_failure()
+            self._next_launch_attempt = 0.0
+        self._connection_state(
+            phase="connecting",
+            message=message,
+            connection_code=code,
+            last_error="",
+            auto_available=False,
+            manual_fallback=False,
+            cdp_listening=False,
+            launched_by_scout=True,
+            needs_executable=False,
+            executable_found=True,
+            executable_path=executable,
+            cdp_port=self.cdp_port,
+        )
+        self.start()
+        return {
+            "accepted": True,
+            "action": action,
+            "code": code,
+            "cdp_port": self.cdp_port,
+            "message": message,
+        }
 
     def select_own_team(self, team_id: str) -> dict[str, object]:
         trigger_match_id = ""
@@ -1693,15 +1977,44 @@ class FiveEAutoScoutService:
             self._maybe_trigger_auto_analyze(trigger_match_id, trigger_map)
         return result
 
-    def analysis_payload(self, *, map_override: str = "") -> dict[str, object] | None:
+    def analysis_payload(
+        self,
+        *,
+        map_override: str = "",
+        target_usernames: Iterable[str] | None = None,
+    ) -> dict[str, object] | None:
         with self._lock:
             if self._state.get("phase") != "awaiting_confirmation":
                 return None
             targets = deepcopy(self._state.get("targets", []))
             map_name = str(self._state.get("map") or map_override or "").strip()
+            if target_usernames is not None:
+                raw_items = (
+                    [target_usernames]
+                    if isinstance(target_usernames, str)
+                    else list(target_usernames)
+                )
+                wanted = {
+                    str(item or "").strip().casefold()
+                    for item in raw_items
+                    if str(item or "").strip()
+                }
+            else:
+                wanted = set()
+            if wanted:
+                targets = [
+                    player for player in targets
+                    if any(
+                        str(player.get(field) or "").strip().casefold() in wanted
+                        for field in ("username", "domain", "steamid")
+                    )
+                ]
+                if not targets:
+                    return None
+            elif len(targets) != 5:
+                return None
             if (
-                len(targets) != 5
-                or not map_name
+                not map_name
                 or not all(_player_has_exact_identity(player) for player in targets)
             ):
                 return None
@@ -1873,7 +2186,7 @@ class FiveEAutoScoutService:
             if not protected:
                 self._state["phase"] = phase
                 self._state["message"] = message
-                if phase in {"connecting", "waiting", "manual"}:
+                if phase in {"connecting", "waiting", "manual", "standby"}:
                     self._state.update({
                         "current_match_id": None,
                         "roster_count": 0,
@@ -1938,12 +2251,27 @@ class FiveEAutoScoutService:
             self._exit_relaunches = 0
             self._clear_launch_failure()
             self._next_launch_attempt = 0.0
+            self._launch_requested = False
+            self._launch_is_restart = False
             if not self._targets_first_seen:
                 self._targets_first_seen = now
             self._start_target_workers(targets)
             with self._lock:
                 connected = bool(self._connected_target_ids)
-            if not connected:
+            if connected:
+                self._connection_state(
+                    phase="waiting",
+                    message="已连接 5E，等待匹配到对局…",
+                    connection_code="connected",
+                    last_error="",
+                    auto_available=True,
+                    manual_fallback=False,
+                    client_running=True,
+                    cdp_listening=True,
+                    needs_executable=False,
+                    launched_by_scout=self._launched_by_scout,
+                )
+            else:
                 elapsed = now - self._targets_first_seen
                 self._connection_state(
                     phase="manual" if elapsed >= 10 else "connecting",
@@ -1972,6 +2300,8 @@ class FiveEAutoScoutService:
             self._exit_relaunches = 0
             self._clear_launch_failure()
             self._next_launch_attempt = 0.0
+            self._launch_requested = False
+            self._launch_is_restart = False
             self._connection_state(
                 phase="connecting",
                 message="已连接 5E，等待平台页面…",
@@ -1988,14 +2318,20 @@ class FiveEAutoScoutService:
 
         running = is_5e_running()
         now = time.monotonic()
+        launch_in_flight = bool(self._launched_by_scout or self._launch_requested)
         if running is True:
+            was_running = self._client_was_running
             self._client_was_running = True
             elapsed = now - self._launch_started_at if self._launch_started_at else 0.0
-            if self._launched_by_scout and elapsed < CLIENT_LAUNCH_TIMEOUT:
+            if launch_in_flight and elapsed < CLIENT_LAUNCH_TIMEOUT:
                 self._connection_state(
                     phase="connecting",
-                    message="5E 已启动，正在等待自动侦察端口…",
-                    connection_code="waiting_for_cdp",
+                    message=(
+                        "正在重启 5E，请确认 Windows 权限提示…"
+                        if self._launch_is_restart
+                        else "5E 已启动，正在等待自动侦察端口…"
+                    ),
+                    connection_code="restarting" if self._launch_is_restart else "waiting_for_cdp",
                     last_error="",
                     auto_available=False,
                     manual_fallback=False,
@@ -2003,6 +2339,34 @@ class FiveEAutoScoutService:
                     cdp_listening=False,
                     launched_by_scout=True,
                 )
+            elif not self.auto_launch:
+                if launch_in_flight:
+                    self._record_and_publish_standby_timeout(client_running=True)
+                elif self._last_launch_failed and was_running:
+                    self._publish_recorded_launch_failure(
+                        phase="standby",
+                        manual_fallback=False,
+                        client_running=True,
+                        default_failure={
+                            "connection_code": "relaunch_failed",
+                            "message": "无法重启 5E，请重试",
+                            "last_error": "Relaunch failed",
+                            "needs_executable": False,
+                        },
+                    )
+                else:
+                    self._clear_launch_failure()
+                    self._connection_state(
+                        phase="standby",
+                        message="5E 未开启监听，请点击重启 5E",
+                        connection_code="client_running_without_cdp",
+                        last_error="5E is running without a compatible CDP listener",
+                        auto_available=False,
+                        manual_fallback=False,
+                        client_running=True,
+                        cdp_listening=False,
+                        launched_by_scout=False,
+                    )
             else:
                 self._waiting_for_client_exit = True
                 self._connection_state(
@@ -2022,15 +2386,91 @@ class FiveEAutoScoutService:
 
         if running is None:
             self._connection_state(
-                phase="manual",
-                message="无法确认 5E 是否正在运行，请选择程序或切换手动模式",
+                phase="standby" if not self.auto_launch else "manual",
+                message=(
+                    "无法确认 5E 是否正在运行，请选择程序或重试"
+                    if not self.auto_launch
+                    else "无法确认 5E 是否正在运行，请选择程序或切换手动模式"
+                ),
                 connection_code="process_check_failed",
                 last_error="Could not inspect 5E process state",
                 auto_available=False,
-                manual_fallback=True,
+                manual_fallback=bool(self.auto_launch),
                 client_running=False,
                 cdp_listening=False,
             )
+            return
+
+        if not self.auto_launch:
+            self._client_was_running = False
+            self._waiting_for_client_exit = False
+            if launch_in_flight:
+                elapsed = now - self._launch_started_at if self._launch_started_at else 0.0
+                if elapsed < CLIENT_LAUNCH_TIMEOUT:
+                    self._connection_state(
+                        phase="connecting",
+                        message=(
+                            "正在重启 5E，请确认 Windows 权限提示…"
+                            if self._launch_is_restart
+                            else "正在启动 5E，请确认 Windows 权限提示…"
+                        ),
+                        connection_code="restarting" if self._launch_is_restart else "launching",
+                        last_error="",
+                        auto_available=False,
+                        manual_fallback=False,
+                        client_running=False,
+                        cdp_listening=False,
+                        launched_by_scout=True,
+                    )
+                else:
+                    self._record_and_publish_standby_timeout(client_running=False)
+                return
+
+            if self._last_launch_failed:
+                self._publish_recorded_launch_failure(
+                    phase="standby",
+                    manual_fallback=False,
+                    client_running=False,
+                    default_failure={
+                        "connection_code": "launch_failed",
+                        "message": "无法启动 5E，请重试",
+                        "last_error": "Launch failed",
+                        "needs_executable": False,
+                    },
+                )
+                return
+
+            located = locate_5e_executable()
+            if located["found"]:
+                self._connection_state(
+                    phase="standby",
+                    message="5E 未启动，请点击打开 5E",
+                    connection_code="client_not_running",
+                    last_error="",
+                    auto_available=False,
+                    manual_fallback=False,
+                    client_running=False,
+                    cdp_listening=False,
+                    launched_by_scout=False,
+                    needs_executable=False,
+                    executable_found=True,
+                    executable_path=str(located["path"]),
+                )
+            else:
+                self._connection_state(
+                    phase="standby",
+                    message="未找到 5E 客户端，请选择 5EClient.exe",
+                    connection_code="executable_not_found",
+                    last_error="",
+                    auto_available=False,
+                    manual_fallback=False,
+                    client_running=False,
+                    cdp_listening=False,
+                    launched_by_scout=False,
+                    needs_executable=True,
+                    executable_found=False,
+                    executable_path="",
+                )
             return
 
         if self._client_was_running:
@@ -2052,44 +2492,17 @@ class FiveEAutoScoutService:
                     needs_executable=False,
                 )
 
-        if not self.auto_launch:
-            self._connection_state(
-                phase="manual",
-                message="当前设置未启用 5E 自动启动，请切换手动模式",
-                connection_code="auto_launch_disabled",
-                last_error="",
-                auto_available=False,
-                manual_fallback=True,
-                client_running=False,
-                cdp_listening=False,
-            )
-            return
-
         if self._last_launch_failed:
-            failure = self._launch_failure or {
-                "connection_code": "relaunch_failed",
-                "message": "5E 自动重启未成功，可重试启动或切换手动模式",
-                "last_error": "Controlled 5E relaunch did not enable CDP",
-                "needs_executable": False,
-            }
-            extra = {
-                key: value for key, value in failure.items()
-                if key not in {
-                    "connection_code", "message", "last_error", "needs_executable",
-                }
-            }
-            self._connection_state(
+            self._publish_recorded_launch_failure(
                 phase="manual",
-                message=str(failure["message"]),
-                connection_code=str(failure["connection_code"]),
-                last_error=str(failure["last_error"]),
-                auto_available=False,
                 manual_fallback=True,
                 client_running=False,
-                cdp_listening=False,
-                launched_by_scout=False,
-                needs_executable=bool(failure.get("needs_executable", False)),
-                **extra,
+                default_failure={
+                    "connection_code": "relaunch_failed",
+                    "message": "5E 自动重启未成功，可重试启动或切换手动模式",
+                    "last_error": "Controlled 5E relaunch did not enable CDP",
+                    "needs_executable": False,
+                },
             )
             return
 

@@ -1515,3 +1515,121 @@ def test_auto_scout_service_configure_and_request_analysis_time_window(monkeypat
 
     with pytest.raises(ValueError):
         service.configure(max_demos=4, window_start_s=45, window_end_s=15)
+
+
+def test_frozen_paths_resolve_under_meipass(monkeypatch, tmp_path):
+    import importlib
+    import sys
+    from perfectworld_experiment import web_server
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+    try:
+        reloaded = importlib.reload(web_server)
+        assert reloaded.ROOT == tmp_path
+        assert reloaded.SERVER_DIR == tmp_path / "server"
+        assert reloaded.MAPS_DIR == tmp_path / "server" / "data" / "maps"
+        assert reloaded.ICONS_DIR == tmp_path / "radar" / "icons"
+        assert reloaded.CORE_REPLAY_JS == tmp_path / "server" / "static" / "replay.js"
+    finally:
+        monkeypatch.undo()
+        importlib.reload(web_server)
+
+
+def test_auto_scout_service_tracks_per_player_progress_schema(monkeypatch):
+    monkeypatch.setattr(
+        "perfectworld_experiment.native_signer.get_dll_status",
+        lambda **_kwargs: {
+            "ready": True, "code": "ready", "message": "ready",
+            "path": "C:/client/plugin/PvpAlive.dll", "source": "test",
+        },
+    )
+    active = {
+        "match": SimpleNamespace(
+            match_id="match-prog-1",
+            map_name="de_mirage",
+            players=[object(), object()],
+        )
+    }
+    session = SimpleNamespace(account_steamid="76561198000000000")
+    local_active = SimpleNamespace(current_match=active["match"], session=session)
+
+    def fake_wait(*_args, **_kwargs):
+        if active["match"] is None:
+            raise TimeoutError("no match")
+        return local_active
+
+    class FakeFollower:
+        def __init__(self, *_args, **_kwargs):
+            self.state = SimpleNamespace(account_steamid=None)
+
+        def poll(self):
+            return False
+
+        def snapshot(self):
+            return SimpleNamespace(current_match=active["match"], session=session)
+
+        def diagnostics(self):
+            return {"file_exists": True, "watching": "logs", "log_dir": "logs"}
+
+    observed_snapshots = []
+
+    def fake_run_auto_state(_local, _max_demos, **kwargs):
+        cb = kwargs["progress_cb"]
+        cb(0, 2, "EnemyA", 1, "正在查询对局列表…")
+        cb(1, 2, "EnemyB", 3, "下载 Demo 1/2 · 50%…")
+        observed_snapshots.append(service.snapshot())
+        cb(0, 2, "EnemyA", 6, "完成")
+        cb(1, 2, "EnemyB", 6, "失败")
+        observed_snapshots.append(service.snapshot())
+        return {
+            "results": [{"username": "EnemyA", "domain": "pwa_76561198000000001"}],
+            "failed": [{"username": "EnemyB", "reason": "失败"}],
+            "map": "de_mirage",
+        }
+
+    monkeypatch.setattr("perfectworld_experiment.web_server.wait_for_current_match", fake_wait)
+    monkeypatch.setattr("perfectworld_experiment.web_server.LogFollower", FakeFollower)
+    monkeypatch.setattr(
+        "perfectworld_experiment.web_server.prepare_auto_state",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            players=[
+                SimpleNamespace(nickname="EnemyA", steamid="76561198000000001"),
+                SimpleNamespace(nickname="EnemyB", steamid="76561198000000002"),
+            ],
+        ),
+    )
+    monkeypatch.setattr("perfectworld_experiment.web_server.run_auto_state", fake_run_auto_state)
+
+    service = AutoScoutService(max_demos=3, auto_analyze=True)
+    initial = service.snapshot()
+    assert initial["progress"] == []
+    assert initial["total_players"] == 0
+
+    service.start()
+    try:
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            snap = service.snapshot()
+            if snap["phase"] == "ready":
+                break
+            time.sleep(0.05)
+        ready_snap = service.snapshot()
+        assert ready_snap["phase"] == "ready"
+        assert ready_snap["total_players"] == 2
+        assert len(observed_snapshots) == 2
+        mid_progress = observed_snapshots[0]["progress"]
+        assert mid_progress[0]["id"] == "EnemyA"
+        assert mid_progress[0]["step"] == 1
+        assert mid_progress[0]["msg"] == "正在查询对局列表…"
+        assert mid_progress[0]["index"] == 0
+        assert mid_progress[0]["total"] == 2
+        assert isinstance(mid_progress[0]["updated_at"], float)
+
+        end_progress = ready_snap["progress"]
+        assert [(item["id"], item["step"], item["msg"]) for item in end_progress] == [
+            ("EnemyA", 6, "完成"),
+            ("EnemyB", 6, "失败"),
+        ]
+    finally:
+        service.stop()

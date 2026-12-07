@@ -1,82 +1,62 @@
-# CS-Scout 2.1
+# CS-Scout 2.5
 
-> 面向 CS2 赛前准备的 5E / 完美平台 Demo 分析与多回合浏览器回放工具。
+> 面向 CS2 赛前准备与复盘的 5E / 完美平台 / 本地 Demo 分析与多回合浏览器回放工具。
 
-Windows 本地版的 5E 与完美平台都可选择“自动 / 手动”。自动模式会在匹配到对局后
-识别地图和 5 名对手，用户确认名单后再分析；手动模式允许直接选择地图并输入用户名。
-两种方式都会使用当前所选平台的历史 Demo。分析会把每名玩家的移动路径、投掷物和死亡时间输出为 JSON。浏览器使用
-Canvas 将多个回合叠加为同步回放，不在服务器端渲染热力图。
+Windows 本地版现已打包为独立可执行程序（`CS-Scout.exe`），开箱即用、无需配置 Python 环境，并提供系统托盘驻留。支持**「比赛准备」**（5E / 完美平台自动与手动侦察）与**「Demo 复盘」**（本地 `.dem` 零拷贝引用分析）双模式，实时展示逐玩家进度与单人增量重试。分析将移动路径、投掷物轨迹与死亡时间输出为 JSON，由浏览器 Canvas 同步叠加回放，不在服务器端渲染热力图。
 
 ## Windows 玩家下载版
 
-普通玩家不需要部署服务器。请从
-[v2.1.1 正式发布页面](https://github.com/EytleBB/CS-Scout/releases/tag/v2.1.1) 下载
-`CS-Scout-Windows-x64-v2.1.1.zip`，完整解压后依次双击：
+普通玩家不需要安装 Python 或部署服务器。请从
+[GitHub Releases 页面](https://github.com/EytleBB/CS-Scout/releases) 下载最新
+`CS-Scout-Windows-x64-v2.5.0-alpha.4.zip` 与 `SHA256SUMS.txt`：
 
-1. `windows\Install-CS-Scout.cmd`：自动准备独立 Python 环境并安装固定版本依赖；
-2. `windows\Start-CS-Scout.cmd`：启动仅本机可访问的服务并打开浏览器，无需输入密钥。
+1. 校验 ZIP 的 SHA-256 散列与 `SHA256SUMS.txt` 一致；
+2. 右键压缩包选择“全部解压”；
+3. 双击解压目录中的 `CS-Scout.exe` 即可启动。
 
-不要下载 GitHub 自动生成的 `Source code (zip)`，它不包含被 Git 忽略的运行时雷达图。
-详细要求、升级、卸载和排障见
-[`windows/README-PLAYER-ZH.md`](windows/README-PLAYER-ZH.md)。玩家版只监听
-`127.0.0.1`，由 Windows 自动分配空闲端口，并在启动窗口显示实际地址；不需要也不应开放
-公网或防火墙端口。Demo 和分析输出保存在
-`%LOCALAPPDATA%\CS-Scout`，升级程序时会继续保留。
+启动后程序会自动打开默认浏览器，并在右下角系统托盘常驻图标（支持左键/双击打开界面、右键打开日志目录与安全退出）；重复双击 `CS-Scout.exe` 会直接唤醒已运行实例的浏览器页面。不要下载 GitHub 自动生成的 `Source code (zip)`，它不包含打包好的可执行文件与雷达地图。详细说明见
+[`windows/README-PLAYER-ZH.md`](windows/README-PLAYER-ZH.md)。Demo 缓存、输出和日志保存在
+`%LOCALAPPDATA%\CS-Scout`，升级目录时会自动保留。
 
 ## 主要功能
 
-- 左侧栏可直接切换“5E / 完美平台”，两种平台共用同一套回放界面。
-- Windows 本地版可在 5E 和完美平台下分别选择“自动 / 手动”。自动模式识别地图和 5 名对手并等待确认；手动模式开放地图和最多 5 个用户名输入。每人可选 1–10 场 Demo。
-- 完美平台组件会从运行中客户端、上次选择目录和默认目录自动定位；找不到时可直接在网页选择安装目录，并自动验证官方签名、32 位架构与必需导出。
-- 支持 CT/T 全局切换、统一播放/暂停、可拖动时间轴，以及 1x / 2x / 4x 播放速度（默认 2x）。
-- 回放区顶部用“手枪局（全员）”和各玩家用户名按钮切换，CT/T 固定在选择栏右侧；用户名按钮显示该玩家
-  的 Buy 回合，任一时刻只显示一个完整雷达。
-- 回放玩家位置、移动方向、死亡点以及烟雾、闪光、高爆、燃烧弹和诱饵弹。
-- 统计全局 K/D 与 AWP 持有回合占比。
-- 扫描按钮上方可切换“普通 / 快速”：普通模式保留原有稳定流水线；快速模式并行完成玩家发现、
-  Demo 下载和多进程解析。
-- 快速模式即使任务完成顺序不同，也会按输入玩家及原 Demo 顺序生成确定结果；同一比赛只会有
-  一个实际下载任务，其余并发请求复用该结果。
-- 按比赛 ID 跨玩家复用 Demo；生产默认缓存超过 16 GB 时清理到不高于 10 GB，并保留
-  至少 8 GB 文件系统空闲空间。
-- 当前部署数据包含 `de_ancient`、`de_anubis`、`de_dust2`、`de_inferno`、
-  `de_mirage`、`de_nuke`、`de_overpass` 和 `de_train`。
+- **双工作模式与精简界面**：顶部一键切换「比赛准备」（5E / 完美平台）与「Demo 复盘」（本地 `.dem`），自动模式下按需展示配置与状态，减少干扰信息。
+- **5E 按需启停与增量重试**：5E 自动模式默认静默待命，不擅自拉起客户端；提供页面“打开 5E / 重启 5E”按需控制，并在分析面板支持逐玩家状态展示与失败玩家单独重试。
+- **完美平台自动侦察与实时进度**：自动定位官方客户端签名组件与 32 位桥接程序，自动/手动分析均支持逐玩家步骤进度与结果流式呈现。
+- **本地 Demo 零拷贝分析**：支持通过 Windows 原生文件选择器直接引用本机 `.dem` 文件（`reference` 会话模式，不复制大文件），同时兼容浏览器拖拽上传，支持多地图筛选、共同玩家一键勾选与自定义回合时间窗口（`0–115s`）。
+- **多回合同步 Canvas 回放**：支持 CT/T 切换、统一播放/暂停、时间轴拖动、1x / 2x / 4x 变速、手枪局全员与单玩家 Buy 回合切换，展示位置轨迹、投掷物与死亡点，并统计全局 K/D 与 AWP 持有率。
+- **普通 / 快速双流水线与安全边界**：快速模式支持并发下载与多进程解析（带内存限流与同比赛 single-flight 去重）；本地模式严格绑定 `127.0.0.1` 随机空闲端口，无需密钥且不暴露局域网。
+- **内置 8 张现役地图**：`de_ancient`、`de_anubis`、`de_dust2`、`de_inferno`、`de_mirage`、`de_nuke`、`de_overpass` 和 `de_train`。
 
 ## 系统结构
 
 ```text
-浏览器（templates/index.html + static/app.js + static/replay.js）
-    │ 平台切换
+浏览器（templates/index.html + static/app.js + static/prep.js + static/replay.js）
+    │ 比赛准备 / Demo 复盘
     ▼
-Flask（server/web_server.py）
-    ├─ 5E 自动：/api/5e/* → 本机 CDP/Comet 监听 → 用户确认
-    │    └─ 5E 手动：/api/analyze → 用户名查询 → pipeline.run(...)
-    │    └─ 快速：pipeline.run_fast(...)
-    └─ 完美：/api/pwa/*
-         ├─ 自动：本地对局监听 → 识别对手 → 用户确认
-         └─ 手动：用户名解析 → 完美平台历史 Demo 分析
-    ▼
-两种平台各自保存输出，共用 ReplayPlayer 浏览器渲染
+Windows 独立桌面入口（windows/launcher.py + windows/tray.py → CS-Scout.exe）
+    └─ Flask / Werkzeug（server/web_server.py，127.0.0.1 随机空闲端口）
+         ├─ 5E 自动/手动：/api/5e/* + /api/analyze（CDP/Comet 监听、按需启停、增量重试）
+         ├─ 完美平台自动/手动：/api/pwa/*（本地对局监听、官方签名验证、逐玩家进度）
+         └─ 本地 Demo：/api/local-demos/*（原生选择器 reference 零拷贝会话 / 上传分析）
 ```
 
 主要模块：
 
 | 文件 | 作用 |
 |---|---|
+| `windows/launcher.py` / `windows/tray.py` | Windows EXE 启动器、单实例互斥、磁盘/权限检查、日志轮转与 Win32 系统托盘 |
+| `windows/cs-scout.spec` / `windows/Build-Windows-Release.ps1` | PyInstaller `onedir` 打包定义、自动化构建与无头 EXE 冒烟测试 |
+| `server/web_server.py` | Flask API、静态资源路由与本地模式控制 |
+| `server/fivee_monitor.py` | 5E 客户端 CDP 连接、Comet 帧解析、按需启停与敌方识别 |
+| `server/local_demo_pipeline.py` | 本地 Demo 原生文件选择、零拷贝 reference 会话与上传解析 |
 | `server/api_client.py` | 5E Arena/Gate 查询、历史比赛分页和 Demo 下载 |
-| `server/fivee_monitor.py` | 5E 客户端 CDP 连接、Comet 帧解析、对局与敌方识别 |
 | `server/pipeline.py` | 普通/快速流水线、Demo 去重与同比赛 single-flight、磁盘清理 |
-| `server/parse.py` | 回合分类、位置、投掷物和死亡时间解析 |
-| `server/combat.py` | K/D 与 AWP 持有率统计 |
-| `server/player_json.py` | 生成浏览器消费的玩家 JSON |
+| `server/parse.py` / `server/combat.py` / `server/player_json.py` | 回合与时间窗口解析、K/D/AWP 统计与回放 JSON 生成 |
 | `server/maps.py` | 地图元数据加载与游戏坐标转换 |
-| `server/web_server.py` | Flask API 和静态资源路由 |
 | `perfectworld_experiment/` | 完美平台本地对局识别、官方通信、Demo 下载与自动侦察 |
 
-`tools/` 中保留了 1.0 的离线热力图、路径查看、地图校准和区域编辑工具；
-它们不参与 2.0 的 Web 服务流程。
-
-## 本地运行
+## 本地源码运行
 
 建议使用 Python 3.11 或 3.12。以下命令均从仓库根目录执行：
 
@@ -102,26 +82,23 @@ awpy get maps
 python server/setup_maps.py
 ```
 
-分析接口必须显式设置访问密钥；未设置时 `/api/analyze` 返回 503，不会启动高成本的
-下载和解析任务。本地开发服务器默认只监听 `127.0.0.1`：
+源码直接启动服务端时，非本地模式必须显式设置访问密钥；本地开发服务器默认只监听 `127.0.0.1`：
 
 ```bash
 # Linux/macOS
 export CS_SCOUT_SECRET_KEY='replace-with-a-random-secret'
-
-# Linux/macOS（仓库根目录）
 ./.venv/bin/python ./server/web_server.py
 ```
 
-Windows PowerShell 从仓库根目录启动：
+Windows PowerShell 从仓库根目录启动服务端或桌面启动器：
 
 ```powershell
 $env:CS_SCOUT_SECRET_KEY='replace-with-a-random-secret'
 .\.venv\Scripts\python.exe .\server\web_server.py
-```
 
-服务默认监听 `127.0.0.1:5000`。生产部署还应使用反向代理、HTTPS 和适当的网络
-访问控制，不建议直接把 Flask 开发服务器暴露到公网。
+# 或以桌面模式运行启动器
+.\.venv\Scripts\python.exe .\windows\launcher.py
+```
 
 快速模式可通过以下环境变量调节资源占用；未设置时会使用安全的自动默认值：
 
@@ -140,6 +117,17 @@ $env:CS_SCOUT_SECRET_KEY='replace-with-a-random-secret'
 
 完美平台自动分析使用独立的并发边界：历史查询默认 5 线程、Demo 下载默认 6 线程、解析默认最多 2 个进程。解析进程会根据当时可用物理内存自动降为 1，避免与 CS2 争抢内存。可分别通过 `CS_SCOUT_PWA_DISCOVERY_WORKERS`、`CS_SCOUT_PWA_DOWNLOAD_WORKERS` 和 `CS_SCOUT_PWA_PARSE_WORKERS` 调整。
 
+## Windows EXE 本地打包
+
+在已准备 `.venv` 和 8 张地图的 Windows 环境中安装打包依赖并运行构建脚本：
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r windows\requirements-build.txt
+powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\Build-Windows-Release.ps1
+```
+
+构建脚本会预编译 x86 `PwaSwapBridge.exe`、使用 PyInstaller 打包 `CS-Scout.exe`（`onedir`）、执行真实无头 EXE 冒烟测试，并输出 `dist/CS-Scout-Windows-x64-v<VERSION>.zip` 及 SHA-256 校验文件。
+
 ## Ubuntu 24.04 生产部署
 
 仓库提供了一套面向 4 核、4 GB 内存、60 GB 磁盘轻量 VPS 的部署基线，详见
@@ -152,62 +140,13 @@ $env:CS_SCOUT_SECRET_KEY='replace-with-a-random-secret'
   `/etc/cs-scout/cs-scout.env`，代码使用不可变版本目录并支持软链接回滚。
 - 4 GB 主机建议从 4 个下载线程、1 个解析进程开始，测量内存峰值后再调整。
 
-主要部署文件：
-
-| 文件 | 作用 |
-|---|---|
-| `deploy/cs-scout.service` | systemd 服务、单 worker Gunicorn 和运行时加固 |
-| `deploy/nginx-cs-scout.conf` | HTTPS 反向代理、分析密钥 Bearer 透传、安全头和限流 |
-| `deploy/nginx-cs-scout-bootstrap.conf` | 首次申请 TLS 证书的 HTTP-only 配置 |
-| `deploy/verify_release.sh` | 发布前只读校验依赖、目录和 8 张地图 |
-| `.env.example` | 生产环境变量模板，不包含真实密钥 |
-
 生产服务器只需安装 `server/requirements-runtime.txt`。`awpy` 已拆到
-`server/requirements-maps.txt`，仅在生成地图时使用；原来的
-`server/requirements.txt` 仍会安装两者，保持本地安装命令兼容。
-
-## API
-
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| `POST` | `/api/analyze` | 启动分析，正文为 `usernames`、`map`、`max_demos`、`key`，可选 `mode` |
-| `GET` | `/healthz` | 公开存活探针 |
-| `GET` | `/readyz` | 公开就绪探针，检查分析授权方式、地图和运行目录 |
-| `GET` | `/api/status` | 公开查询实时任务状态、逐玩家进度和最近一次结果 |
-| `GET` | `/api/maps` | 返回服务器已准备的地图 |
-| `GET` | `/api/player/<domain>` | 公开返回一名玩家的回放 JSON |
-| `GET` | `/api/results` | 公开返回最近一次分析摘要 |
-| `GET` | `/output/<file>` | 公开返回生成的分析 JSON |
-| `GET` | `/maps/<path>` | 返回雷达资源 |
-| `GET` | `/icons/<path>` | 返回投掷物 SVG 图标 |
-
-示例：
-
-```json
-{
-  "usernames": ["player-a", "player-b"],
-  "map": "de_mirage",
-  "max_demos": 6,
-  "mode": "fast",
-  "key": "replace-with-a-random-secret"
-}
-```
-
-`mode` 只接受 `"normal"` 或 `"fast"`，省略时默认为 `"normal"`，因此旧客户端仍使用
-原有稳定流水线。`analysis_summary.json` 和 `/api/results` 返回的摘要均包含最终采用的 `mode`。
-查看页面、实时进度和已有分析结果不需要密钥。服务器部署的 `POST /api/analyze` 使用
-`Authorization: Bearer <分析密钥>`，同时继续兼容旧客户端 JSON 中的 `key` 字段。Windows
-玩家版启用仅限回环地址的本地模式，不显示密钥框，也不要求密钥。
-
-非手枪回合只有目标玩家自身 `current_equip_value >= 2000` 时才会保留为
-`Buy`；低于该值的回合不会进入回放 JSON。每个半场段的第一个回合始终保留为
-`Pistol`。
+`server/requirements-maps.txt`，仅在生成地图时使用。
 
 ## 测试
 
 ```bash
-cd server
-python -m pytest tests/ -v --basetemp ../.pytest-tmp
+python -m pytest server/tests perfectworld_experiment/tests --basetemp=.pytest-tmp -v
 ```
 
 部分集成测试使用：
@@ -221,11 +160,9 @@ demos_analysis/g161-n-20260123174821830606429_de_mirage.dem
 ## 数据与限制
 
 - 5E 自动模式会优先使用对局中的稳定 domain 与 SteamID；手动回退模式遇到改名或重名时仍可能搜索失败。
-- 5E 自动侦察只在 Windows 本地版启用。若 5E 已经以普通方式运行且没有开放 CDP，CS-Scout 不会强制结束它；退出 5E 后，CS-Scout 会带本机回环调试参数重新启动。官方客户端要求管理员权限时，Windows 会显示一次标准 UAC 确认。
-- 没有目标地图历史 Demo 的玩家会出现在失败列表中，不会阻断其他玩家。
-- 5E 接口或网络故障会与“有效查询但没有比赛”分别报告。
-- `server/demos_opponents/`、`server/output/` 和生成的地图资源均为运行时数据，
-  不应提交到 Git。
+- 5E 自动侦察只在 Windows 本地版启用。CS-Scout 默认静默待命，由用户在页面点击“打开 5E / 重启 5E”按需控制，官方客户端要求管理员权限时 Windows 会显示标准 UAC 确认。
+- 没有目标地图历史 Demo 的玩家会出现在失败列表中，不会阻断其他玩家，并支持单人单独重试。
+- `server/demos_opponents/`、`server/output/` 和生成的地图资源均为运行时数据，不应提交到 Git。
 - 本项目仅用于个人学习和战术研究；使用时请遵守平台服务条款。
 
 ## 许可证

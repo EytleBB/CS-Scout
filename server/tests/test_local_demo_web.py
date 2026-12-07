@@ -891,3 +891,159 @@ def test_local_demo_multi_map_inspect_and_switch_analyze(
     assert runs[1]["map_name"] == "de_dust2"
     assert len(runs[1]["demo_paths"]) == 2
     assert all("dust2" in name for name in runs[1]["demo_paths"])
+
+
+def test_local_demo_pick_requires_local_and_rejects_busy(monkeypatch, local_demo_test_env):
+    client = web_server.app.test_client()
+
+    # Missing CSRF marker -> 403
+    no_marker = client.post("/api/local-demos/pick")
+    assert no_marker.status_code == 403
+    assert no_marker.headers["Cache-Control"] == "no-store"
+
+    # Non-loopback -> 403
+    remote = client.post(
+        "/api/local-demos/pick",
+        headers=LOCAL_HEADERS,
+        environ_base={"REMOTE_ADDR": "203.0.113.10"},
+    )
+    assert remote.status_code == 403
+
+    # Busy analysis -> 409
+    with web_server.state_lock:
+        web_server.state["status"] = "running"
+    busy = client.post("/api/local-demos/pick", headers=LOCAL_HEADERS)
+    assert busy.status_code == 409
+
+
+def test_local_demo_pick_cancel_and_reference_success(monkeypatch, local_demo_test_env, tmp_path):
+    client = web_server.app.test_client()
+
+    monkeypatch.setattr(
+        local_demo_pipeline, "choose_local_demo_files", lambda: None, raising=False
+    )
+    cancelled = client.post("/api/local-demos/pick", headers=LOCAL_HEADERS)
+    assert cancelled.status_code == 200
+    assert cancelled.headers["Cache-Control"] == "no-store"
+    assert cancelled.get_json() == {"cancelled": True}
+
+    ext_dir = tmp_path / "external_demos"
+    ext_dir.mkdir(parents=True)
+    ext_demo = ext_dir / "external_match.dem"
+    ext_demo.write_bytes(b"DEMO_BYTES_12345")
+
+    monkeypatch.setattr(
+        local_demo_pipeline,
+        "choose_local_demo_files",
+        lambda: [ext_demo],
+        raising=False,
+    )
+    session_id = "b" * 32
+    session_dir = local_demo_test_env["local_dir"] / session_id
+    session_dir.mkdir(parents=True, exist_ok=True)
+    public_payload = {
+        "session_id": session_id,
+        "map": "de_mirage",
+        "total_files": 1,
+        "files": [
+            {
+                "name": "external_match.dem",
+                "saved_name": "external_match.dem",
+                "size_bytes": ext_demo.stat().st_size,
+                "rounds": 15,
+            }
+        ],
+        "players": [
+            {
+                "steamid": "76561198000000001",
+                "username": "Alice",
+                "rounds": 15,
+                "appearances": 1,
+            }
+        ],
+        "maps": [
+            {
+                "map": "de_mirage",
+                "files": [
+                    {
+                        "name": "external_match.dem",
+                        "saved_name": "external_match.dem",
+                        "size_bytes": ext_demo.stat().st_size,
+                        "rounds": 15,
+                    }
+                ],
+                "players": [
+                    {
+                        "steamid": "76561198000000001",
+                        "username": "Alice",
+                        "rounds": 15,
+                        "appearances": 1,
+                    }
+                ],
+            }
+        ],
+    }
+    monkeypatch.setattr(
+        local_demo_pipeline,
+        "create_reference_session",
+        lambda paths: (session_id, session_dir, public_payload),
+        raising=False,
+    )
+
+    picked = client.post("/api/local-demos/pick", headers=LOCAL_HEADERS)
+    assert picked.status_code == 200
+    body = picked.get_json()
+    assert body["cancelled"] is False
+    assert body["storage_mode"] == "reference"
+    assert body["session_id"] == session_id
+    assert body["map"] == "de_mirage"
+    assert body["total_files"] == 1
+    assert body["files"] == [
+        {"name": "external_match.dem", "size_bytes": ext_demo.stat().st_size, "rounds": 15}
+    ]
+    assert all("saved_name" not in item for item in body["maps"][0]["files"])
+
+    def bad_pick():
+        raise local_demo_pipeline.LocalDemoError("无效的选择")
+
+    monkeypatch.setattr(local_demo_pipeline, "choose_local_demo_files", bad_pick)
+    err = client.post("/api/local-demos/pick", headers=LOCAL_HEADERS)
+    assert err.status_code == 400
+    assert "无效的选择" in err.get_json()["error"]
+
+
+def test_local_cache_clear_removes_reference_manifest_without_touching_external_demos(
+    local_demo_test_env, tmp_path
+):
+    client = web_server.app.test_client()
+    ext_dir = tmp_path / "user_demos"
+    ext_dir.mkdir(parents=True)
+    ext_demo = ext_dir / "keep_me.dem"
+    ext_demo.write_bytes(b"ORIGINAL_USER_DEMO")
+
+    sid = "c" * 32
+    session_dir = local_demo_test_env["local_dir"] / sid
+    session_dir.mkdir(parents=True)
+    manifest_path = session_dir / "manifest.json"
+    manifest_path.write_text(
+        json.dumps({
+            "session_id": sid,
+            "storage_mode": "reference",
+            "created_at": time.time(),
+            "map": "de_mirage",
+            "total_files": 1,
+            "paths": [str(ext_demo)],
+            "files": [{"name": "keep_me.dem", "size_bytes": ext_demo.stat().st_size}],
+            "players": [],
+            "maps": [],
+        }),
+        encoding="utf-8",
+    )
+
+    resp = client.post("/api/local/cache/clear", headers=LOCAL_HEADERS)
+    assert resp.status_code == 200
+    assert not manifest_path.exists()
+    assert not session_dir.exists()
+    # External user .dem file MUST remain completely untouched!
+    assert ext_demo.is_file()
+    assert ext_demo.read_bytes() == b"ORIGINAL_USER_DEMO"

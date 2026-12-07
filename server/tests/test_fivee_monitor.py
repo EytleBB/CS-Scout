@@ -1031,3 +1031,404 @@ def test_settings_configure_does_not_reset_launch_failure_without_retry():
     assert service.snapshot()["phase"] == "connecting"
     assert service.snapshot()["connection_code"] == "retrying_launch"
 
+
+def test_default_auto_launch_is_false_and_env_opt_in(monkeypatch):
+    monkeypatch.delenv("CS_SCOUT_5E_AUTO_LAUNCH", raising=False)
+    default_svc = fivee_monitor.FiveEAutoScoutService(websocket_module=object())
+    assert default_svc.auto_launch is False
+
+    for false_val in ("0", "false", "no", "off"):
+        monkeypatch.setenv("CS_SCOUT_5E_AUTO_LAUNCH", false_val)
+        assert fivee_monitor.FiveEAutoScoutService(websocket_module=object()).auto_launch is False
+
+    for true_val in ("1", "true", "YES", "on"):
+        monkeypatch.setenv("CS_SCOUT_5E_AUTO_LAUNCH", true_val)
+        assert fivee_monitor.FiveEAutoScoutService(websocket_module=object()).auto_launch is True
+
+
+def test_passive_supervisor_states_without_auto_launch(monkeypatch):
+    launched = []
+    service = fivee_monitor.FiveEAutoScoutService(
+        auto_launch=False, cdp_port=9222, websocket_module=object()
+    )
+    monkeypatch.setattr(
+        fivee_monitor, "launch_5e_with_cdp",
+        lambda executable, port, **_kw: launched.append((executable, port)),
+    )
+
+    # 1. Not running + exe not found -> standby / executable_not_found
+    monkeypatch.setattr(service, "_cdp_targets", lambda: [])
+    monkeypatch.setattr(fivee_monitor, "is_5e_running", lambda: False)
+    monkeypatch.setattr(fivee_monitor, "locate_5e_executable", lambda: {
+        "found": False,
+        "path": "",
+        "source": "",
+        "message": "未找到 5E 客户端，请选择 5EClient.exe",
+    })
+    service._supervisor_iteration()
+    snap = service.snapshot()
+    assert snap["phase"] == "standby"
+    assert snap["connection_code"] == "executable_not_found"
+    assert snap["needs_executable"] is True
+    assert snap["executable_found"] is False
+    assert snap["executable_path"] == ""
+    assert snap["manual_fallback"] is False
+    assert launched == []
+
+    # 2. Not running + exe found -> standby / client_not_running (no auto-launch!)
+    monkeypatch.setattr(fivee_monitor, "locate_5e_executable", lambda: {
+        "found": True,
+        "path": r"D:\Games\5E\5EClient.exe",
+        "source": "saved",
+        "message": "已找到 5E 客户端",
+    })
+    service._supervisor_iteration()
+    snap = service.snapshot()
+    assert snap["phase"] == "standby"
+    assert snap["connection_code"] == "client_not_running"
+    assert snap["needs_executable"] is False
+    assert snap["executable_found"] is True
+    assert snap["executable_path"] == r"D:\Games\5E\5EClient.exe"
+    assert snap["manual_fallback"] is False
+    assert snap["message"] == "5E 未启动，请点击打开 5E"
+    assert launched == []
+
+    # 3. Running without CDP -> standby / client_running_without_cdp
+    monkeypatch.setattr(fivee_monitor, "is_5e_running", lambda: True)
+    service._supervisor_iteration()
+    snap = service.snapshot()
+    assert snap["phase"] == "standby"
+    assert snap["connection_code"] == "client_running_without_cdp"
+    assert snap["auto_available"] is False
+    assert snap["manual_fallback"] is False
+    assert snap["client_running"] is True
+    assert snap["cdp_listening"] is False
+    assert snap["message"] == "5E 未开启监听，请点击重启 5E"
+    assert launched == []
+
+    # 4. CDP targets connected -> waiting / connected
+    monkeypatch.setattr(
+        service, "_cdp_targets",
+        lambda: [{"id": "main", "webSocketDebuggerUrl": "ws://127.0.0.1/main"}],
+    )
+    monkeypatch.setattr(service, "_start_target_workers", lambda _targets: None)
+    with service._lock:
+        service._connected_target_ids.add("main")
+    service._supervisor_iteration()
+    snap = service.snapshot()
+    assert snap["phase"] == "waiting"
+    assert snap["connection_code"] == "connected"
+    assert snap["auto_available"] is True
+    assert snap["manual_fallback"] is False
+    assert snap["client_running"] is True
+    assert snap["cdp_listening"] is True
+
+
+def test_passive_choose_executable_transitions_to_standby_without_launching(monkeypatch):
+    service = fivee_monitor.FiveEAutoScoutService(
+        auto_launch=False, websocket_module=object()
+    )
+    monkeypatch.setattr(fivee_monitor, "choose_5e_executable", lambda: {
+        "selected": True,
+        "cancelled": False,
+        "executable": {
+            "ready": True,
+            "code": "ready",
+            "message": "已记住 5E 客户端位置",
+            "path": r"D:\5E\5EClient.exe",
+        },
+    })
+    monkeypatch.setattr(fivee_monitor, "is_5e_running", lambda: False)
+    service.choose_executable()
+    snap = service.snapshot()
+    assert snap["phase"] == "standby"
+    assert snap["connection_code"] == "client_not_running"
+    assert snap["executable_found"] is True
+    assert snap["needs_executable"] is False
+    assert snap["executable_path"] == r"D:\5E\5EClient.exe"
+
+    monkeypatch.setattr(fivee_monitor, "is_5e_running", lambda: True)
+    service.choose_executable()
+    snap_running = service.snapshot()
+    assert snap_running["phase"] == "standby"
+    assert snap_running["connection_code"] == "client_running_without_cdp"
+    assert snap_running["client_running"] is True
+
+
+def test_connection_state_standby_clears_candidate_match_fields():
+    service = fivee_monitor.FiveEAutoScoutService(
+        auto_launch=False, websocket_module=object()
+    )
+    with service._lock:
+        service._state.update({
+            "phase": "error",
+            "current_match_id": None,
+            "roster_count": 10,
+            "self_player": {"uuid": _uuid(1)},
+            "targets": [{"username": "A"}],
+            "team_options": [{"id": "t1"}],
+        })
+
+    service._connection_state(
+        phase="standby",
+        message="5E 未启动，请点击打开 5E",
+        connection_code="client_not_running",
+    )
+    snap = service.snapshot()
+    assert snap["phase"] == "standby"
+    assert snap["current_match_id"] is None
+    assert snap["roster_count"] == 0
+    assert snap["self_player"] is None
+    assert snap["targets"] == []
+    assert snap["team_options"] == []
+
+
+def test_launch_5e_with_cdp_restart_runs_single_elevated_powershell_script(monkeypatch, tmp_path):
+    exe = tmp_path / "5EClient.exe"
+    exe.write_bytes(b"signed")
+    monkeypatch.setattr(fivee_monitor.sys, "platform", "win32")
+    monkeypatch.setattr(fivee_monitor, "_official_5e_signature", lambda _p: True)
+
+    popen_calls = []
+    monkeypatch.setattr(
+        fivee_monitor.subprocess, "Popen",
+        lambda *args, **kwargs: popen_calls.append((args, kwargs)),
+    )
+
+    shell_calls = []
+
+    class FakeShellExecute:
+        restype = None
+
+        def __call__(self, hwnd, verb, file_path, params, directory, show_cmd):
+            shell_calls.append((hwnd, verb, file_path, params, directory, show_cmd))
+            return 42
+
+    import ctypes
+    fake_shell = SimpleNamespace(ShellExecuteW=FakeShellExecute())
+    fake_windll = SimpleNamespace(shell32=fake_shell)
+    monkeypatch.setattr(ctypes, "windll", fake_windll, raising=False)
+
+    fivee_monitor.launch_5e_with_cdp(str(exe), 19222, restart=True)
+
+    assert popen_calls == []
+    assert len(shell_calls) == 1
+    _hwnd, verb, file_path, params, _directory, show_cmd = shell_calls[0]
+    assert verb == "runas"
+    assert file_path.casefold().endswith("powershell.exe")
+    assert show_cmd == 0
+    assert "-WindowStyle Hidden" in params
+    encoded = params.split("-EncodedCommand ")[1].strip().strip('"')
+    script = base64.b64decode(encoded).decode("utf-16le")
+    assert "Get-Process -Name 5EClient -ErrorAction SilentlyContinue" in script
+    assert ".CloseMainWindow()" in script
+    assert "AddSeconds(3)" in script
+    assert "Stop-Process -Name 5EClient -Force -ErrorAction SilentlyContinue" in script
+    assert "AddSeconds(5)" in script
+    assert "ProcessStartInfo" in script
+    assert "UseShellExecute=$false" in script
+    assert "CreateNoWindow=$true" in script
+    assert "BeginOutputReadLine()" in script
+    assert "BeginErrorReadLine()" in script
+    b64_payload = script.split("FromBase64String('")[1].split("')")[0]
+    launch_payload = json.loads(base64.b64decode(b64_payload).decode("utf-8"))
+    assert launch_payload["path"] == str(exe.resolve())
+    assert launch_payload["arguments"] == (
+        "--remote-debugging-port=19222 --remote-debugging-address=127.0.0.1"
+    )
+
+    # restart=False uses direct Popen when elevation is not required
+    fivee_monitor.launch_5e_with_cdp(str(exe), 19223, restart=False)
+    assert len(popen_calls) == 1
+    assert popen_calls[0][0][0] == [
+        str(exe.resolve()),
+        "--remote-debugging-port=19223",
+        "--remote-debugging-address=127.0.0.1",
+    ]
+
+    # Invalid signature must still reject even with restart=True
+    monkeypatch.setattr(fivee_monitor, "_official_5e_signature", lambda _p: False)
+    with pytest.raises(PermissionError):
+        fivee_monitor.launch_5e_with_cdp(str(exe), 19222, restart=True)
+
+
+def test_request_client_launch_and_restart_flows(monkeypatch):
+    launched = []
+    started = []
+    service = fivee_monitor.FiveEAutoScoutService(
+        auto_launch=False, cdp_port=9222, websocket_module=object()
+    )
+    monkeypatch.setattr(service, "start", lambda: started.append(True))
+
+    # Busy rejection
+    with service._lock:
+        service._state["phase"] = "analyzing"
+    busy = service.request_client_launch(restart=False)
+    assert busy == {
+        "accepted": False,
+        "code": "busy",
+        "message": "分析进行中，请稍后再操作 5E",
+    }
+
+    with service._lock:
+        service._state["phase"] = "standby"
+
+    # Executable not found
+    monkeypatch.setattr(fivee_monitor, "locate_5e_executable", lambda: {
+        "found": False,
+        "path": "",
+        "source": "",
+        "message": "未找到 5E 客户端，请选择 5EClient.exe",
+    })
+    not_found = service.request_client_launch(restart=False)
+    assert not_found == {
+        "accepted": False,
+        "code": "executable_not_found",
+        "needs_executable": True,
+        "message": "未找到 5E 客户端，请选择 5EClient.exe",
+    }
+    assert service.snapshot()["needs_executable"] is True
+
+    # Port occupied by non-5E -> free port selected & restart=True forwarded
+    monkeypatch.setattr(fivee_monitor, "locate_5e_executable", lambda: {
+        "found": True,
+        "path": r"D:\Games\5E\5EClient.exe",
+        "source": "saved",
+        "message": "ready",
+    })
+    monkeypatch.setattr(fivee_monitor, "_loopback_port_in_use", lambda _p: True)
+    monkeypatch.setattr(fivee_monitor, "cdp_listener_is_5e", lambda _p: False)
+    monkeypatch.setattr(fivee_monitor, "_free_loopback_port", lambda: 19444)
+    monkeypatch.setattr(
+        fivee_monitor, "launch_5e_with_cdp",
+        lambda exe, port, *, restart=False: launched.append((exe, port, restart)),
+    )
+
+    ok = service.request_client_launch(restart=True)
+    assert ok == {
+        "accepted": True,
+        "action": "restart",
+        "code": "restarting",
+        "cdp_port": 19444,
+        "message": "正在重启 5E，请确认 Windows 权限提示…",
+    }
+    assert launched == [(r"D:\Games\5E\5EClient.exe", 19444, True)]
+    assert started == [True]
+    snap = service.snapshot()
+    assert snap["phase"] == "connecting"
+    assert snap["connection_code"] == "restarting"
+    assert snap["launched_by_scout"] is True
+
+    # Timeout after 30s transitions to standby/launch_timeout with manual_fallback=False
+    monkeypatch.setattr(service, "_cdp_targets", lambda: [])
+    monkeypatch.setattr(fivee_monitor, "is_5e_running", lambda: False)
+    service._launch_started_at = fivee_monitor.time.monotonic() - (
+        fivee_monitor.CLIENT_LAUNCH_TIMEOUT + 1
+    )
+    service._supervisor_iteration()
+    service._supervisor_iteration()
+    snap_timeout = service.snapshot()
+    assert snap_timeout["phase"] == "standby"
+    assert snap_timeout["connection_code"] == "launch_timeout"
+    assert snap_timeout["manual_fallback"] is False
+    assert snap_timeout["launched_by_scout"] is False
+
+    # configure(..., retry_launch=True) must NOT auto-launch when auto_launch=False
+    service.configure(max_demos=6, mode="fast", retry_launch=True)
+    assert service.snapshot()["phase"] == "standby"
+    assert len(launched) == 1
+
+
+def test_request_client_launch_error_mapping(monkeypatch):
+    service = fivee_monitor.FiveEAutoScoutService(
+        auto_launch=False, cdp_port=9222, websocket_module=object()
+    )
+    monkeypatch.setattr(fivee_monitor, "locate_5e_executable", lambda: {
+        "found": True,
+        "path": r"D:\Games\5E\5EClient.exe",
+        "source": "saved",
+        "message": "ready",
+    })
+    monkeypatch.setattr(fivee_monitor, "_loopback_port_in_use", lambda _p: False)
+    monkeypatch.setattr(service, "_cdp_targets", lambda: [])
+    monkeypatch.setattr(fivee_monitor, "is_5e_running", lambda: False)
+
+    def raise_perm(*_a, **_kw):
+        raise PermissionError("bad sig")
+
+    monkeypatch.setattr(fivee_monitor, "launch_5e_with_cdp", raise_perm)
+    res_sig = service.request_client_launch(restart=False)
+    assert res_sig["accepted"] is False
+    assert res_sig["code"] == "invalid_signature"
+    assert service.snapshot()["phase"] == "standby"
+    assert service.snapshot()["manual_fallback"] is False
+    assert service.snapshot()["needs_executable"] is True
+
+    def raise_cancel(*_a, **_kw):
+        raise OSError(5, "declined")
+
+    monkeypatch.setattr(fivee_monitor, "launch_5e_with_cdp", raise_cancel)
+    res_cancel = service.request_client_launch(restart=False)
+    assert res_cancel["accepted"] is False
+    assert res_cancel["code"] == "launch_cancelled"
+    assert service.snapshot()["phase"] == "standby"
+    assert service.snapshot()["manual_fallback"] is False
+    # Subsequent supervisor tick preserves launch_cancelled in standby
+    service._supervisor_iteration()
+    assert service.snapshot()["connection_code"] == "launch_cancelled"
+
+    def raise_generic(*_a, **_kw):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(fivee_monitor, "launch_5e_with_cdp", raise_generic)
+    res_fail = service.request_client_launch(restart=False)
+    assert res_fail["code"] == "launch_failed"
+    res_relaunch = service.request_client_launch(restart=True)
+    assert res_relaunch["code"] == "relaunch_failed"
+    assert service.snapshot()["phase"] == "standby"
+    assert service.snapshot()["manual_fallback"] is False
+
+
+def test_analysis_payload_supports_target_usernames_subset_for_incremental_retry():
+    service = fivee_monitor.FiveEAutoScoutService(
+        auto_launch=False, websocket_module=object()
+    )
+    targets = [{
+        "uuid": _uuid(index),
+        "username": f"Opponent {index}",
+        "domain": f"opponent-{index}",
+        "steamid": f"7656119800000{index:04d}",
+        "team": "t2",
+    } for index in range(1, 6)]
+    with service._lock:
+        service._state.update({
+            "phase": "awaiting_confirmation",
+            "current_match_id": "match_retry",
+            "map": "de_mirage",
+            "targets": targets,
+        })
+
+    # Full payload requires 5
+    full = service.analysis_payload()
+    assert full is not None
+    assert len(full["usernames"]) == 5
+
+    # Subset matches case-insensitively on username, domain, or steamid
+    subset = service.analysis_payload(
+        target_usernames=["opponent 2", "OPPONENT-4", "76561198000000005"]
+    )
+    assert subset is not None
+    assert subset["usernames"] == ["Opponent 2", "Opponent 4", "Opponent 5"]
+    assert [p["uuid"] for p in subset["player_hints"]] == [
+        _uuid(2), _uuid(4), _uuid(5)
+    ]
+
+    # Single opponent subset works
+    single = service.analysis_payload(target_usernames=["Opponent 1"])
+    assert single is not None
+    assert single["usernames"] == ["Opponent 1"]
+
+    # Non-matching filter returns None
+    assert service.analysis_payload(target_usernames=["NoSuchPlayer"]) is None
+
+

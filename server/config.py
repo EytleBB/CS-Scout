@@ -4,23 +4,34 @@ CSAI Server Configuration
 
 import math
 import os
+import sys
 from pathlib import Path
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+BUNDLE_ROOT = (
+    Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+    if IS_FROZEN
+    else Path(__file__).resolve().parent.parent
+)
+BASE_DIR = (
+    str(BUNDLE_ROOT / "server")
+    if IS_FROZEN
+    else os.path.dirname(os.path.abspath(__file__))
+)
 DATA_DIR = os.path.join(BASE_DIR, "data")
 GITHUB_REPO = "EytleBB/CS-Scout"
 
 
 def _load_app_version():
-    """Read the canonical semantic version from the repository root VERSION file."""
-    version_path = Path(BASE_DIR).resolve().parent / "VERSION"
+    """Read the canonical semantic version from the repository or bundle VERSION file."""
+    version_path = BUNDLE_ROOT / "VERSION"
     try:
         text = version_path.read_text(encoding="utf-8").strip()
         if text:
             return text
     except OSError:
         pass
-    return "2.5.0-alpha.3"
+    return "2.5.0-alpha.4"
 
 
 APP_VERSION = _load_app_version()

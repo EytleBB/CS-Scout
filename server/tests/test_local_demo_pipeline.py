@@ -591,3 +591,193 @@ def test_real_demo_inspect_and_multi_parse_smoke(tmp_path: Path):
     assert player_doc["round_count"] > 0
     assert player_doc["window_start_s"] == 0.0
     assert player_doc["window_end_s"] == 20.0
+
+
+# ── Zero-copy reference sessions & native file picker ────────────────────────
+
+
+def test_choose_local_demo_files_windows_sta_and_non_win32(monkeypatch, tmp_path):
+    monkeypatch.setattr(local_demo_pipeline.sys, "platform", "linux")
+    assert local_demo_pipeline.choose_local_demo_files() is None
+
+    dem1 = tmp_path / "a.dem"
+    dem2 = tmp_path / "b.dem"
+    dem1.write_bytes(b"a")
+    dem2.write_bytes(b"b")
+
+    monkeypatch.setattr(local_demo_pipeline.sys, "platform", "win32")
+    captured = []
+
+    def fake_run(cmd, **_kwargs):
+        captured.append(cmd)
+        return type(
+            "Completed",
+            (),
+            {"returncode": 0, "stdout": json.dumps([str(dem1), str(dem2)])},
+        )()
+
+    monkeypatch.setattr(local_demo_pipeline.subprocess, "run", fake_run)
+    selected = local_demo_pipeline.choose_local_demo_files()
+    assert selected == [dem1.resolve(), dem2.resolve()]
+    assert "-STA" in captured[0]
+    script = captured[0][-1]
+    assert "Title='选择 CS2 Demo 文件'" in script
+    assert "Filter='CS2 Demo (*.dem)|*.dem'" in script
+    assert "Multiselect=$true" in script
+    assert "CheckFileExists=$true" in script
+
+    # Single string output from PowerShell is also normalized to list[Path]
+    monkeypatch.setattr(
+        local_demo_pipeline.subprocess,
+        "run",
+        lambda *_a, **_kw: type(
+            "Completed", (), {"returncode": 0, "stdout": json.dumps(str(dem1))}
+        )(),
+    )
+    assert local_demo_pipeline.choose_local_demo_files() == [dem1.resolve()]
+
+    # Cancelled dialog returns None
+    monkeypatch.setattr(
+        local_demo_pipeline.subprocess,
+        "run",
+        lambda *_a, **_kw: type("Completed", (), {"returncode": 0, "stdout": ""})(),
+    )
+    assert local_demo_pipeline.choose_local_demo_files() is None
+
+
+def test_create_reference_session_zero_copy_and_cleanup_safety(tmp_path: Path, monkeypatch):
+    external_a = tmp_path / "user_demos" / "dir1" / "match.dem"
+    external_b = tmp_path / "user_demos" / "dir2" / "match.dem"
+    external_a.parent.mkdir(parents=True, exist_ok=True)
+    external_b.parent.mkdir(parents=True, exist_ok=True)
+    bytes_a = b"EXTERNAL-DEMO-A-DO-NOT-DELETE"
+    bytes_b = b"EXTERNAL-DEMO-B-DO-NOT-DELETE"
+    external_a.write_bytes(bytes_a)
+    external_b.write_bytes(bytes_b)
+
+    # Mock DemoParser by full path so identical filenames in different folders map accurately
+    class PathAwareFakeDemoParser:
+        def __init__(self, path: str):
+            self.path = Path(path).resolve()
+
+        def parse_header(self):
+            return {"map_name": "de_mirage" if self.path == external_a.resolve() else "de_dust2"}
+
+        def parse_events(self, names, other=None):
+            return list(_make_round_events([100]).items())
+
+        def parse_ticks(self, cols, ticks=None):
+            if self.path == external_a.resolve():
+                return pd.DataFrame([{"tick": 100, "steamid": "76561198000000001", "name": "MirageAce"}])
+            return pd.DataFrame([{"tick": 100, "steamid": "76561198000000002", "name": "DustAce"}])
+
+    monkeypatch.setattr(local_demo_pipeline, "DemoParser", PathAwareFakeDemoParser)
+    monkeypatch.setattr(local_demo_pipeline.maps, "available_maps", lambda: ["de_mirage", "de_dust2"])
+
+    sessions_base = tmp_path / "sessions"
+    sid, sdir, manifest = local_demo_pipeline.create_reference_session(
+        [external_a, external_b],
+        base_dir=sessions_base,
+    )
+
+    # Zero-copy guarantee: session_dir holds ONLY manifest.json (no .dem copies!)
+    assert [p.name for p in sdir.iterdir()] == ["manifest.json"]
+    assert manifest["storage_mode"] == "reference"
+    assert manifest["total_files"] == 2
+    assert {g["map"]: g["paths"] for g in manifest["maps"]} == {
+        "de_dust2": [str(external_b.resolve())],
+        "de_mirage": [str(external_a.resolve())],
+    }
+
+    loaded = local_demo_pipeline.load_manifest(sid, base_dir=sessions_base)
+    assert loaded["storage_mode"] == "reference"
+    assert loaded["paths"] == [str(external_b.resolve())]  # de_dust2 sorts before de_mirage on tie
+
+    # CRITICAL SAFETY: deleting the reference session must NEVER delete original .dem files
+    assert local_demo_pipeline.cleanup_session(sid, base_dir=sessions_base) is True
+    assert not sdir.exists()
+    assert external_a.is_file() and external_a.read_bytes() == bytes_a
+    assert external_b.is_file() and external_b.read_bytes() == bytes_b
+
+    # CRITICAL SAFETY: cleanup_expired_sessions must ALSO leave original .dem files intact
+    sid2, sdir2, manifest2 = local_demo_pipeline.create_reference_session(
+        [external_a],
+        base_dir=sessions_base,
+    )
+    local_demo_pipeline.write_manifest(
+        sdir2,
+        {**manifest2, "created_at": time.time() - 7200},
+    )
+    removed = local_demo_pipeline.cleanup_expired_sessions(
+        base_dir=sessions_base,
+        ttl_seconds=60,
+    )
+    assert removed == 1
+    assert not sdir2.exists()
+    assert external_a.is_file() and external_a.read_bytes() == bytes_a
+
+
+def test_create_reference_session_validation_and_load_manifest_containment(
+    tmp_path: Path, monkeypatch
+):
+    sessions_base = tmp_path / "sessions"
+    empty_dem = tmp_path / "empty.dem"
+    empty_dem.write_bytes(b"")
+    txt_file = tmp_path / "notes.txt"
+    txt_file.write_bytes(b"hello")
+    missing_dem = tmp_path / "missing.dem"
+    dir_as_dem = tmp_path / "folder.dem"
+    dir_as_dem.mkdir()
+
+    for bad in ([empty_dem], [txt_file], [missing_dem], [dir_as_dem]):
+        with pytest.raises(local_demo_pipeline.LocalDemoError):
+            local_demo_pipeline.create_reference_session(bad, base_dir=sessions_base)
+
+    # Size & count limits respected
+    valid_dem = tmp_path / "valid.dem"
+    valid_dem.write_bytes(b"123456")
+    monkeypatch.setattr(local_demo_pipeline.config, "LOCAL_DEMO_MAX_FILE_BYTES", 4, raising=False)
+    with pytest.raises(local_demo_pipeline.LocalDemoError, match="大小"):
+        local_demo_pipeline.create_reference_session([valid_dem], base_dir=sessions_base)
+    monkeypatch.setattr(local_demo_pipeline.config, "LOCAL_DEMO_MAX_FILE_BYTES", 1024, raising=False)
+
+    # Reference load_manifest rejects missing, relative, non-.dem, and directory paths
+    sid, sdir = local_demo_pipeline.create_session(base_dir=sessions_base)
+    for bad_path in (str(missing_dem),):
+        local_demo_pipeline.write_manifest(
+            sdir,
+            {
+                "session_id": sid,
+                "storage_mode": "reference",
+                "created_at": time.time(),
+                "paths": [bad_path],
+            },
+        )
+        with pytest.raises(FileNotFoundError):
+            local_demo_pipeline.load_manifest(sid, base_dir=sessions_base)
+
+    for bad_path in ("relative.dem", str(txt_file), str(dir_as_dem)):
+        local_demo_pipeline.write_manifest(
+            sdir,
+            {
+                "session_id": sid,
+                "storage_mode": "reference",
+                "created_at": time.time(),
+                "paths": [bad_path],
+            },
+        )
+        with pytest.raises(local_demo_pipeline.LocalDemoError):
+            local_demo_pipeline.load_manifest(sid, base_dir=sessions_base)
+
+    # Uploaded / omitted storage_mode still strictly enforces session_dir containment
+    for mode in (None, "uploaded"):
+        payload = {
+            "session_id": sid,
+            "created_at": time.time(),
+            "files": [{"name": "evil.dem", "saved_name": str(valid_dem), "size_bytes": 6}],
+        }
+        if mode is not None:
+            payload["storage_mode"] = mode
+        local_demo_pipeline.write_manifest(sdir, payload)
+        with pytest.raises(local_demo_pipeline.LocalDemoError):
+            local_demo_pipeline.load_manifest(sid, base_dir=sessions_base)

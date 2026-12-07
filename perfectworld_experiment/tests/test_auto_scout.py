@@ -104,3 +104,26 @@ def test_resolve_roster_falls_back_to_extrainfo_when_remote_lookup_fails(monkeyp
         (ACCOUNT, ACCOUNT),
         ("76561198222222222", "ExtraEnemy"),
     ]
+
+
+def test_run_auto_state_forwards_progress_cb(monkeypatch):
+    from perfectworld_experiment import auto_scout
+
+    captured = {}
+
+    def fake_run_roster(*_args, **kwargs):
+        captured.update(kwargs)
+        return {"results": [], "failed": []}
+
+    monkeypatch.setattr(auto_scout, "run_roster", fake_run_roster)
+    state = LocalPerfectWorldState(
+        _match(),
+        SessionCredentials(ACCOUNT, "token-secret", "jt-secret"),
+    )
+    targets = auto_scout.AutoTargets(
+        (PerfectWorldPlayer("76561198222222222", "76561198222222222", "Enemy"),),
+        "opponents_by_team",
+    )
+    cb = lambda *_args: None
+    auto_scout.run_auto_state(state, 3, targets=targets, progress_cb=cb)
+    assert captured["progress_cb"] is cb

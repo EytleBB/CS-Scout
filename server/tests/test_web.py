@@ -429,33 +429,36 @@ def test_index_places_platform_switch_above_shared_map_controls(monkeypatch):
 
     assert '<div class="brand-copy">CS-Scout</div>' in html
     assert "Replay intelligence" not in html
-    assert '<span class="platform-caption">平台</span>' in html
+    assert 'id="mode-match"' in html
+    assert 'id="mode-review"' in html
+    assert 'data-app-mode="match" class="active" aria-pressed="true"' in html
     assert 'id="platform-5e"' in html
     assert 'id="platform-perfectworld"' in html
-    assert 'id="scout-auto"' in html
-    assert 'id="scout-manual"' in html
-    assert 'data-scout-mode="auto" class="active" aria-pressed="true"' in html
-    assert html.index('id="platform-5e"') < html.index('id="scout-auto"')
-    assert html.index('id="scout-auto"') < html.index('id="map"')
+    assert 'id="platform-local-demos"' in html
+    assert html.index('id="mode-match"') < html.index('id="platform-5e"')
+    assert html.index('id="platform-5e"') < html.index('id="map"')
+    assert 'id="fivee-client-bar"' in html
+    assert 'id="fivee-launch-btn"' in html
+    assert 'id="fivee-select-executable"' in html
     assert 'id="pwa-component"' in html
     assert 'id="pwa-select-directory"' in html
     assert 'data-platform="5e" class="active" aria-pressed="true"' in html
-    assert html.index('id="platform-5e"') < html.index('id="map"')
     assert 'id="player-input-label"' in html
     assert 'id="platform-player-list"' in html
     assert 'id="platform-actions"' in html
-    assert 'data-five-e-only' in html
     assert 'id="pwa-hint"' not in html
     assert 'id="player-input-label"' in html and '>对手</label>' in html
     assert '<button id="run" type="button">开始分析</button>' in html
     assert '<strong id="empty-title">等待对局</strong>' in html
+    assert 'id="empty-fivee-action"' in html
+    assert 'id="local-demo-workspace"' in html
+    assert 'id="local-demo-pick-btn"' in html
+    assert 'id="analysis-board"' in html
     assert 'id="settings-drawer"' in html
     assert 'id="cache-clear-btn"' in html
     assert 'id="check-update-btn"' in html
     assert 'id="shutdown-server-btn"' in html
-    fast_start = html.index('<button id="mode-fast"')
-    fast_tag = html[fast_start:html.index(">", fast_start)]
-    assert 'aria-pressed="true"' in fast_tag
+    assert 'id="mode-fast"' not in html
     assert 'class="sidebar-scroll"' in html
     assert 'id="progress-panel"' in html
     assert 'id="progress-track"' in html
@@ -1482,8 +1485,7 @@ def test_pwa_config_accepts_and_validates_auto_analyze(
     assert prep.headers["Cache-Control"] == "no-store"
 
     html = client.get("/").get_data(as_text=True)
-    assert 'id="pwa-auto-analyze"' in html
-    assert 'id="fivee-auto-analyze"' in html
+    assert 'id="auto-analyze"' in html
 
 
 def test_fivee_config_auto_analyze_and_prep_current_platform(
@@ -2206,5 +2208,296 @@ def test_fivee_config_validates_and_forwards_retry_launch(
     )
     assert ok_retry.status_code == 200
     assert calls[-1]["retry_launch"] is True
+
+
+def test_fivee_config_defaults_retry_launch_to_false_when_omitted(
+    monkeypatch, isolated_web_state
+):
+    monkeypatch.setattr(web_server.config, "LOCAL_MODE", True)
+    monkeypatch.setattr(web_server.config, "HOST", "127.0.0.1")
+    calls = []
+
+    class FakeFiveEService:
+        def configure(self, *, max_demos, mode, retry_launch=False, **_extra):
+            calls.append({"max_demos": max_demos, "mode": mode, "retry_launch": retry_launch})
+            return {"max_demos": max_demos, "mode": mode, "busy": False}
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(web_server, "_fivee_service", FakeFiveEService())
+    client = web_server.app.test_client()
+
+    resp = client.post("/api/5e/config", json={"max_demos": 6, "mode": "fast"})
+    assert resp.status_code == 200
+    assert calls == [{"max_demos": 6, "mode": "fast", "retry_launch": False}]
+
+
+def test_fivee_client_launch_endpoint_validation_and_dispatch(
+    monkeypatch, isolated_web_state
+):
+    client = web_server.app.test_client()
+
+    monkeypatch.setattr(web_server.config, "LOCAL_MODE", False)
+    assert client.post(
+        "/api/5e/client/launch",
+        json={"action": "launch"},
+        headers={"X-CS-Scout-Request": "1"},
+    ).status_code == 404
+
+    monkeypatch.setattr(web_server.config, "LOCAL_MODE", True)
+    monkeypatch.setattr(web_server.config, "HOST", "127.0.0.1")
+
+    missing_marker = client.post("/api/5e/client/launch", json={"action": "launch"})
+    assert missing_marker.status_code == 403
+    assert missing_marker.headers["Cache-Control"] == "no-store"
+
+    bad_action = client.post(
+        "/api/5e/client/launch",
+        json={"action": "kill"},
+        headers={"X-CS-Scout-Request": "1"},
+    )
+    assert bad_action.status_code == 400
+
+    bad_json = client.post(
+        "/api/5e/client/launch",
+        json=["launch"],
+        headers={"X-CS-Scout-Request": "1"},
+    )
+    assert bad_json.status_code == 400
+
+    with web_server.state_lock:
+        web_server.state["status"] = "running"
+    busy = client.post(
+        "/api/5e/client/launch",
+        json={"action": "launch"},
+        headers={"X-CS-Scout-Request": "1"},
+    )
+    assert busy.status_code == 409
+
+    with web_server.state_lock:
+        web_server.state["status"] = "idle"
+
+    calls = []
+
+    class FakeFiveEService:
+        def __init__(self, accepted=True):
+            self.accepted = accepted
+            self.started = 0
+
+        def request_client_launch(self, *, restart=False):
+            calls.append(restart)
+            if self.accepted:
+                return {
+                    "accepted": True,
+                    "action": "restart" if restart else "launch",
+                    "code": "restarting" if restart else "launching",
+                }
+            return {"accepted": False, "code": "executable_not_found"}
+
+        def start(self):
+            self.started += 1
+
+    svc = FakeFiveEService(accepted=True)
+    monkeypatch.setattr(web_server, "_fivee_service", svc)
+
+    default_launch = client.post(
+        "/api/5e/client/launch",
+        headers={"X-CS-Scout-Request": "1"},
+    )
+    assert default_launch.status_code == 200
+    assert default_launch.headers["Cache-Control"] == "no-store"
+    assert default_launch.get_json()["action"] == "launch"
+
+    restart = client.post(
+        "/api/5e/client/launch",
+        json={"action": "restart"},
+        headers={"X-CS-Scout-Request": "1"},
+    )
+    assert restart.status_code == 200
+    assert restart.get_json()["action"] == "restart"
+    assert calls == [False, True]
+    assert svc.started == 2
+
+    svc.accepted = False
+    rejected = client.post(
+        "/api/5e/client/launch",
+        json={"action": "launch"},
+        headers={"X-CS-Scout-Request": "1"},
+    )
+    assert rejected.status_code == 409
+    assert rejected.get_json()["code"] == "executable_not_found"
+
+
+def test_fivee_analyze_validates_and_forwards_target_usernames(
+    monkeypatch, isolated_web_state
+):
+    monkeypatch.setattr(web_server.config, "LOCAL_MODE", True)
+    monkeypatch.setattr(web_server.config, "HOST", "127.0.0.1")
+    monkeypatch.setattr(web_server.maps, "available_maps", lambda: ["de_mirage"])
+
+    payload_calls = []
+    launched = []
+
+    class FakeService:
+        def analysis_payload(self, *, map_override="", target_usernames=None):
+            payload_calls.append((map_override, target_usernames))
+            names = list(target_usernames) if target_usernames else [f"Opp{i}" for i in range(5)]
+            hints = [
+                {"username": name, "domain": f"dom-{name.lower()}", "steamid": f"7656119800000000{i}"}
+                for i, name in enumerate(names)
+            ]
+            return {
+                "usernames": names,
+                "player_hints": hints,
+                "map": map_override or "de_mirage",
+                "max_demos": 4,
+                "mode": "fast",
+            }
+
+        def apply_selected_map(self, _m):
+            pass
+
+        def mark_analysis_started(self, _id):
+            pass
+
+        def mark_analysis_start_failed(self):
+            pass
+
+    class FakeThread:
+        def __init__(self, target, args=(), daemon=None):
+            launched.append((target, args))
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(web_server, "_fivee_service", FakeService())
+    monkeypatch.setattr(web_server, "threading", SimpleNamespace(Thread=FakeThread))
+    client = web_server.app.test_client()
+
+    for bad_usernames in ("Opp1", [], ["Opp1"] * 6, [""], [123]):
+        bad = client.post(
+            "/api/5e/analyze",
+            json={"map": "de_mirage", "usernames": bad_usernames},
+        )
+        assert bad.status_code == 400
+
+    ok = client.post(
+        "/api/5e/analyze",
+        json={"map": "de_mirage", "usernames": ["Opp1", " Opp3 ", "Opp1"]},
+    )
+    assert ok.status_code == 200
+    assert ok.get_json() == {"status": "started", "count": 2, "mode": "fast"}
+    assert payload_calls == [("de_mirage", ["Opp1", "Opp3"])]
+    assert launched[0][1][0] == ["Opp1", "Opp3"]
+
+
+def test_manual_pwa_analysis_publishes_per_player_progress_and_results(
+    monkeypatch, isolated_web_state
+):
+    from perfectworld_experiment.pwa_client import PerfectWorldPlayer
+
+    monkeypatch.setattr(web_server.config, "LOCAL_MODE", True)
+    monkeypatch.setattr(web_server.config, "HOST", "127.0.0.1")
+
+    monkeypatch.setattr(
+        "perfectworld_experiment.current_match.read_local_state",
+        lambda: SimpleNamespace(
+            current_match=None,
+            session=SimpleNamespace(
+                account_steamid="76561198000000000",
+                access_token="token-123",
+            ),
+        ),
+    )
+
+    def fake_resolve(usernames, _local_state):
+        return (
+            [
+                PerfectWorldPlayer("1001", "76561198000000001", "Alpha"),
+                PerfectWorldPlayer("1003", "76561198000000003", "Charlie"),
+            ],
+            [{"username": "Missing", "reason": "未找到完美平台玩家"}],
+        )
+
+    monkeypatch.setattr(web_server, "_resolve_pwa_manual_players", fake_resolve)
+
+    seen_progress_snapshots = []
+
+    def fake_run_roster(
+        players,
+        account_steamid,
+        access_token,
+        map_name,
+        max_demos,
+        *,
+        progress_cb=None,
+        result_cb=None,
+        **_kwargs,
+    ):
+        assert len(players) == 2
+        assert progress_cb is not None
+        assert result_cb is not None
+        progress_cb(0, 2, "Alpha", 3, "下载 Demo 1/2…")
+        progress_cb(1, 2, "Charlie", 4, "解析 Demo 1/2…")
+        with web_server.state_lock:
+            seen_progress_snapshots.append(copy.deepcopy(web_server.state["progress"]))
+        r1 = {"username": "Alpha", "domain": "pwa_76561198000000001"}
+        r2 = {"username": "Charlie", "domain": "pwa_76561198000000003"}
+        progress_cb(0, 2, "Alpha", 6, "完成")
+        result_cb(r1)
+        progress_cb(1, 2, "Charlie", 6, "完成")
+        result_cb(r2)
+        return {"results": [r1, r2], "failed": []}
+
+    monkeypatch.setattr(
+        "perfectworld_experiment.pipeline.run_roster",
+        fake_run_roster,
+    )
+
+    cancel_event = threading.Event()
+    with web_server.state_lock:
+        web_server.state.update({
+            "status": "running",
+            "platform": "perfectworld",
+            "progress": [],
+            "results": [],
+            "failed": [],
+            "analysis_id": 88,
+        })
+        web_server._analysis_cancel_event = cancel_event
+        web_server._analysis_cancel_id = 88
+
+    ok = web_server._run_pwa_manual_analysis(
+        ["Alpha", "Missing", "Charlie"],
+        "de_mirage",
+        4,
+        cancel_event,
+        88,
+    )
+    assert ok is True
+    assert len(seen_progress_snapshots) == 1
+    mid = {item["index"]: item for item in seen_progress_snapshots[0]}
+    assert mid[0]["id"] == "Alpha" and mid[0]["step"] == 3 and mid[0]["total"] == 3
+    assert mid[1]["id"] == "Missing" and mid[1]["step"] == 6
+    assert mid[2]["id"] == "Charlie" and mid[2]["step"] == 4 and mid[2]["total"] == 3
+
+    with web_server.state_lock:
+        assert web_server.state["status"] == "done"
+        assert len(web_server.state["results"]) == 2
+        assert web_server.state["failed"] == [
+            {"username": "Missing", "reason": "未找到完美平台玩家"}
+        ]
+
+
+def test_flask_static_folder_and_icons_dir_use_config_bundle_root():
+    from pathlib import Path
+
+    assert Path(web_server.app.static_folder).resolve() == (
+        Path(web_server.config.BASE_DIR) / "static"
+    ).resolve()
+    assert Path(web_server.ICONS_DIR).resolve() == (
+        web_server.config.BUNDLE_ROOT / "radar" / "icons"
+    ).resolve()
 
 

@@ -74,11 +74,15 @@ class _Request(Request):
         self._max_content_length = value
 
 
-app = Flask(__name__, template_folder=os.path.join(config.BASE_DIR, "templates"))
+app = Flask(
+    __name__,
+    template_folder=os.path.join(config.BASE_DIR, "templates"),
+    static_folder=os.path.join(config.BASE_DIR, "static"),
+)
 app.request_class = _Request
 app.config["MAX_CONTENT_LENGTH"] = _DEFAULT_MAX_CONTENT_LENGTH
 
-ICONS_DIR = os.path.abspath(os.path.join(config.BASE_DIR, "..", "radar", "icons"))
+ICONS_DIR = os.path.abspath(str(config.BUNDLE_ROOT / "radar" / "icons"))
 GRENADE_ICON_FILES = frozenset({
     "smoke.svg", "flash.svg", "he.svg", "molotov.svg",
     "smokegrenade.svg", "flashbang.svg", "hegrenade.svg",
@@ -90,7 +94,7 @@ CACHE_CONTROL_PATHS = frozenset({
     "/api/analyze", "/api/cancel", "/api/status", "/api/results",
     "/api/version", "/api/update-check",
     "/api/local/cache", "/api/local/cache/clear", "/api/local/shutdown",
-    "/api/local-demos/inspect", "/api/local-demos/analyze",
+    "/api/local-demos/inspect", "/api/local-demos/pick", "/api/local-demos/analyze",
     "/api/prep/current",
     "/api/pwa/status", "/api/pwa/config", "/api/pwa/analyze",
     "/api/pwa/pregame-map",
@@ -99,6 +103,7 @@ CACHE_CONTROL_PATHS = frozenset({
     "/api/pwa/auth/status", "/api/pwa/auth/qr/start",
     "/api/pwa/auth/cancel", "/api/pwa/auth/clear",
     "/api/5e/status", "/api/5e/config", "/api/5e/exe/select",
+    "/api/5e/client/launch",
     "/api/5e/team", "/api/5e/analyze",
 })
 CACHE_CONTROL_PREFIXES = (
@@ -165,7 +170,7 @@ def _parse_time_window(data):
     )
 
 
-def _accepts_window_kwargs(fn):
+def _accepts_kwarg(fn, name):
     try:
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
@@ -173,7 +178,11 @@ def _accepts_window_kwargs(fn):
     for param in sig.parameters.values():
         if param.kind == inspect.Parameter.VAR_KEYWORD:
             return True
-    return "window_start_s" in sig.parameters and "window_end_s" in sig.parameters
+    return name in sig.parameters
+
+
+def _accepts_window_kwargs(fn):
+    return _accepts_kwarg(fn, "window_start_s") and _accepts_kwarg(fn, "window_end_s")
 
 
 def _begin_active_local_session_locked(session_id, analysis_id):
@@ -1048,6 +1057,10 @@ def api_fivee_config():
         config_kwargs["window_start_s"] = win_start
         config_kwargs["window_end_s"] = win_end
     service = _get_fivee_service(start=False)
+    if "retry_launch" not in config_kwargs and _accepts_kwarg(
+        service.configure, "retry_launch"
+    ):
+        config_kwargs["retry_launch"] = False
     configured = service.configure(**config_kwargs)
     service.start()
     return jsonify(configured), 409 if configured["busy"] else 200
@@ -1111,6 +1124,41 @@ def api_fivee_select_executable():
     return jsonify(selected)
 
 
+@app.route("/api/5e/client/launch", methods=["POST"])
+def api_fivee_client_launch():
+    if not _pwa_request_is_local():
+        abort(404)
+    if request.headers.get("X-CS-Scout-Request") != "1":
+        return jsonify({"error": "Missing local request marker"}), 403
+
+    raw_body = request.get_data(cache=True)
+    if raw_body:
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "Request body must be a JSON object"}), 400
+    else:
+        data = {}
+
+    action = data.get("action", "launch")
+    if not isinstance(action, str) or action not in {"launch", "restart"}:
+        return jsonify({"error": "action must be 'launch' or 'restart'"}), 400
+
+    with state_lock:
+        busy, _owner_platform = _analysis_activity_locked()
+    if busy:
+        return jsonify({
+            "accepted": False,
+            "code": "busy",
+            "error": "分析进行中，请稍后再操作 5E",
+            "message": "分析进行中，请稍后再操作 5E",
+        }), 409
+
+    service = _get_fivee_service(start=False)
+    result = service.request_client_launch(restart=(action == "restart"))
+    service.start()
+    return jsonify(result), 200 if result.get("accepted") else 409
+
+
 @app.route("/api/5e/team", methods=["POST"])
 def api_fivee_team():
     if not _pwa_request_is_local():
@@ -1122,13 +1170,76 @@ def api_fivee_team():
     return jsonify(selected), 200 if selected["accepted"] else 409
 
 
+def _parse_optional_target_usernames(data):
+    """Validate optional ``usernames`` (1..5 non-empty strings) for targeted retry."""
+    if "usernames" not in data:
+        return None
+    raw_usernames = data.get("usernames")
+    if not isinstance(raw_usernames, list):
+        raise ValueError("usernames must be a list")
+    if not raw_usernames:
+        raise ValueError("No usernames provided")
+    if len(raw_usernames) > 5:
+        raise ValueError("Maximum 5 players")
+    usernames = []
+    for value in raw_usernames:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("Each username must be a non-empty string")
+        username = value.strip()
+        if len(username) > MAX_USERNAME_LENGTH:
+            raise ValueError(
+                f"Each username must be at most {MAX_USERNAME_LENGTH} characters"
+            )
+        if username not in usernames:
+            usernames.append(username)
+    return usernames
+
+
 def _start_fivee_analysis_job(
-    service, *, map_override="", priority_players=None, window_override=None
+    service,
+    *,
+    map_override="",
+    priority_players=None,
+    window_override=None,
+    target_usernames=None,
 ):
     """Start the shared 5E pipeline for a confirmed automatic roster."""
-    payload = service.analysis_payload(map_override=map_override.strip())
+    payload_kwargs = {"map_override": map_override.strip()}
+    accepts_target = _accepts_kwarg(service.analysis_payload, "target_usernames")
+    if target_usernames is not None and accepts_target:
+        payload_kwargs["target_usernames"] = target_usernames
+    payload = service.analysis_payload(**payload_kwargs)
     if payload is None:
         return {"error": "Detected 5E roster is not ready"}, 409
+    if target_usernames is not None and not accepts_target:
+        wanted = {item.casefold() for item in target_usernames}
+        orig_usernames = list(payload.get("usernames") or [])
+        orig_hints = list(payload.get("player_hints") or [])
+        kept_indices = []
+        for idx, uname in enumerate(orig_usernames):
+            hint = (
+                orig_hints[idx]
+                if idx < len(orig_hints) and isinstance(orig_hints[idx], dict)
+                else {}
+            )
+            candidates = {
+                str(uname or "").strip().casefold(),
+                str(hint.get("username") or "").strip().casefold(),
+                str(hint.get("domain") or "").strip().casefold(),
+                str(hint.get("steamid") or "").strip().casefold(),
+            }
+            candidates.discard("")
+            if candidates & wanted:
+                kept_indices.append(idx)
+        if not kept_indices:
+            return {"error": "Detected 5E roster is not ready"}, 409
+        payload = {
+            **payload,
+            "usernames": [orig_usernames[i] for i in kept_indices],
+            "player_hints": [
+                orig_hints[i] for i in kept_indices if i < len(orig_hints)
+            ],
+        }
     if payload["map"] not in maps.available_maps():
         return {"error": f"Unknown map: {payload['map']}"}, 400
 
@@ -1234,6 +1345,10 @@ def api_fivee_analyze():
         priority_players = _normalize_priority_players(data.get("priority_players"))
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
+    try:
+        target_usernames = _parse_optional_target_usernames(data)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
     window_override = None
     if "window_start_s" in data or "window_end_s" in data:
         try:
@@ -1247,6 +1362,7 @@ def api_fivee_analyze():
         map_override=map_override,
         priority_players=priority_players,
         window_override=window_override,
+        target_usernames=target_usernames,
     )
     return jsonify(body), status_code
 
@@ -1364,6 +1480,22 @@ def api_pwa_status():
     return jsonify(snapshot)
 
 
+def _initial_player_progress(usernames, msg="准备分析…"):
+    now = time.time()
+    total = len(usernames)
+    return [
+        {
+            "id": username,
+            "step": 1,
+            "msg": msg,
+            "index": idx,
+            "total": total,
+            "updated_at": now,
+        }
+        for idx, username in enumerate(usernames)
+    ]
+
+
 @app.route("/api/pwa/manual/analyze", methods=["POST"])
 def api_pwa_manual_analyze():
     if not _pwa_request_is_local():
@@ -1425,7 +1557,7 @@ def api_pwa_manual_analyze():
             "status": "running",
             "platform": "perfectworld",
             "message": "正在解析手动输入的完美平台玩家…",
-            "progress": [],
+            "progress": _initial_player_progress(usernames, "正在验证玩家身份…"),
             "results": [],
             "failed": [],
             "total_players": len(usernames),
@@ -1877,32 +2009,9 @@ def api_local_demos_inspect():
             "maps": map_groups,
         }
         local_demo_pipeline.write_manifest(session_dir, manifest)
-
-        def _public_file_item(item):
-            public = {
-                "name": item["name"],
-                "size_bytes": item["size_bytes"],
-            }
-            if "rounds" in item:
-                public["rounds"] = item["rounds"]
-            return public
-
-        public_maps = [
-            {
-                "map": group["map"],
-                "files": [_public_file_item(item) for item in (group.get("files") or [])],
-                "players": list(group.get("players") or []),
-            }
-            for group in map_groups
-        ]
-        return jsonify({
-            "session_id": session_id,
-            "map": inspected["map"],
-            "total_files": total_files,
-            "files": [_public_file_item(item) for item in inspected["files"]],
-            "players": inspected["players"],
-            "maps": public_maps,
-        }), 200
+        return jsonify(
+            _public_local_demo_payload(session_id, inspected, map_groups=map_groups)
+        ), 200
     except (_UploadTooLargeError, RequestEntityTooLarge) as exc:
         if session_id:
             try:
@@ -1926,6 +2035,89 @@ def api_local_demos_inspect():
             except Exception:
                 log.warning("Could not clean failed local demo session %s", session_id, exc_info=True)
         return jsonify({"error": "无法读取上传的 Demo 文件"}), 400
+
+
+def _public_demo_file_item(item):
+    public = {
+        "name": item["name"],
+        "size_bytes": item["size_bytes"],
+    }
+    if "rounds" in item:
+        public["rounds"] = item["rounds"]
+    return public
+
+
+def _public_local_demo_payload(session_id, raw_payload, *, map_groups=None):
+    if map_groups is None:
+        raw_maps = raw_payload.get("maps")
+        if isinstance(raw_maps, list) and raw_maps:
+            map_groups = raw_maps
+        else:
+            map_groups = [{
+                "map": raw_payload["map"],
+                "files": raw_payload["files"],
+                "players": raw_payload["players"],
+            }]
+    total_files = int(
+        raw_payload.get("total_files")
+        or sum(len(group.get("files") or []) for group in map_groups)
+    )
+    public_maps = [
+        {
+            "map": group["map"],
+            "files": [
+                _public_demo_file_item(item) for item in (group.get("files") or [])
+            ],
+            "players": list(group.get("players") or []),
+        }
+        for group in map_groups
+    ]
+    return {
+        "session_id": session_id,
+        "map": raw_payload["map"],
+        "total_files": total_files,
+        "files": [_public_demo_file_item(item) for item in raw_payload["files"]],
+        "players": list(raw_payload["players"]),
+        "maps": public_maps,
+    }
+
+
+@app.route("/api/local-demos/pick", methods=["POST"])
+def api_local_demos_pick():
+    auth_error = _require_local_demo_request()
+    if auth_error:
+        return auth_error
+
+    with state_lock:
+        busy, _owner_platform = _analysis_activity_locked()
+    if busy:
+        return jsonify({"error": "Analysis already running"}), 409
+
+    try:
+        selected_paths = local_demo_pipeline.choose_local_demo_files()
+    except (local_demo_pipeline.LocalDemoError, ValueError) as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception:
+        log.exception("Local demo file picker failed")
+        return jsonify({"error": "无法打开本地 Demo 文件选择器"}), 400
+
+    if not selected_paths:
+        return jsonify({"cancelled": True}), 200
+
+    try:
+        session_id, _session_dir, public_payload = (
+            local_demo_pipeline.create_reference_session(selected_paths)
+        )
+    except (local_demo_pipeline.LocalDemoError, ValueError) as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception:
+        log.exception("Local demo reference inspection failed")
+        return jsonify({"error": "无法读取选择的 Demo 文件"}), 400
+
+    response_payload = _public_local_demo_payload(session_id, public_payload)
+    response_payload["cancelled"] = False
+    response_payload["storage_mode"] = "reference"
+    return jsonify(response_payload), 200
 
 
 @app.route("/api/local-demos/analyze", methods=["POST"])
@@ -2326,6 +2518,8 @@ def _execute_pwa_manual_analysis(
     *,
     progress,
     cancel_event,
+    progress_cb=None,
+    result_cb=None,
     window_start_s=None,
     window_end_s=None,
 ):
@@ -2349,8 +2543,37 @@ def _execute_pwa_manual_analysis(
         raise RuntimeError("尚未检测到完美平台登录会话，请先登录完美平台或扫码登录")
     effective_state = LocalPerfectWorldState(local_state.current_match, session)
     players, identity_failures = _resolve_pwa_manual_players(usernames, effective_state)
+
+    failed_by_name = {}
+    for failure in identity_failures:
+        failed_name = str(failure.get("username") or "")
+        failed_by_name.setdefault(failed_name, []).append(
+            str(failure.get("reason") or "玩家解析失败")
+        )
+    resolved_indices = []
+    for orig_idx, uname in enumerate(usernames):
+        reasons = failed_by_name.get(uname)
+        if reasons:
+            reason = reasons.pop(0)
+            if progress_cb is not None:
+                progress_cb(orig_idx, len(usernames), uname, 6, f"失败：{reason}")
+        else:
+            resolved_indices.append(orig_idx)
+
     if not players:
         return {"results": [], "failed": identity_failures, "verify_only": verify_only}
+
+    def forwarded_progress_cb(player_idx, total_players, nickname, step, msg):
+        if progress_cb is None:
+            return
+        if 0 <= player_idx < len(resolved_indices):
+            orig_idx = resolved_indices[player_idx]
+            total = len(usernames)
+        else:
+            orig_idx = player_idx
+            total = total_players
+        progress_cb(orig_idx, total, nickname, step, msg)
+
     run_kwargs = {
         "current_match_id": None,
         "target_scope": "manual_usernames",
@@ -2358,6 +2581,10 @@ def _execute_pwa_manual_analysis(
         "progress": progress,
         "cancel_event": cancel_event,
     }
+    if progress_cb is not None and _accepts_kwarg(run_roster, "progress_cb"):
+        run_kwargs["progress_cb"] = forwarded_progress_cb
+    if result_cb is not None and _accepts_kwarg(run_roster, "result_cb"):
+        run_kwargs["result_cb"] = result_cb
     if _accepts_window_kwargs(run_roster):
         run_kwargs["window_start_s"] = win_start
         run_kwargs["window_end_s"] = win_end
@@ -2375,6 +2602,38 @@ def _execute_pwa_manual_analysis(
     return summary
 
 
+def _record_player_progress(opp_idx, total, username, step, msg):
+    now = time.time()
+    with state_lock:
+        if state.get("status") != "running":
+            return
+        state["message"] = f"[{opp_idx + 1}/{total}] {msg}"
+        progress_list = state.setdefault("progress", [])
+        for entry in progress_list:
+            if entry.get("index") == opp_idx:
+                entry["id"] = username
+                entry["step"] = step
+                entry["msg"] = msg
+                entry["index"] = opp_idx
+                entry["total"] = total
+                entry["updated_at"] = now
+                return
+        progress_list.append({
+            "id": username,
+            "step": step,
+            "msg": msg,
+            "index": opp_idx,
+            "total": total,
+            "updated_at": now,
+        })
+
+
+def _record_player_result(result):
+    with state_lock:
+        if state.get("status") == "running":
+            state.setdefault("results", []).append(result)
+
+
 def _run_pwa_manual_analysis(
     usernames,
     map_name,
@@ -2384,6 +2643,10 @@ def _run_pwa_manual_analysis(
     window_start_s=None,
     window_end_s=None,
 ):
+    with state_lock:
+        if state.get("status") in {"running", "cancelling"} and not state.get("progress"):
+            state["progress"] = _initial_player_progress(usernames, "正在验证玩家身份…")
+
     def progress(message):
         with state_lock:
             if state.get("status") not in {"running", "cancelling"}:
@@ -2396,6 +2659,10 @@ def _run_pwa_manual_analysis(
             "progress": progress,
             "cancel_event": cancel_event,
         }
+        if _accepts_kwarg(_execute_pwa_manual_analysis, "progress_cb"):
+            exec_kwargs["progress_cb"] = _record_player_progress
+        if _accepts_kwarg(_execute_pwa_manual_analysis, "result_cb"):
+            exec_kwargs["result_cb"] = _record_player_result
         if _accepts_window_kwargs(_execute_pwa_manual_analysis):
             exec_kwargs["window_start_s"] = win_start
             exec_kwargs["window_end_s"] = win_end
@@ -2473,43 +2740,13 @@ def _run_analysis(
     cancel_event=None, analysis_id=None, player_priorities=None,
     window_start_s=None, window_end_s=None,
 ):
-    def progress_cb(opp_idx, total, username, step, msg):
-        with state_lock:
-            if state.get("status") != "running":
-                return
-            state["message"] = f"[{opp_idx+1}/{total}] {msg}"
-            for p in state["progress"]:
-                if p["index"] == opp_idx:
-                    p["id"] = username
-                    p["step"] = step
-                    p["msg"] = msg
-                    p["index"] = opp_idx
-                    p["total"] = total
-                    p["updated_at"] = time.time()
-                    return
-            state["progress"].append({
-                "id": username,
-                "step": step,
-                "msg": msg,
-                "index": opp_idx,
-                "total": total,
-                "updated_at": time.time(),
-            })
-
-    def result_cb(result):
-        # Publish each completed player immediately so the polling UI can grow
-        # the merged Pistol view while later players are still processing.
-        with state_lock:
-            if state["status"] == "running":
-                state["results"].append(result)
-
     try:
         win_start, win_end = config.normalize_time_window(window_start_s, window_end_s)
         runner = pipeline.run_fast if mode == "fast" else pipeline.run
         runner_options = {
             "max_demos": max_demos,
-            "progress_cb": progress_cb,
-            "result_cb": result_cb,
+            "progress_cb": _record_player_progress,
+            "result_cb": _record_player_result,
         }
         if player_hints is not None:
             runner_options["player_hints"] = player_hints
