@@ -95,14 +95,33 @@ jobs:
         shell: pwsh
         run: |
           $expectedMaps = @("de_ancient", "de_anubis", "de_dust2", "de_inferno", "de_mirage", "de_nuke", "de_overpass", "de_train")
-          $missing = @($expectedMaps | Where-Object {
-            -not (Test-Path -LiteralPath "server/data/maps/$_/meta.json" -PathType Leaf) -or
-            -not (Test-Path -LiteralPath "server/data/maps/$_/radar.png" -PathType Leaf)
-          })
-          if ($missing.Count -gt 0) {
-            python -m pip install --requirement server/requirements-maps.txt
-            awpy get maps
-            python server/setup_maps.py
+          function Get-MissingMaps {
+            @($expectedMaps | Where-Object {
+              -not (Test-Path -LiteralPath "server/data/maps/$_/meta.json" -PathType Leaf) -or
+              -not (Test-Path -LiteralPath "server/data/maps/$_/radar.png" -PathType Leaf)
+            })
+          }
+          if ((Get-MissingMaps).Count -gt 0) {
+            try {
+              python -m pip install --requirement server/requirements-maps.txt
+              awpy get maps
+              python server/setup_maps.py
+            } catch {
+              Write-Warning "awpy map fetch failed: $($_.Exception.Message)"
+            }
+          }
+          if ((Get-MissingMaps).Count -gt 0) {
+            Write-Host "Falling back to v2.5.0-alpha.3 release map assets..."
+            $tmpZip = Join-Path $env:RUNNER_TEMP "maps-fallback.zip"
+            $tmpDir = Join-Path $env:RUNNER_TEMP "maps-fallback"
+            Invoke-WebRequest -Uri "https://github.com/EytleBB/CS-Scout/releases/download/v2.5.0-alpha.3/CS-Scout-Windows-x64-v2.5.0-alpha.3.zip" -OutFile $tmpZip -UseBasicParsing
+            if (Test-Path -LiteralPath $tmpDir) { Remove-Item -Recurse -Force $tmpDir }
+            Expand-Archive -LiteralPath $tmpZip -DestinationPath $tmpDir -Force
+            $srcMaps = Join-Path $tmpDir "CS-Scout-v2.5.0-alpha.3\server\data\maps"
+            New-Item -ItemType Directory -Force -Path "server/data/maps" | Out-Null
+            Copy-Item -Path (Join-Path $srcMaps "*") -Destination "server/data/maps" -Recurse -Force
+            Remove-Item -Force $tmpZip
+            Remove-Item -Recurse -Force $tmpDir
           }
 
       - name: Verify Windows package configuration

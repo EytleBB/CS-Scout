@@ -447,7 +447,7 @@ def test_index_places_platform_switch_above_shared_map_controls(monkeypatch):
     assert 'id="platform-player-list"' in html
     assert 'id="platform-actions"' in html
     assert 'id="pwa-hint"' not in html
-    assert 'id="player-input-label"' in html and '>对手</label>' in html
+    assert 'id="player-input-label"' in html and '>用户</label>' in html
     assert '<button id="run" type="button">开始分析</button>' in html
     assert '<strong id="empty-title">等待对局</strong>' in html
     assert 'id="empty-fivee-action"' in html

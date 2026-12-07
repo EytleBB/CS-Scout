@@ -2,6 +2,8 @@ import json
 from pathlib import Path
 import struct
 
+import pytest
+
 from perfectworld_experiment import native_signer
 
 
@@ -206,6 +208,10 @@ def test_ensure_bridge_uses_bundled_binary_when_frozen_without_csc(monkeypatch, 
     assert native_signer.ensure_bridge() == bundled_exe
 
 
+@pytest.mark.skipif(
+    native_signer.os.name != "nt",
+    reason="Windows-only frozen bridge compilation",
+)
 def test_ensure_bridge_compiles_to_localappdata_when_frozen_binary_absent(
     monkeypatch, tmp_path
 ):
@@ -223,7 +229,6 @@ def test_ensure_bridge_compiles_to_localappdata_when_frozen_binary_absent(
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "_MEIPASS", str(meipass), raising=False)
     monkeypatch.setattr(native_signer, "CSC", fake_csc)
-    monkeypatch.setattr(native_signer.os, "name", "nt")
     monkeypatch.setenv("LOCALAPPDATA", str(local_app_data))
 
     expected_out = local_app_data / "CS-Scout" / "bin" / "PwaSwapBridge.exe"
