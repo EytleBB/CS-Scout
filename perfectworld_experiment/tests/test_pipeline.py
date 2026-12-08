@@ -584,3 +584,89 @@ def test_run_roster_emits_per_player_progress_cb_steps(monkeypatch, tmp_path):
     empty_events = [(step, msg) for idx, _total, name, step, msg in events if idx == 1]
     assert empty_events[0] == (1, "正在查询对局列表…")
     assert empty_events[-1] == (6, "失败")
+
+
+def test_roster_pipeline_shares_multi_target_parse_for_shared_match(tmp_path, monkeypatch):
+    multi_calls = []
+    combat_multi_calls = []
+
+    def fake_parse_multi(dem_file, steamids, window_start_s=0.0, window_end_s=None):
+        multi_calls.append((dem_file, tuple(steamids)))
+        return (
+            {
+                str(sid): [
+                    {"official_num": 1, "side": "CT", "rtype": "Buy", "path": [], "grenades": []}
+                ]
+                for sid in steamids
+            },
+            object(),
+            {},
+            {str(sid): [] for sid in steamids},
+        )
+
+    def fake_combat_multi(parser, events, steamids, classified_by):
+        combat_multi_calls.append(tuple(steamids))
+        return {
+            str(sid): {"kd": 1.25, "awp_rounds": 1, "total_rounds": 2}
+            for sid in steamids
+        }
+
+    fake_combat = SimpleNamespace(
+        parse_combat_stats_multi=fake_combat_multi,
+        aggregate_combat_stats=lambda stats: {"kd": 1.25, "awp_rate": 50.0},
+    )
+    fake_maps = SimpleNamespace(load_map=lambda map_name: {"name": map_name})
+    fake_parse = SimpleNamespace(parse_demo_multi=fake_parse_multi)
+    fake_player_json = SimpleNamespace(
+        build=lambda username, domain, steamid, map_name, rounds, combat: {
+            "username": username,
+            "domain": domain,
+            "steamid": steamid,
+            "map": map_name,
+            "combat_stats": combat,
+            "round_count": len(rounds),
+            "rounds": rounds,
+        }
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "_load_cs_scout_modules",
+        lambda: (fake_combat, fake_maps, fake_parse, fake_player_json),
+    )
+
+    class SharedClient:
+        def discover(self, *, map_name, limit, target_steamid):
+            return [
+                PerfectWorldDemo("shared-m1", "https://example.test/shared.zip", map_name)
+            ]
+
+        def build_download_headers(self):
+            return {"X-PWA-Signature": "sig"}
+
+    def downloader(match_id, demo_url, destination, **kwargs):
+        path = Path(destination) / f"{match_id}.dem"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"PBDEMS2")
+        return [str(path)]
+
+    summary = pipeline.run_roster(
+        [
+            PerfectWorldPlayer("1", "76561198111111111", "Alpha"),
+            PerfectWorldPlayer("2", "76561198222222222", "Bravo"),
+        ],
+        "76561198000000000",
+        "token-secret",
+        "de_mirage",
+        1,
+        demo_dir=tmp_path / "demos",
+        output_dir=tmp_path / "output",
+        client=SharedClient(),
+        downloader=downloader,
+        require_public_dns=False,
+        parse_workers=1,
+    )
+
+    assert len(multi_calls) == 1
+    assert set(multi_calls[0][1]) == {"76561198111111111", "76561198222222222"}
+    assert len(combat_multi_calls) == 1
+    assert [r["username"] for r in summary["results"]] == ["Alpha", "Bravo"]

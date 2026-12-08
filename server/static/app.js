@@ -122,7 +122,8 @@ let publicMonitoringEnabled = false;
 let accessKey = "";
 
 const PLAYBACK_SPEEDS = [1, 2, 4];
-const clock = { elapsed: 0, playing: true, speed: 2, last: null, raf: null };
+const REPLAY_MIN_FRAME_MS = 1000 / 45;
+const clock = { elapsed: 0, playing: true, speed: 2, last: null, lastDraw: null, raf: null };
 
 function localAnalysisEnabled() {
   return Boolean(document.body && document.body.dataset &&
@@ -2164,17 +2165,25 @@ function updateClockControls() {
 }
 
 function tick(timestamp) {
+  const hidden = typeof document !== "undefined" && Boolean(document.hidden);
+  const active = !hidden ? activeReplayView() : null;
+  if (!active || !clock.playing) {
+    clock.last = null;
+    clock.lastDraw = null;
+    clock.raf = requestAnimationFrame(tick);
+    return;
+  }
+  if (clock.lastDraw !== null && (timestamp - clock.lastDraw) < REPLAY_MIN_FRAME_MS) {
+    clock.raf = requestAnimationFrame(tick);
+    return;
+  }
   if (clock.last === null) clock.last = timestamp;
   const delta = Math.max(0, Math.min((timestamp - clock.last) / 1000, 1));
   clock.last = timestamp;
-  const active = activeReplayView();
-  if (active) {
-    if (clock.playing) {
-      clock.elapsed = (clock.elapsed + playbackElapsedDelta(delta)) % playbackSeconds();
-    }
-    drawAll();
-    updateClockControls();
-  }
+  clock.lastDraw = timestamp;
+  clock.elapsed = (clock.elapsed + playbackElapsedDelta(delta)) % playbackSeconds();
+  drawAll();
+  updateClockControls();
   clock.raf = requestAnimationFrame(tick);
 }
 
@@ -2809,7 +2818,11 @@ function wireControls() {
   setConfiguredWindow(windowStartS, windowEndS, { persist: false, syncInputs: true });
   updatePlatformControls();
   updateGlobalControlsVisibility();
-  document.addEventListener("visibilitychange", () => { clock.last = null; });
+  document.addEventListener("visibilitychange", () => {
+    clock.last = null;
+    clock.lastDraw = null;
+    if (typeof document !== "undefined" && !document.hidden) drawAll();
+  });
   document.addEventListener("keydown", handleGlobalKeydown);
   document.addEventListener("dragover", event => {
     if (activePlatform === "localdemos" && event && typeof event.preventDefault === "function") {
@@ -3943,7 +3956,8 @@ function ensureBuyAllPlayer(data) {
     transform: data.transform,
     rounds: buyAllRounds,
     side: currentSide,
-    rtype: "Buy"
+    rtype: "Buy",
+    onReady: () => drawAll()
   });
   player.setGrenadeFilter(grenadeFilterMode);
   try {
@@ -3968,7 +3982,8 @@ function ensurePistolPlayer(data) {
     transform: data.transform,
     rounds: pistolRounds,
     side: currentSide,
-    rtype: "Pistol"
+    rtype: "Pistol",
+    onReady: () => drawAll()
   });
   if (typeof player.setGrenadeFilter === "function") {
     player.setGrenadeFilter(grenadeFilterMode);
@@ -4132,7 +4147,8 @@ async function addPlayer(result, epoch = pollEpoch) {
       transform: data.transform,
       rounds: data.rounds,
       side: currentSide,
-      rtype: "Buy"
+      rtype: "Buy",
+      onReady: () => drawAll()
     });
     if (typeof buyPlayer.setGrenadeFilter === "function") {
       buyPlayer.setGrenadeFilter(grenadeFilterMode);

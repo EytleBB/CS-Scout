@@ -5,6 +5,7 @@ Arena search + demo download flow (username → domain → demos → steamid).
 Match detail via gate.5eplay.com.
 """
 
+import collections
 import ipaddress
 import logging
 import os
@@ -204,6 +205,28 @@ _GATE_DETAIL_POOL = ThreadPoolExecutor(
     max_workers=GATE_DETAIL_WORKERS,
     thread_name_prefix="cs-scout-gate-detail",
 )
+_GATE_DEMO_URL_CACHE = collections.OrderedDict()
+_GATE_DEMO_URL_CACHE_MAX = 512
+_GATE_DEMO_URL_LOCK = threading.Lock()
+
+
+def _remember_gate_demo_url(match_code, demo_url):
+    """Record an authoritative Gate match-detail demo URL to skip duplicate lookups."""
+    if not match_code or not isinstance(demo_url, str) or not demo_url:
+        return
+    with _GATE_DEMO_URL_LOCK:
+        _GATE_DEMO_URL_CACHE[match_code] = demo_url
+        _GATE_DEMO_URL_CACHE.move_to_end(match_code)
+        while len(_GATE_DEMO_URL_CACHE) > _GATE_DEMO_URL_CACHE_MAX:
+            _GATE_DEMO_URL_CACHE.popitem(last=False)
+
+
+def is_cached_gate_demo_url(match_code, demo_url):
+    """Return True when ``demo_url`` was already resolved from Gate match detail."""
+    if not match_code or not isinstance(demo_url, str) or not demo_url:
+        return False
+    with _GATE_DEMO_URL_LOCK:
+        return _GATE_DEMO_URL_CACHE.get(match_code) == demo_url
 
 
 def _session():
@@ -384,6 +407,7 @@ def _gate_demo_from_detail(player_uuid, match_code):
     if not demo_url:
         return None
 
+    _remember_gate_demo_url(match_code, demo_url)
     result = {"match_code": match_code, "demo_url": demo_url}
     for player in _extract_players(detail):
         if player.get("uuid") == player_uuid and player.get("steamid"):
@@ -667,7 +691,7 @@ def _close_response(response):
 def _stream_chunks(response, output, max_bytes, progress_cb, cancel_event, total=None):
     """Write the response body while honouring the download budget and cancel."""
     downloaded = 0
-    for chunk in response.iter_content(chunk_size=65536):
+    for chunk in response.iter_content(chunk_size=262144):
         if cancel_event is not None and cancel_event.is_set():
             # Stop before persisting the in-flight chunk: the analysis is being
             # torn down and the caller discards the partial archive.
@@ -748,7 +772,6 @@ def download_demo(url, save_path, progress_cb=None, cancel_event=None):
                     "downloaded size does not match Content-Length"
                 )
             output.flush()
-            os.fsync(output.fileno())
         os.replace(temp_path, save_path)
         temp_path = None
         return save_path

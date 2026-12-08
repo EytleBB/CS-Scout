@@ -285,6 +285,34 @@ _dem_index_lock = threading.Lock()
 _dem_index_ready = False
 _match_download_locks = {}
 _match_download_locks_guard = threading.Lock()
+_extract_semaphore = threading.Semaphore(
+    max(1, int(getattr(config, "EXTRACT_CONCURRENCY", 2)))
+)
+
+
+def _lower_worker_process_priority():
+    """Lower parse worker OS scheduling priority so foreground games stay smooth.
+
+    Uses ``BELOW_NORMAL_PRIORITY_CLASS`` on Windows (still utilizes all idle CPU
+    cores while yielding immediately to normal/high-priority game threads) and
+    ``os.nice(5)`` on POSIX. Never raises.
+    """
+    try:
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            below_normal = 0x00004000
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.GetCurrentProcess.argtypes = []
+            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+            kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel32.SetPriorityClass.restype = wintypes.BOOL
+            kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), below_normal)
+        elif hasattr(os, "nice"):
+            os.nice(5)
+    except Exception:
+        log.debug("Could not lower parse worker process priority", exc_info=True)
 
 
 def _reserve_match_download_lock(match_id):
@@ -665,8 +693,16 @@ def _download_and_extract_once(
             log.info(f"Reusing cached demo: {match_id} ({len(cached)} file(s))")
             return cached
 
-        # Resolve the authoritative Gate URL, falling back to the Arena URL.
-        real_url = api_client.get_demo_url(match_id) or demo_url
+        # Reuse an authoritative Gate URL already resolved during discovery;
+        # otherwise query Gate match-detail and fall back to the Arena URL.
+        if (
+            demo_url
+            and hasattr(api_client, "is_cached_gate_demo_url")
+            and api_client.is_cached_gate_demo_url(match_id, demo_url)
+        ):
+            real_url = demo_url
+        else:
+            real_url = api_client.get_demo_url(match_id) or demo_url
         os.makedirs(dest_dir, exist_ok=True)
         dest_dir = _safe_join(
             config.DEMO_DIR, os.path.relpath(dest_dir, config.DEMO_DIR)
@@ -700,18 +736,19 @@ def _download_and_extract_once(
             if budget is not None and budget_token is not None:
                 budget.finish_download(budget_token)
 
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            members = _validated_demo_members(zf, dest_dir)
-            if budget is not None:
-                workspace_reservation = budget.reserve_workspace(
-                    sum(info.file_size for info, _ in members)
-                )
-            try:
-                dem_files = _extract_demo_members(zf, dest_dir, members)
-            finally:
-                if budget is not None and workspace_reservation:
-                    budget.release_workspace(workspace_reservation)
-                    workspace_reservation = 0
+        with _extract_semaphore:
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                members = _validated_demo_members(zf, dest_dir)
+                if budget is not None:
+                    workspace_reservation = budget.reserve_workspace(
+                        sum(info.file_size for info, _ in members)
+                    )
+                try:
+                    dem_files = _extract_demo_members(zf, dest_dir, members)
+                finally:
+                    if budget is not None and workspace_reservation:
+                        budget.release_workspace(workspace_reservation)
+                        workspace_reservation = 0
 
         os.remove(zip_path)
         zip_path = None
@@ -1502,6 +1539,7 @@ def _new_fast_parse_executor(workers, cancel_event=None):
     return _CancellableParsePool(
         max_workers=workers,
         mp_context=multiprocessing.get_context("spawn"),
+        initializer=_lower_worker_process_priority,
         cancel_event=cancel_event,
     )
 

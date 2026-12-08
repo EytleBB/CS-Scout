@@ -188,6 +188,53 @@ def test_fast_parse_executor_uses_spawn_and_executes_picklable_work():
         assert executor.submit(pow, 2, 8).result(timeout=15) == 256
 
 
+def _read_current_win32_priority():
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.GetPriorityClass.argtypes = [wintypes.HANDLE]
+    kernel32.GetPriorityClass.restype = wintypes.DWORD
+    return int(kernel32.GetPriorityClass(kernel32.GetCurrentProcess()))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows priority class check")
+def test_fast_parse_workers_run_at_below_normal_priority():
+    with pipeline._new_fast_parse_executor(1) as executor:
+        priority = executor.submit(_read_current_win32_priority).result(timeout=15)
+    assert priority == 0x00004000
+
+
+def test_cached_gate_demo_url_skips_redundant_get_demo_url(tmp_path, monkeypatch):
+    demo_root = tmp_path / "demos"
+    monkeypatch.setattr(pipeline.config, "DEMO_DIR", str(demo_root))
+    monkeypatch.setattr(pipeline, "_dem_index", {})
+    monkeypatch.setattr(pipeline, "_dem_index_ready", False)
+    monkeypatch.setattr(pipeline, "_match_download_locks", {})
+
+    match_id = "g161-cached-url-match"
+    auth_url = "https://gz-t-demo.5eplaycdn.com/cached.zip"
+    pipeline.api_client._remember_gate_demo_url(match_id, auth_url)
+
+    def forbidden_get_demo_url(_match_id):
+        raise AssertionError("authoritative Gate URL should not be queried twice")
+
+    def fake_download(url, save_path, progress_cb=None, cancel_event=None):
+        assert url == auth_url
+        os.makedirs(os.path.dirname(save_path), exist_ok=True)
+        with zipfile.ZipFile(save_path, "w") as archive:
+            archive.writestr("cached.dem", b"demo")
+        return save_path
+
+    monkeypatch.setattr(pipeline.api_client, "get_demo_url", forbidden_get_demo_url)
+    monkeypatch.setattr(pipeline.api_client, "download_demo", fake_download)
+
+    out = pipeline.download_and_extract(match_id, auth_url, str(demo_root / "p1"))
+    assert len(out) == 1 and os.path.isfile(out[0])
+
+
 def _install_fast_pipeline_fakes(tmp_path, monkeypatch, demos_per_player=2):
     monkeypatch.setattr(
         pipeline, "cleanup_demos", lambda demo_dir, *args, **kwargs: None

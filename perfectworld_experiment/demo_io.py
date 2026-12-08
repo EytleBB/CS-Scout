@@ -9,12 +9,16 @@ from pathlib import Path, PurePosixPath
 import shutil
 import socket
 import tempfile
+import threading
 from urllib.parse import urljoin, urlsplit, urlunsplit
 import zipfile
 
 import requests
 
 from .pwa_client import validate_match_id
+
+
+_EXTRACT_SEMAPHORE = threading.Semaphore(2)
 
 
 MAX_REDIRECTS = 5
@@ -410,15 +414,16 @@ def download_and_extract(
             _copy_bounded(response.raw, output, MAX_DOWNLOAD_BYTES)
 
         if zipfile.is_zipfile(archive_path):
-            paths = _extract_zip(archive_path, root, safe_match_id)
+            with _EXTRACT_SEMAPHORE:
+                paths = _extract_zip(archive_path, root, safe_match_id)
         else:
             with archive_path.open("rb") as source:
                 magic = source.read(3)
-            paths = (
-                _extract_bz2(archive_path, root, safe_match_id)
-                if magic == b"BZh"
-                else _store_raw_demo(archive_path, root, safe_match_id)
-            )
+            if magic == b"BZh":
+                with _EXTRACT_SEMAPHORE:
+                    paths = _extract_bz2(archive_path, root, safe_match_id)
+            else:
+                paths = _store_raw_demo(archive_path, root, safe_match_id)
             if paths and paths[0] == archive_path:
                 archive_path = None
         return [str(path) for path in paths]

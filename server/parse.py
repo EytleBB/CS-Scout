@@ -7,6 +7,26 @@ import config
 
 log = logging.getLogger("parse")
 
+_PARSE_EVENTS = [
+    "round_freeze_end",
+    "round_announce_match_start",
+    "round_end",
+    "player_death",
+    "item_pickup",
+    "item_equip",
+]
+
+_COMBINED_TICK_FIELDS = [
+    "steamid",
+    "team_name",
+    "current_equip_value",
+    "X",
+    "Y",
+    "yaw",
+    "kills_total",
+    "deaths_total",
+]
+
 
 def _event_ticks(evts, event_name):
     """Return sorted, finite integer ticks for a required event."""
@@ -82,7 +102,15 @@ def classify_rounds_from_frame(rounds, df, target_sids):
     required = {"tick", "steamid", "team_name", "current_equip_value"}
     if df.empty or not required.issubset(df.columns):
         return [{**r, "side": None, "rtype": None} for r in rounds]
-    df = df.copy()
+    fe_set = {int(r["fe_tick"]) for r in rounds}
+    if "tick" in df.columns:
+        df = df.loc[df["tick"].isin(fe_set)]
+    if df.empty:
+        return [{**r, "side": None, "rtype": None} for r in rounds]
+    steamids = df["steamid"] if df["steamid"].dtype == object else df["steamid"].astype(str)
+    df = df.loc[steamids.isin(target_sids)].copy()
+    if df.empty:
+        return [{**r, "side": None, "rtype": None} for r in rounds]
     df["steamid"] = df["steamid"].astype(str)
     grouped = {tick: g for tick, g in df.groupby("tick")}
 
@@ -127,50 +155,58 @@ def _resolve_window(window_start_s=0.0, window_end_s=None):
     return start_s, end_s, start_off, end_off
 
 
-def parse_positions(
-    parser, classified, target_steamid, window_start_s=0.0, window_end_s=None
+def positions_from_frame(
+    df, classified, target_steamid, window_start_s=0.0, window_end_s=None
 ):
-    """Sample target's X/Y every SAMPLE_EVERY ticks across
-    [fe + window_start_s, min(fe + window_end_s, end_tick)] for each kept
-    classified round. Returns per-round path lists with timestamps relative
-    to round_freeze_end."""
+    """Extract per-round position paths for one target from an existing tick frame."""
     sid = str(target_steamid)
     active = [r for r in classified if r.get("side") and r.get("rtype")]
     _start_s, _end_s, start_off, end_off = _resolve_window(
         window_start_s, window_end_s
     )
-    if not active:
+    if not active or df is None:
         return []
-    sample_ticks, tick_round = [], {}
+    if not isinstance(df, pd.DataFrame):
+        df = pd.DataFrame(df)
+    required = {"tick", "steamid", "X", "Y"}
+    if df.empty or not required.issubset(df.columns):
+        return []
+    tick_round = {}
     for r in active:
         lo = r["fe_tick"] + start_off
         hi = min(r["fe_tick"] + end_off, r["end_tick"])
         if lo >= hi:
             continue
         for t in range(lo, hi, config.SAMPLE_EVERY):
-            sample_ticks.append(t)
             tick_round[t] = r["official_num"]
-    if not sample_ticks:
+    if not tick_round:
         return []
-    df = parser.parse_ticks(["X", "Y", "yaw", "steamid"], ticks=sample_ticks)
-    if not isinstance(df, pd.DataFrame):
-        df = pd.DataFrame(df)
-    required = {"tick", "steamid", "X", "Y"}
-    if df.empty or not required.issubset(df.columns):
+    steamids = df["steamid"] if df["steamid"].dtype == object else df["steamid"].astype(str)
+    mask = (steamids == sid) & df["tick"].isin(tick_round)
+    sub = df.loc[mask]
+    if sub.empty:
         return []
-    df["steamid"] = df["steamid"].astype(str)
-    df = df[df["steamid"] == sid].copy()
-    df["X"] = pd.to_numeric(df["X"], errors="coerce")
-    df["Y"] = pd.to_numeric(df["Y"], errors="coerce")
-    df["yaw"] = pd.to_numeric(df["yaw"], errors="coerce") if "yaw" in df.columns else np.nan
-    df = df[np.isfinite(df["X"]) & np.isfinite(df["Y"])].copy()
-    if df.empty:
+    xs = pd.to_numeric(sub["X"], errors="coerce")
+    ys = pd.to_numeric(sub["Y"], errors="coerce")
+    yaws = (
+        pd.to_numeric(sub["yaw"], errors="coerce")
+        if "yaw" in sub.columns
+        else pd.Series(np.nan, index=sub.index)
+    )
+    valid = np.isfinite(xs) & np.isfinite(ys)
+    if not valid.any():
         return []
-    df["official_num"] = df["tick"].map(tick_round)
+    sub = pd.DataFrame({
+        "tick": sub["tick"].loc[valid].to_numpy(),
+        "X": xs.loc[valid].to_numpy(),
+        "Y": ys.loc[valid].to_numpy(),
+        "yaw": yaws.loc[valid].to_numpy(),
+    })
+    sub["official_num"] = sub["tick"].map(tick_round)
     fe_by_num = {r["official_num"]: r["fe_tick"] for r in active}
     meta_by_num = {r["official_num"]: r for r in active}
     out = []
-    for num, grp in df.groupby("official_num"):
+    for num, grp in sub.groupby("official_num"):
         grp = grp.sort_values("tick")
         fe = fe_by_num[num]
         path = []
@@ -183,6 +219,35 @@ def parse_positions(
         out.append({"official_num": int(num), "side": m["side"],
                     "rtype": m["rtype"], "path": path})
     return out
+
+
+def parse_positions(
+    parser, classified, target_steamid, window_start_s=0.0, window_end_s=None
+):
+    """Sample target's X/Y every SAMPLE_EVERY ticks across
+    [fe + window_start_s, min(fe + window_end_s, end_tick)] for each kept
+    classified round. Returns per-round path lists with timestamps relative
+    to round_freeze_end."""
+    sid = str(target_steamid)
+    active = [r for r in classified if r.get("side") and r.get("rtype")]
+    start_s, end_s, start_off, end_off = _resolve_window(
+        window_start_s, window_end_s
+    )
+    if not active:
+        return []
+    sample_ticks = []
+    for r in active:
+        lo = r["fe_tick"] + start_off
+        hi = min(r["fe_tick"] + end_off, r["end_tick"])
+        if lo >= hi:
+            continue
+        sample_ticks.extend(range(lo, hi, config.SAMPLE_EVERY))
+    if not sample_ticks:
+        return []
+    df = parser.parse_ticks(["X", "Y", "yaw", "steamid"], ticks=sample_ticks)
+    return positions_from_frame(
+        df, classified, sid, window_start_s=start_s, window_end_s=end_s
+    )
 
 
 _PROJ_TYPE = {
@@ -198,7 +263,12 @@ _GRENADE_COLUMNS = ("tick", "x", "y")
 
 
 def load_grenade_frame(parser):
-    """Decode every projectile once so several targets can share one pass."""
+    """Decode every projectile once so several targets can share one pass.
+
+    Filters out bare-inventory rows (which make up >95% of ``parse_grenades()``
+    rows and have non-projectile types / NaN coordinates) *before* copying or
+    converting columns so peak memory and per-target filtering stay minimal.
+    """
     g = parser.parse_grenades()
     try:
         if not isinstance(g, pd.DataFrame):
@@ -208,10 +278,14 @@ def load_grenade_frame(parser):
     required = {"tick", "steamid", "grenade_type", "grenade_entity_id", "x", "y"}
     if g.empty or not required.issubset(g.columns):
         return None
-    g = g.copy()
+    proj_mask = g["grenade_type"].isin(_PROJ_TYPE.keys()) & g["x"].notna() & g["y"].notna()
+    g = g.loc[proj_mask, ["tick", "steamid", "grenade_type", "grenade_entity_id", "x", "y"]].copy()
+    if g.empty:
+        return g
     g["steamid"] = g["steamid"].astype(str)
     for column in _GRENADE_COLUMNS:
         g[column] = pd.to_numeric(g[column], errors="coerce")
+    g = g.loc[np.isfinite(g["tick"]) & np.isfinite(g["x"]) & np.isfinite(g["y"])]
     return g
 
 
@@ -341,6 +415,53 @@ def parse_deaths_for_rounds(
     return {num: dt for num, (dt, _tick) in records.items()}
 
 
+def _death_positions_from_frame(df, pre_window_ticks_by_sid):
+    """Extract pre-window death coordinates from an already-fetched tick frame."""
+    if df is None or not pre_window_ticks_by_sid:
+        return {}
+    if not isinstance(df, pd.DataFrame):
+        df = pd.DataFrame(df)
+    required = {"tick", "steamid", "X", "Y"}
+    if df.empty or not required.issubset(df.columns):
+        return {}
+    needed_ticks = {
+        int(tick)
+        for rounds_map in pre_window_ticks_by_sid.values()
+        for tick in rounds_map.values()
+    }
+    needed_sids = {str(sid) for sid in pre_window_ticks_by_sid}
+    if not needed_ticks or not needed_sids:
+        return {}
+    steamids = df["steamid"] if df["steamid"].dtype == object else df["steamid"].astype(str)
+    sub = df.loc[steamids.isin(needed_sids) & df["tick"].isin(needed_ticks)]
+    if sub.empty:
+        return {}
+    ticks = pd.to_numeric(sub["tick"], errors="coerce")
+    xs = pd.to_numeric(sub["X"], errors="coerce")
+    ys = pd.to_numeric(sub["Y"], errors="coerce")
+    valid = np.isfinite(ticks) & np.isfinite(xs) & np.isfinite(ys)
+    if not valid.any():
+        return {}
+    coords = {}
+    for sid, tick, x, y in zip(
+        steamids.loc[sub.index[valid]],
+        ticks.loc[valid],
+        xs.loc[valid],
+        ys.loc[valid],
+    ):
+        coords[(str(sid), int(tick))] = [round(float(x), 1), round(float(y), 1)]
+    out = {}
+    for sid, rounds_map in pre_window_ticks_by_sid.items():
+        per_round = {}
+        for num, tick in rounds_map.items():
+            pos = coords.get((str(sid), int(tick)))
+            if pos is not None:
+                per_round[num] = pos
+        if per_round:
+            out[sid] = per_round
+    return out
+
+
 def _extract_death_positions(parser, pre_window_ticks_by_sid):
     """Fetch ``[round(x, 1), round(y, 1)]`` at death ticks occurring prior to
     ``window_start_s`` so replay can render an ``X`` marker even when
@@ -357,34 +478,7 @@ def _extract_death_positions(parser, pre_window_ticks_by_sid):
     except Exception as exc:
         log.warning("Could not sample pre-window death ticks: %s", exc)
         return {}
-    if not isinstance(df, pd.DataFrame):
-        df = pd.DataFrame(df)
-    required = {"tick", "steamid", "X", "Y"}
-    if df.empty or not required.issubset(df.columns):
-        return {}
-    df = df.copy()
-    df["steamid"] = df["steamid"].astype(str)
-    df["tick"] = pd.to_numeric(df["tick"], errors="coerce")
-    df["X"] = pd.to_numeric(df["X"], errors="coerce")
-    df["Y"] = pd.to_numeric(df["Y"], errors="coerce")
-    df = df[
-        np.isfinite(df["tick"]) & np.isfinite(df["X"]) & np.isfinite(df["Y"])
-    ]
-    if df.empty:
-        return {}
-    coords = {}
-    for sid, tick, x, y in zip(df["steamid"], df["tick"], df["X"], df["Y"]):
-        coords[(sid, int(tick))] = [round(float(x), 1), round(float(y), 1)]
-    out = {}
-    for sid, rounds_map in pre_window_ticks_by_sid.items():
-        per_round = {}
-        for num, tick in rounds_map.items():
-            pos = coords.get((sid, int(tick)))
-            if pos is not None:
-                per_round[num] = pos
-        if per_round:
-            out[sid] = per_round
-    return out
+    return _death_positions_from_frame(df, pre_window_ticks_by_sid)
 
 
 def _landing_index(arc):
@@ -463,6 +557,91 @@ def _merge_records(
     return out
 
 
+def _last_round_end_tick(evts):
+    re_ticks = _event_ticks(evts, "round_end")
+    if re_ticks is None or re_ticks.empty:
+        return None
+    return int(re_ticks.iloc[-1])
+
+
+def _pre_window_death_ticks_for_targets(evts, rounds, target_sids, start_off):
+    """Collect target death ticks in ``[fe_tick, fe_tick + start_off)`` before tick sampling."""
+    if start_off <= 0 or not rounds or not target_sids or not hasattr(evts, "get"):
+        return set()
+    dd = evts.get("player_death")
+    if dd is None:
+        return set()
+    try:
+        if not isinstance(dd, pd.DataFrame):
+            dd = pd.DataFrame(dd)
+    except (TypeError, ValueError):
+        return set()
+    if dd.empty or not {"tick", "user_steamid"}.issubset(dd.columns):
+        return set()
+    sids = {str(s) for s in target_sids}
+    sub = dd[dd["user_steamid"].astype(str).isin(sids)]
+    if sub.empty:
+        return set()
+    ticks = pd.to_numeric(sub["tick"], errors="coerce")
+    ticks = ticks[np.isfinite(ticks)].astype("int64")
+    if ticks.empty:
+        return set()
+    found = set()
+    for r in rounds:
+        fe = r["fe_tick"]
+        hi = min(fe + start_off, r["end_tick"])
+        if fe >= hi:
+            continue
+        matched = ticks[(ticks >= fe) & (ticks < hi)]
+        if not matched.empty:
+            found.update(int(t) for t in matched.tolist())
+    return found
+
+
+def _scoreboard_from_tick_frame(df, last_tick):
+    """Slice final scoreboard rows out of a consolidated tick DataFrame."""
+    if df is None or last_tick is None or df.empty:
+        return None
+    required = {"tick", "steamid", "kills_total", "deaths_total"}
+    if not required.issubset(df.columns):
+        return None
+    sub = df.loc[df["tick"] == last_tick, ["steamid", "kills_total", "deaths_total"]]
+    if sub.empty:
+        return None
+    sub = sub.copy()
+    sub["steamid"] = sub["steamid"].astype(str)
+    return sub
+
+
+def _parse_combined_tick_frame(parser, rounds, evts, target_sids, start_off, end_off):
+    """Fetch freeze-end classification, position samples, pre-window death
+    coords, and final scoreboard in a single ``parse_ticks`` pass."""
+    fe_ticks = [r["fe_tick"] for r in rounds]
+    all_ticks = set(fe_ticks)
+    for r in rounds:
+        lo = r["fe_tick"] + start_off
+        hi = min(r["fe_tick"] + end_off, r["end_tick"])
+        if lo < hi:
+            all_ticks.update(range(lo, hi, config.SAMPLE_EVERY))
+    all_ticks.update(
+        _pre_window_death_ticks_for_targets(evts, rounds, target_sids, start_off)
+    )
+    last_re = _last_round_end_tick(evts)
+    if last_re is not None:
+        all_ticks.add(last_re)
+
+    sorted_ticks = sorted(all_ticks)
+    df = parser.parse_ticks(_COMBINED_TICK_FIELDS, ticks=sorted_ticks)
+    if not isinstance(df, pd.DataFrame):
+        df = pd.DataFrame(df)
+    if not df.empty and "steamid" in df.columns:
+        df["steamid"] = df["steamid"].astype(str)
+    sb = _scoreboard_from_tick_frame(df, last_re)
+    if sb is not None and isinstance(evts, dict):
+        evts["_cached_scoreboard"] = sb
+    return df
+
+
 def parse_demo_with_context(
     path, target_steamid, window_start_s=0.0, window_end_s=None
 ):
@@ -474,18 +653,25 @@ def parse_demo_with_context(
     )
     sid = str(target_steamid)
     p = DemoParser(path)
-    evts = dict(p.parse_events(
-        ["round_freeze_end", "round_announce_match_start", "round_end", "player_death"],
-        other=["tick"],
-    ))
+    evts = dict(p.parse_events(_PARSE_EVENTS, other=["tick"]))
     rounds = get_round_table(evts)
     if not rounds:
         log.warning("parse_demo failed %s: no valid round table", path)
         return [], p, evts, []
-    classified = classify_rounds(p, rounds, {sid})
-    positions = parse_positions(
-        p, classified, sid, window_start_s=start_s, window_end_s=end_s
+
+    tick_frame = _parse_combined_tick_frame(
+        p, rounds, evts, {sid}, start_off, end_off
     )
+    classified = classify_rounds_from_frame(rounds, tick_frame, {sid})
+    has_pos_cols = {"tick", "steamid", "X", "Y"}.issubset(tick_frame.columns)
+    if has_pos_cols:
+        positions = positions_from_frame(
+            tick_frame, classified, sid, window_start_s=start_s, window_end_s=end_s
+        )
+    else:
+        positions = parse_positions(
+            p, classified, sid, window_start_s=start_s, window_end_s=end_s
+        )
     nades = parse_grenades_for_rounds(
         p, classified, sid, window_start_s=start_s, window_end_s=end_s
     )
@@ -496,11 +682,14 @@ def parse_demo_with_context(
     pre_window_ticks = {
         num: tick for num, (dt, tick) in death_records.items() if dt < start_s
     }
-    death_positions = (
-        _extract_death_positions(p, {sid: pre_window_ticks}).get(sid, {})
-        if pre_window_ticks
-        else {}
-    )
+    if pre_window_ticks:
+        death_positions = (
+            _death_positions_from_frame(tick_frame, {sid: pre_window_ticks}).get(sid, {})
+            if has_pos_cols
+            else _extract_death_positions(p, {sid: pre_window_ticks}).get(sid, {})
+        )
+    else:
+        death_positions = {}
     out = _merge_records(
         positions,
         nades,
@@ -531,12 +720,12 @@ def parse_demo(path, target_steamid, window_start_s=0.0, window_end_s=None):
 
 
 def parse_demo_multi(path, steamids, window_start_s=0.0, window_end_s=None):
-    """Parse one demo for several targets in a single decode pass.
+    """Parse one demo for several targets in a consolidated decode pass.
 
     Several opponents frequently appear in the same match, so decoding the same
-    150 MB demo once per player repeats the parser construction, the event pass
-    and the projectile pass for every extra target.  This shares all three and
-    returns ``({steamid: records}, parser, events, {steamid: classified})``.
+    150 MB demo once per player repeats the parser construction, the event pass,
+    the tick pass, and the projectile pass for every extra target.  This shares
+    all of them and returns ``({steamid: records}, parser, events, {steamid: classified})``.
     """
     from demoparser2 import DemoParser
 
@@ -545,19 +734,16 @@ def parse_demo_multi(path, steamids, window_start_s=0.0, window_end_s=None):
     )
     targets = [str(sid) for sid in dict.fromkeys(steamids)]
     p = DemoParser(path)
-    evts = dict(p.parse_events(
-        ["round_freeze_end", "round_announce_match_start", "round_end", "player_death"],
-        other=["tick"],
-    ))
+    evts = dict(p.parse_events(_PARSE_EVENTS, other=["tick"]))
     rounds = get_round_table(evts)
     if not rounds:
         log.warning("parse_demo_multi failed %s: no valid round table", path)
         return {sid: [] for sid in targets}, p, evts, {}
 
-    fe_ticks = [r["fe_tick"] for r in rounds]
-    equip_frame = p.parse_ticks(
-        ["steamid", "team_name", "current_equip_value"], ticks=fe_ticks
+    tick_frame = _parse_combined_tick_frame(
+        p, rounds, evts, set(targets), start_off, end_off
     )
+    has_pos_cols = {"tick", "steamid", "X", "Y"}.issubset(tick_frame.columns)
     grenade_frame = load_grenade_frame(p)
 
     positions_by: dict[str, list] = {}
@@ -566,11 +752,16 @@ def parse_demo_multi(path, steamids, window_start_s=0.0, window_end_s=None):
     classified_by: dict[str, list] = {}
     pre_window_ticks_by_sid: dict[str, dict[int, int]] = {}
     for sid in targets:
-        classified = classify_rounds_from_frame(rounds, equip_frame, {sid})
+        classified = classify_rounds_from_frame(rounds, tick_frame, {sid})
         classified_by[sid] = classified
-        positions_by[sid] = parse_positions(
-            p, classified, sid, window_start_s=start_s, window_end_s=end_s
-        )
+        if has_pos_cols:
+            positions_by[sid] = positions_from_frame(
+                tick_frame, classified, sid, window_start_s=start_s, window_end_s=end_s
+            )
+        else:
+            positions_by[sid] = parse_positions(
+                p, classified, sid, window_start_s=start_s, window_end_s=end_s
+            )
         nades_by[sid] = grenades_from_frame(
             grenade_frame,
             classified,
@@ -588,11 +779,14 @@ def parse_demo_multi(path, steamids, window_start_s=0.0, window_end_s=None):
         if pre_ticks:
             pre_window_ticks_by_sid[sid] = pre_ticks
 
-    death_positions_by_sid = (
-        _extract_death_positions(p, pre_window_ticks_by_sid)
-        if pre_window_ticks_by_sid
-        else {}
-    )
+    if pre_window_ticks_by_sid:
+        death_positions_by_sid = (
+            _death_positions_from_frame(tick_frame, pre_window_ticks_by_sid)
+            if has_pos_cols
+            else _extract_death_positions(p, pre_window_ticks_by_sid)
+        )
+    else:
+        death_positions_by_sid = {}
 
     results: dict[str, list] = {}
     for sid in targets:

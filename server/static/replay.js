@@ -23,6 +23,10 @@ const NADE_EFFECT_SRC = { smoke: "map_smoke.svg", molotov: "inferno.svg" };
 const NADE_ICON_HEIGHT = 22;
 const iconCache = new Map();
 const tintedAssetCache = new Map();
+const cleanSeriesCache = typeof WeakMap !== "undefined" ? new WeakMap() : null;
+
+const ICON_SHADOW = { color: "rgba(0,0,0,.9)", blur: 4, offsetX: 1, offsetY: 1 };
+const EFFECT_SHADOW = { color: "rgba(0,0,0,.65)", blur: 3, offsetX: 0, offsetY: 0 };
 
 function grenadeIcon(filename) {
   if (!filename || typeof Image === "undefined") return null;
@@ -34,25 +38,76 @@ function grenadeIcon(filename) {
   return iconCache.get(filename);
 }
 
-function tintedGrenadeAsset(filename, color) {
+function tintedGrenadeAsset(filename, color, shadow = null) {
   const image = grenadeIcon(filename);
   if (!image || !image.complete || !image.naturalWidth || !image.naturalHeight) return null;
-  if (typeof document === "undefined" || typeof document.createElement !== "function") return image;
+  if (typeof document === "undefined" || typeof document.createElement !== "function") {
+    return { canvas: image, width: image.naturalWidth, height: image.naturalHeight, pad: 0 };
+  }
 
-  const cacheKey = `${filename}:${color}`;
+  const shadowKey = shadow
+    ? `${shadow.color}:${shadow.blur}:${shadow.offsetX}:${shadow.offsetY}`
+    : "none";
+  const cacheKey = `${filename}:${color}:${shadowKey}`;
   if (tintedAssetCache.has(cacheKey)) return tintedAssetCache.get(cacheKey);
-  const canvas = document.createElement("canvas");
-  canvas.width = image.naturalWidth;
-  canvas.height = image.naturalHeight;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return image;
-  ctx.drawImage(image, 0, 0);
-  ctx.globalCompositeOperation = "source-in";
-  ctx.fillStyle = color;
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  ctx.globalCompositeOperation = "source-over";
-  tintedAssetCache.set(cacheKey, canvas);
-  return canvas;
+
+  const w = image.naturalWidth;
+  const h = image.naturalHeight;
+  const tinted = document.createElement("canvas");
+  tinted.width = w;
+  tinted.height = h;
+  const tctx = tinted.getContext("2d");
+  if (!tctx) return { canvas: image, width: w, height: h, pad: 0 };
+  tctx.drawImage(image, 0, 0);
+  tctx.globalCompositeOperation = "source-in";
+  tctx.fillStyle = color;
+  tctx.fillRect(0, 0, w, h);
+  tctx.globalCompositeOperation = "source-over";
+
+  let outCanvas = tinted;
+  let pad = 0;
+  if (shadow && shadow.blur > 0) {
+    pad = Math.ceil(shadow.blur * 2 + Math.max(Math.abs(shadow.offsetX || 0), Math.abs(shadow.offsetY || 0)));
+    const baked = document.createElement("canvas");
+    baked.width = w + pad * 2;
+    baked.height = h + pad * 2;
+    const bctx = baked.getContext("2d");
+    if (bctx) {
+      bctx.shadowColor = shadow.color;
+      bctx.shadowBlur = shadow.blur;
+      bctx.shadowOffsetX = shadow.offsetX || 0;
+      bctx.shadowOffsetY = shadow.offsetY || 0;
+      bctx.drawImage(tinted, pad, pad);
+      outCanvas = baked;
+    } else {
+      pad = 0;
+    }
+  }
+  const entry = { canvas: outCanvas, width: w, height: h, pad };
+  tintedAssetCache.set(cacheKey, entry);
+  return entry;
+}
+
+function cleanMonotonicSeries(series) {
+  if (!Array.isArray(series) || series.length === 0) return [];
+  if (cleanSeriesCache) {
+    const cached = cleanSeriesCache.get(series);
+    if (cached && cached.rawLen === series.length) return cached.samples;
+  }
+  const cleaned = [];
+  for (let i = 0; i < series.length; i += 1) {
+    const sample = series[i];
+    if (!validSample(sample)) continue;
+    if (cleaned.length > 0 && sample[0] <= cleaned[cleaned.length - 1][0]) {
+      cleaned[cleaned.length - 1] = sample;
+    } else {
+      cleaned.push(sample);
+    }
+  }
+  if (cleanSeriesCache) {
+    cleanSeriesCache.set(series, { rawLen: series.length, samples: cleaned });
+  }
+  return cleaned;
 }
 
 function finiteNumber(value) {
@@ -82,6 +137,7 @@ class ReplayPlayer {
     this.destroyed = false;
     this.imgReady = false;
     this.imgFailed = false;
+    this.onReady = typeof options.onReady === "function" ? options.onReady : null;
     this.img = new Image();
     this.img.onload = () => {
       if (this.destroyed) return;
@@ -91,6 +147,7 @@ class ReplayPlayer {
         this.cv.width = width;
         this.cv.height = height;
         this.imgReady = true;
+        if (this.onReady) this.onReady();
       }
     };
     this.img.onerror = () => {
@@ -176,61 +233,60 @@ class ReplayPlayer {
   // grenade heads, while live players disappear after their final position.
   _interp(series, gameTime, holdLast = false) {
     if (!Array.isArray(series) || !finiteNumber(gameTime)) return null;
-    let previous = null;
-    for (const sample of series) {
-      if (!validSample(sample)) continue;
-      if (previous === null) {
-        previous = sample;
-        if (gameTime < sample[0]) return null;
-        if (gameTime === sample[0]) return sample.slice(1);
-        continue;
-      }
-      if (sample[0] <= previous[0]) {
-        previous = sample;
-        continue;
-      }
-      if (gameTime <= sample[0]) {
-        const fraction = Math.max(0, Math.min(1,
-          (gameTime - previous[0]) / (sample[0] - previous[0])));
-        const result = [
-          previous[1] + (sample[1] - previous[1]) * fraction,
-          previous[2] + (sample[2] - previous[2]) * fraction
-        ];
-        // Yaw is circular; don't interpolate across wrap-around.
-        if (previous.length >= 4 && sample.length >= 4 &&
-            finiteNumber(previous[3]) && finiteNumber(sample[3]) &&
-            Math.abs(sample[3] - previous[3]) < 180) {
-          result.push(previous[3] + (sample[3] - previous[3]) * fraction);
-        } else if (previous.length >= 4 && finiteNumber(previous[3])) {
-          result.push(previous[3]);
-        }
-        return result;
-      }
-      previous = sample;
+    const samples = cleanMonotonicSeries(series);
+    const len = samples.length;
+    if (len === 0) return null;
+    const first = samples[0];
+    if (gameTime < first[0]) return null;
+    if (gameTime === first[0]) return first.slice(1);
+    const last = samples[len - 1];
+    if (gameTime > last[0]) return holdLast ? last.slice(1) : null;
+    if (gameTime === last[0]) return last.slice(1);
+
+    let lo = 0;
+    let hi = len - 1;
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >> 1;
+      if (samples[mid][0] <= gameTime) lo = mid;
+      else hi = mid;
     }
-    if (previous && (holdLast || gameTime === previous[0])) return previous.slice(1);
-    return null;
+    const previous = samples[lo];
+    const sample = samples[hi];
+    const fraction = Math.max(0, Math.min(1,
+      (gameTime - previous[0]) / (sample[0] - previous[0])));
+    const result = [
+      previous[1] + (sample[1] - previous[1]) * fraction,
+      previous[2] + (sample[2] - previous[2]) * fraction
+    ];
+    // Yaw is circular; don't interpolate across wrap-around.
+    if (previous.length >= 4 && sample.length >= 4 &&
+        finiteNumber(previous[3]) && finiteNumber(sample[3]) &&
+        Math.abs(sample[3] - previous[3]) < 180) {
+      result.push(previous[3] + (sample[3] - previous[3]) * fraction);
+    } else if (previous.length >= 4 && finiteNumber(previous[3])) {
+      result.push(previous[3]);
+    }
+    return result;
   }
 
   _velocityAt(series, gameTime) {
     if (!Array.isArray(series) || !finiteNumber(gameTime)) return null;
-    let previous = null;
-    for (const sample of series) {
-      if (!validSample(sample)) continue;
-      if (previous === null) {
-        previous = sample;
-        continue;
-      }
-      if (sample[0] <= previous[0]) {
-        previous = sample;
-        continue;
-      }
-      if (gameTime <= sample[0]) {
-        return [sample[1] - previous[1], sample[2] - previous[2]];
-      }
-      previous = sample;
+    const samples = cleanMonotonicSeries(series);
+    const len = samples.length;
+    if (len < 2 || gameTime > samples[len - 1][0]) return null;
+    if (gameTime <= samples[1][0]) {
+      return [samples[1][1] - samples[0][1], samples[1][2] - samples[0][2]];
     }
-    return null;
+    let lo = 1;
+    let hi = len - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (samples[mid][0] < gameTime) lo = mid + 1;
+      else hi = mid;
+    }
+    const previous = samples[lo - 1];
+    const sample = samples[lo];
+    return [sample[1] - previous[1], sample[2] - previous[2]];
   }
 
   drawAt(gameTime) {
@@ -324,15 +380,16 @@ class ReplayPlayer {
     if (this.grenadeFilter === "utility" && type !== "smoke" && type !== "molotov") return;
     const color = NADE_COLOR[type] || "#ffffff";
     if (gameTime >= grenade.throw_t && gameTime < grenade.land_t) {
-      const arc = Array.isArray(grenade.arc) ? grenade.arc : [];
+      const arc = cleanMonotonicSeries(grenade.arc);
       const ctx = this.ctx;
       let started = false;
       ctx.save();
       ctx.strokeStyle = color;
       ctx.lineWidth = 1.5;
       ctx.beginPath();
-      for (const sample of arc) {
-        if (!validSample(sample) || sample[0] > gameTime) continue;
+      for (let i = 0; i < arc.length; i += 1) {
+        const sample = arc[i];
+        if (sample[0] > gameTime) break;
         const pixel = this.g2p(sample[1], sample[2]);
         if (!pixel) continue;
         if (started) ctx.lineTo(pixel[0], pixel[1]);
@@ -389,33 +446,25 @@ class ReplayPlayer {
 
   _drawNadeIcon(type, point, color) {
     // There is deliberately no decoy entry in NADE_ICON_SRC.
-    const asset = tintedGrenadeAsset(this._nadeIconSource(type), color);
+    const asset = tintedGrenadeAsset(this._nadeIconSource(type), color, ICON_SHADOW);
     if (!asset || !asset.width || !asset.height) return;
-    const width = NADE_ICON_HEIGHT * asset.width / asset.height;
-    const ctx = this.ctx;
-    ctx.save();
-    ctx.shadowColor = "rgba(0,0,0,.9)";
-    ctx.shadowBlur = 4;
-    ctx.shadowOffsetX = 1;
-    ctx.shadowOffsetY = 1;
-    ctx.drawImage(asset, point[0] - width / 2, point[1] - NADE_ICON_HEIGHT / 2,
-      width, NADE_ICON_HEIGHT);
-    ctx.restore();
+    const scale = NADE_ICON_HEIGHT / asset.height;
+    const drawW = (asset.width + asset.pad * 2) * scale;
+    const drawH = (asset.height + asset.pad * 2) * scale;
+    this.ctx.drawImage(asset.canvas, point[0] - drawW / 2, point[1] - drawH / 2, drawW, drawH);
   }
 
   _drawNadeEffect(type, point, radius, color) {
-    const asset = tintedGrenadeAsset(NADE_EFFECT_SRC[type], color);
+    const asset = tintedGrenadeAsset(NADE_EFFECT_SRC[type], color, EFFECT_SHADOW);
     if (!asset || !asset.width || !asset.height || !finiteNumber(radius) || radius <= 0) return;
     const maxSize = radius * 2;
     const scale = maxSize / Math.max(asset.width, asset.height);
-    const width = asset.width * scale;
-    const height = asset.height * scale;
+    const drawW = (asset.width + asset.pad * 2) * scale;
+    const drawH = (asset.height + asset.pad * 2) * scale;
     const ctx = this.ctx;
     ctx.save();
     ctx.globalAlpha = type === "smoke" ? 0.72 : 0.82;
-    ctx.shadowColor = "rgba(0,0,0,.65)";
-    ctx.shadowBlur = 3;
-    ctx.drawImage(asset, point[0] - width / 2, point[1] - height / 2, width, height);
+    ctx.drawImage(asset.canvas, point[0] - drawW / 2, point[1] - drawH / 2, drawW, drawH);
     ctx.restore();
   }
 

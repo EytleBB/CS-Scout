@@ -8,7 +8,7 @@ Windows 本地版现已打包为独立可执行程序（`CS-Scout.exe`），开�
 
 普通玩家不需要安装 Python 或部署服务器。请从
 [GitHub Releases 页面](https://github.com/EytleBB/CS-Scout/releases) 下载最新
-`CS-Scout-Windows-x64-v2.5.0-alpha.4.zip` 与 `SHA256SUMS.txt`：
+`CS-Scout-Windows-x64-v2.5.0-alpha.5.zip` 与 `SHA256SUMS.txt`：
 
 1. 校验 ZIP 的 SHA-256 散列与 `SHA256SUMS.txt` 一致；
 2. 右键压缩包选择“全部解压”；

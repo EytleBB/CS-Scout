@@ -118,3 +118,38 @@ def test_multi_target_handles_missing_scoreboard_and_inventory():
 
 def test_empty_target_list_returns_empty_mapping():
     assert combat.parse_combat_stats_multi(FakeParser(None, None), _events([]), [], {}) == {}
+
+
+def test_cached_scoreboard_and_item_events_minimize_tick_passes():
+    rounds = _rounds(2)
+    cached_sb = pd.DataFrame([
+        {"steamid": A, "kills_total": 18, "deaths_total": 9},
+        {"steamid": B, "kills_total": 6, "deaths_total": 12},
+    ])
+    # A holds AWP at round 1 freeze_end; B picks up AWP mid-round 2 via item_pickup.
+    inventory = pd.DataFrame([
+        {"tick": 100, "steamid": A, "inventory": ["AWP", "Knife"]},
+        {"tick": 100, "steamid": B, "inventory": ["AK-47"]},
+        {"tick": 300, "steamid": A, "inventory": ["AK-47"]},
+        {"tick": 300, "steamid": B, "inventory": ["AK-47"]},
+    ])
+    events = {
+        "round_end": pd.DataFrame([{"tick": r["end_tick"]} for r in rounds]),
+        "_cached_scoreboard": cached_sb,
+        "item_pickup": pd.DataFrame([
+            {"tick": 345, "user_steamid": B, "item": "awp"},
+        ]),
+        "item_equip": pd.DataFrame(columns=["tick", "user_steamid", "item"]),
+    }
+    parser = FakeParser(None, inventory)
+
+    stats = combat.parse_combat_stats_multi(
+        parser, events, [A, B], _classified([A, B], rounds)
+    )
+
+    assert len(parser.calls) == 1, "cached scoreboard must skip scoreboard parse_ticks"
+    fields, ticks = parser.calls[0]
+    assert fields == ("inventory", "steamid")
+    assert ticks == (100, 300), "event-assisted AWP check should only sample freeze_end ticks"
+    assert stats[A] == {"kd": 2.0, "awp_rounds": 1, "total_rounds": 2}
+    assert stats[B] == {"kd": 0.5, "awp_rounds": 1, "total_rounds": 2}

@@ -31,7 +31,7 @@ def _load_app_version():
             return text
     except OSError:
         pass
-    return "2.5.0-alpha.4"
+    return "2.5.0-alpha.5"
 
 
 APP_VERSION = _load_app_version()
@@ -226,15 +226,18 @@ def _default_parse_workers(cpu_count):
     return max(1, min(4, max(1, int(cpu_count)) // 2))
 
 
-# Fast mode keeps download and parse pressure independently bounded. Parse
-# fan-out scales with the CPU count (two cores per parser, clamped to 1..4) so
-# a many-core machine is not stuck at two parsers; the runtime memory gate in
-# pipeline._memory_safe_parse_workers() still caps it against available RAM.
-# Operators with unusually fast storage/network or more RAM can raise these
-# explicitly.
+# Fast mode keeps download, extraction, and parse pressure independently
+# bounded. Keeping default downloads at 4..6 and disk extraction concurrency at
+# 2 avoids saturating disk I/O and antivirus scanning during live matches while
+# still saturating typical broadband links. Parse fan-out scales with CPU count
+# (two cores per parser, clamped to 1..4) and runs at below-normal OS priority
+# so background parsing yields cleanly to the game.
 _CPU_COUNT = max(1, os.cpu_count() or 1)
 FAST_DOWNLOAD_WORKERS = _worker_count(
-    "CS_SCOUT_FAST_DOWNLOAD_WORKERS", max(6, min(12, _CPU_COUNT * 2)), 32
+    "CS_SCOUT_FAST_DOWNLOAD_WORKERS", max(4, min(6, _CPU_COUNT)), 32
+)
+EXTRACT_CONCURRENCY = _worker_count(
+    "CS_SCOUT_EXTRACT_CONCURRENCY", 2, 8
 )
 _DEFAULT_FAST_PARSE_WORKERS = _default_parse_workers(_CPU_COUNT)
 FAST_PARSE_WORKERS = _worker_count(

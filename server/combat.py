@@ -20,8 +20,7 @@ def _parse_combat_stats(path, steamid):
     sid = str(steamid)
     try:
         p = DemoParser(path)
-        evts = dict(p.parse_events(["round_freeze_end","round_announce_match_start",
-            "round_end","player_death"], other=["tick"]))
+        evts = dict(p.parse_events(parse._PARSE_EVENTS, other=["tick"]))
     except Exception as e:
         log.warning(f"combat parse failed {path}: {e}")
         return None
@@ -44,14 +43,21 @@ def parse_combat_stats_from_context(parser, events, steamid, classified=None):
     # The economy filter is deliberately not applied here: the denominator is
     # every round the player participated in, on both CT and T.
     played = [r for r in classified if r.get("side") in {"CT", "T"}]
-    awp_rounds = _count_awp_hold_rounds(p, played, sid)
+    if _has_awp_item_events(evts):
+        awp_rounds = _count_awp_hold_rounds_with_events(p, evts, played, sid)
+    else:
+        awp_rounds = _count_awp_hold_rounds(p, played, sid)
     return {"kd": kd_val, "awp_rounds": awp_rounds,
             "total_rounds": len(played)}
 
 
 def _scoreboard_frame(parser, events):
     """Read the final scoreboard once for every target in the demo."""
-    re_df = events.get("round_end")
+    if isinstance(events, dict):
+        cached = events.get("_cached_scoreboard")
+        if isinstance(cached, pd.DataFrame) and not cached.empty:
+            return cached
+    re_df = events.get("round_end") if hasattr(events, "get") else None
     if re_df is None:
         return None
     if not isinstance(re_df, pd.DataFrame):
@@ -118,9 +124,26 @@ def _inventory_frame(parser, sample_ticks):
     return df
 
 
-def _awp_rounds_from_frame(frame, sid, tick_round):
+def _has_awp_item_events(events):
+    """Return whether ``events`` carries item pickup/equip tables for fast AWP tracking."""
+    return isinstance(events, dict) and (
+        "item_pickup" in events or "item_equip" in events
+    )
+
+
+def _awp_fe_ticks(played):
+    sample_ticks = []
+    tick_round = {}
+    for r in played:
+        tick = int(r["fe_tick"])
+        sample_ticks.append(tick)
+        tick_round[tick] = r["official_num"]
+    return sample_ticks, tick_round
+
+
+def _awp_held_rounds_from_frame(frame, sid, tick_round):
     if frame is None or frame.empty:
-        return 0
+        return set()
     rows = frame[frame["steamid"] == str(sid)]
     held_rounds = set()
     for tick, inventory in zip(rows["tick"], rows["inventory"]):
@@ -130,7 +153,69 @@ def _awp_rounds_from_frame(frame, sid, tick_round):
             continue
         if round_num is not None and _inventory_contains_awp(inventory):
             held_rounds.add(round_num)
-    return len(held_rounds)
+    return held_rounds
+
+
+def _awp_rounds_from_frame(frame, sid, tick_round):
+    return len(_awp_held_rounds_from_frame(frame, sid, tick_round))
+
+
+def _awp_rounds_from_item_events(events, played_by):
+    """Extract per-target AWP round numbers from item_pickup / item_equip in [fe_tick, end_tick]."""
+    out = {sid: set() for sid in played_by}
+    if not played_by or not hasattr(events, "get"):
+        return out
+    target_sids = set(played_by.keys())
+    spans_by_sid = {
+        sid: sorted(
+            ((int(r["fe_tick"]), int(r["end_tick"]), r["official_num"]) for r in rounds),
+            key=lambda item: item[0],
+        )
+        for sid, rounds in played_by.items()
+    }
+    for event_name in ("item_pickup", "item_equip"):
+        raw = events.get(event_name)
+        if raw is None:
+            continue
+        try:
+            df = raw if isinstance(raw, pd.DataFrame) else pd.DataFrame(raw)
+        except (TypeError, ValueError):
+            continue
+        required = {"tick", "user_steamid", "item"}
+        if df.empty or not required.issubset(df.columns):
+            continue
+        items = df["item"].astype(str).str.lower()
+        awp_mask = items.str.contains("awp", na=False)
+        if not awp_mask.any():
+            continue
+        sub = df.loc[awp_mask]
+        sids = sub["user_steamid"].astype(str)
+        sub = sub.loc[sids.isin(target_sids)]
+        if sub.empty:
+            continue
+        ticks = pd.to_numeric(sub["tick"], errors="coerce")
+        for sid, tick in zip(sub["user_steamid"].astype(str), ticks):
+            if pd.isna(tick):
+                continue
+            t = int(tick)
+            for fe_tick, end_tick, num in spans_by_sid.get(sid, ()):
+                if fe_tick <= t <= end_tick:
+                    out[sid].add(num)
+                    break
+                if t < fe_tick:
+                    break
+    return out
+
+
+def _count_awp_hold_rounds_with_events(parser, events, played, sid):
+    if not played:
+        return 0
+    fe_ticks, tick_round = _awp_fe_ticks(played)
+    fe_held = _awp_held_rounds_from_frame(
+        _inventory_frame(parser, fe_ticks), sid, tick_round
+    )
+    evt_held = _awp_rounds_from_item_events(events, {sid: played}).get(sid, set())
+    return len(fe_held | evt_held)
 
 
 def _count_awp_hold_rounds(parser, played, sid):
@@ -152,6 +237,7 @@ def parse_combat_stats_multi(parser, events, sids, classified_by):
     targets = [str(sid) for sid in dict.fromkeys(sids)]
     scoreboard = _scoreboard_frame(parser, events)
 
+    use_item_events = _has_awp_item_events(events)
     played_by: dict[str, list] = {}
     union_ticks: list[int] = []
     tick_round: dict[int, object] = {}
@@ -161,17 +247,31 @@ def parse_combat_stats_multi(parser, events, sids, classified_by):
             if r.get("side") in {"CT", "T"}
         ]
         played_by[sid] = played
-        ticks, mapping = _awp_sample_ticks(played)
+        ticks, mapping = (
+            _awp_fe_ticks(played) if use_item_events else _awp_sample_ticks(played)
+        )
         for tick in ticks:
             if tick not in tick_round:
                 union_ticks.append(tick)
                 tick_round[tick] = mapping[tick]
 
     inventory = _inventory_frame(parser, union_ticks)
+    evt_held_by = (
+        _awp_rounds_from_item_events(events, played_by)
+        if use_item_events
+        else {}
+    )
     return {
         sid: {
             "kd": _kd_from_frame(scoreboard, sid),
-            "awp_rounds": _awp_rounds_from_frame(inventory, sid, tick_round),
+            "awp_rounds": (
+                len(
+                    _awp_held_rounds_from_frame(inventory, sid, tick_round)
+                    | evt_held_by.get(sid, set())
+                )
+                if use_item_events
+                else _awp_rounds_from_frame(inventory, sid, tick_round)
+            ),
             "total_rounds": len(played_by[sid]),
         }
         for sid in targets

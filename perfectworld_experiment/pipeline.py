@@ -42,9 +42,36 @@ DEFAULT_OUTPUT_DIR = Path(os.getenv(
 DEFAULT_COMBAT_STATS = {"kd": 0.0, "awp_rate": 0.0}
 PWA_DISCOVERY_WORKERS = 5
 PWA_DOWNLOAD_WORKERS = 6
-PWA_PARSE_WORKERS = 2
+
+
+def _default_parse_workers(cpu_count: int) -> int:
+    """Two cores per parser; clamp to 1..4 so many-core CPUs stay responsive."""
+    return max(1, min(4, max(1, int(cpu_count)) // 2))
+
+
+PWA_PARSE_WORKERS = _default_parse_workers(os.cpu_count() or 1)
 PWA_PARSE_MEMORY_PER_WORKER_MB = 2048
 PWA_PARSE_MEMORY_RESERVE_MB = 768
+
+
+def _lower_worker_process_priority() -> None:
+    """Lower parse worker OS priority so foreground games stay smooth."""
+    try:
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            below_normal = 0x00004000
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.GetCurrentProcess.argtypes = []
+            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+            kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel32.SetPriorityClass.restype = wintypes.BOOL
+            kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), below_normal)
+        elif hasattr(os, "nice"):
+            os.nice(5)
+    except Exception:
+        pass
 
 
 class AnalysisCancelled(RuntimeError):
@@ -266,6 +293,189 @@ def _parse_player_output(
     payload["platform"] = "perfectworld"
     payload["demos_found"] = demos_found
     player_path = Path(result_dir) / f"player_{domain}.json"
+    _write_json_atomic(player_path, payload)
+    result = {
+        "username": player.nickname,
+        "domain": domain,
+        "player_json": str(player_path),
+        "combat_stats": cstats,
+        "demos_found": demos_found,
+        "round_count": payload["round_count"],
+    }
+    return player_index, result, None
+
+
+def _parse_single_target_demo(
+    dem_file: str,
+    steamid: str,
+    start_s: float,
+    end_s: float,
+    parse,
+    combat,
+) -> tuple[list[dict], dict | None]:
+    if hasattr(parse, "parse_demo_with_context") and hasattr(
+        combat, "parse_combat_stats_from_context"
+    ):
+        try:
+            records, parser, events, classified = _call_with_window(
+                parse.parse_demo_with_context,
+                dem_file,
+                steamid,
+                window_start_s=start_s,
+                window_end_s=end_s,
+            )
+        except Exception:
+            records, parser, events, classified = [], None, None, None
+        try:
+            stats = (
+                combat.parse_combat_stats_from_context(
+                    parser, events, steamid, classified
+                )
+                if parser is not None and events is not None
+                else None
+            )
+        except Exception:
+            stats = None
+        return list(records or []), stats
+
+    try:
+        records = _call_with_window(
+            parse.parse_demo,
+            dem_file,
+            steamid,
+            window_start_s=start_s,
+            window_end_s=end_s,
+        ) or []
+    except Exception:
+        records = []
+    try:
+        stats = combat.parse_combat_stats(dem_file, steamid)
+    except Exception:
+        stats = None
+    return list(records), stats
+
+
+def _parse_demo_group_worker(
+    dem_file: str,
+    targets: tuple[tuple[int, str, int, int], ...],
+    window_start_s: float = 0.0,
+    window_end_s: float | None = None,
+) -> list[dict[str, object]]:
+    """Picklable worker: decode one demo once for every player sharing it."""
+    start_s, end_s = _normalize_time_window(window_start_s, window_end_s)
+    combat, _maps, parse, _player_json = _load_cs_scout_modules()
+
+    if (
+        len(targets) > 1
+        and hasattr(parse, "parse_demo_multi")
+        and hasattr(combat, "parse_combat_stats_multi")
+    ):
+        steamids = [steamid for _idx, steamid, _d_order, _f_order in targets]
+        records_by: dict[str, list] = {}
+        stats_by: dict[str, dict | None] = {}
+        parser = None
+        events = None
+        classified_by: dict[str, list] = {}
+        try:
+            records_by, parser, events, classified_by = _call_with_window(
+                parse.parse_demo_multi,
+                dem_file,
+                steamids,
+                window_start_s=start_s,
+                window_end_s=end_s,
+            )
+        except Exception:
+            records_by = {}
+            parser = None
+            events = None
+            classified_by = {}
+        if parser is not None and events is not None:
+            try:
+                stats_by = combat.parse_combat_stats_multi(
+                    parser, events, steamids, classified_by
+                )
+            except Exception:
+                stats_by = {}
+        return [
+            {
+                "player_index": player_index,
+                "demo_order": demo_order,
+                "file_order": file_order,
+                "dem_file": dem_file,
+                "records": list(records_by.get(str(steamid)) or []),
+                "combat_stats": stats_by.get(str(steamid)),
+            }
+            for player_index, steamid, demo_order, file_order in targets
+        ]
+
+    produced: list[dict[str, object]] = []
+    for player_index, steamid, demo_order, file_order in targets:
+        records, stats = _parse_single_target_demo(
+            dem_file, steamid, start_s, end_s, parse, combat
+        )
+        produced.append({
+            "player_index": player_index,
+            "demo_order": demo_order,
+            "file_order": file_order,
+            "dem_file": dem_file,
+            "records": records,
+            "combat_stats": stats,
+        })
+    return produced
+
+
+def _finalize_player_output(
+    player_index: int,
+    player: PerfectWorldPlayer,
+    entries: list[dict[str, object]],
+    normalized_map: str,
+    result_dir: Path,
+    demos_found: int,
+    start_s: float,
+    end_s: float,
+    combat,
+    player_json,
+) -> tuple[int, dict[str, object] | None, dict[str, str] | None]:
+    """Assemble one player's parsed demo entries in deterministic order."""
+    rounds: list[dict] = []
+    parsed_stats: list[dict] = []
+    parsed_demo_count = 0
+    for entry in sorted(
+        entries, key=lambda item: (int(item["demo_order"]), int(item["file_order"]))
+    ):
+        stats = entry.get("combat_stats")
+        if stats is not None:
+            parsed_stats.append(stats)
+        records = entry.get("records") or []
+        if not records:
+            continue
+        for record in records:
+            record["official_num"] += parsed_demo_count * 1000
+        rounds.extend(records)
+        parsed_demo_count += 1
+
+    if not rounds:
+        return player_index, None, {
+            "username": player.nickname,
+            "reason": "历史 Demo 中没有解析出可用回合",
+        }
+
+    cstats = combat.aggregate_combat_stats(parsed_stats) or DEFAULT_COMBAT_STATS.copy()
+    domain = f"pwa_{player.steamid}"
+    payload = _call_with_window(
+        player_json.build,
+        player.nickname,
+        domain,
+        player.steamid,
+        normalized_map,
+        rounds,
+        cstats,
+        window_start_s=start_s,
+        window_end_s=end_s,
+    )
+    payload["platform"] = "perfectworld"
+    payload["demos_found"] = demos_found
+    player_path = result_dir / f"player_{domain}.json"
     _write_json_atomic(player_path, payload)
     result = {
         "username": player.nickname,
@@ -871,6 +1081,7 @@ def run_roster(
 
     result_by_index: dict[int, dict[str, object]] = {}
     completed_players = 0
+    combat_mod, _maps_mod, _parse_mod, player_json_mod = _load_cs_scout_modules()
 
     def accept_parse_result(parsed, *, emitted_build_step: bool = False):
         nonlocal completed_players
@@ -886,55 +1097,131 @@ def run_roster(
         completed_players += 1
         emit(f"玩家侦察数据生成完成（{completed_players}/{len(parse_jobs)}）…")
 
+    # Deduplicate parse work by extracted .dem file so premade/shared matches
+    # are decoded once via parse_demo_multi instead of once per player.
+    player_parse_state: dict[int, dict[str, object]] = {}
+    dem_file_targets: dict[str, list[tuple[int, str, int, int]]] = {}
+    for index, player, demos_and_files, demos_found in parse_jobs:
+        file_count = 0
+        for demo_order, (_match_id, dem_files) in enumerate(demos_and_files):
+            for file_order, dem_file in enumerate(dem_files):
+                dem_file_targets.setdefault(dem_file, []).append(
+                    (index, player.steamid, demo_order, file_order)
+                )
+                file_count += 1
+        player_parse_state[index] = {
+            "player": player,
+            "demos_found": demos_found,
+            "total_files": file_count,
+            "done_files": 0,
+            "entries": [],
+            "finalized": False,
+        }
+        if file_count == 0:
+            player_parse_state[index]["finalized"] = True
+            accept_parse_result((
+                index,
+                None,
+                {
+                    "username": player.nickname,
+                    "reason": "历史 Demo 中没有解析出可用回合",
+                },
+            ))
+
+    dem_groups = [
+        (dem_file, tuple(targets))
+        for dem_file, targets in dem_file_targets.items()
+    ]
+
+    def handle_group_entries(
+        targets: tuple[tuple[int, str, int, int], ...],
+        produced: list[dict[str, object]] | None,
+        *,
+        emit_progress_step: bool = True,
+    ) -> None:
+        by_player: dict[int, dict[str, object]] = {}
+        for item in produced or ():
+            if isinstance(item, dict) and item.get("player_index") is not None:
+                by_player[int(item["player_index"])] = item
+        for player_index, _sid, demo_order, file_order in targets:
+            pstate = player_parse_state[player_index]
+            entry = by_player.get(player_index) or {
+                "player_index": player_index,
+                "demo_order": demo_order,
+                "file_order": file_order,
+                "dem_file": "",
+                "records": [],
+                "combat_stats": None,
+            }
+            pstate["entries"].append(entry)
+            pstate["done_files"] = int(pstate["done_files"]) + 1
+            if emit_progress_step:
+                emit_player(
+                    player_index,
+                    4,
+                    f"解析 Demo {pstate['done_files']}/{pstate['total_files']}…",
+                )
+            if (
+                not pstate["finalized"]
+                and int(pstate["done_files"]) >= int(pstate["total_files"])
+            ):
+                pstate["finalized"] = True
+                emit_player(player_index, 5, "生成回放数据…")
+                finalized = _finalize_player_output(
+                    player_index,
+                    pstate["player"],
+                    pstate["entries"],
+                    normalized_map,
+                    result_dir,
+                    int(pstate["demos_found"]),
+                    start_s,
+                    end_s,
+                    combat_mod,
+                    player_json_mod,
+                )
+                accept_parse_result(finalized, emitted_build_step=True)
+
     if parse_worker_count == 1:
-        for index, player, demos_and_files, demos_found in parse_jobs:
+        for dem_file, targets in dem_groups:
             _raise_if_cancelled(cancel_event)
-            accept_parse_result(
-                _parse_player_output(
-                    index, player, demos_and_files, normalized_map,
-                    str(result_dir), demos_found,
-                    start_s, end_s,
-                    progress_step_cb=lambda step, msg, _idx=index: emit_player(
-                        _idx, step, msg
-                    ),
-                ),
-                emitted_build_step=True,
-            )
-    elif parse_jobs:
-        for index, _player, demos_and_files, _demos_found in parse_jobs:
-            total_dem = max(
-                1, sum(len(files) for _, files in demos_and_files) or len(demos_and_files)
-            )
-            emit_player(index, 4, f"解析 Demo 1/{total_dem}…")
+            for player_index, _sid, _d_order, _f_order in targets:
+                pstate = player_parse_state[player_index]
+                next_num = min(int(pstate["total_files"]), int(pstate["done_files"]) + 1)
+                emit_player(
+                    player_index,
+                    4,
+                    f"解析 Demo {next_num}/{pstate['total_files']}…",
+                )
+            produced = _parse_demo_group_worker(dem_file, targets, start_s, end_s)
+            handle_group_entries(targets, produced, emit_progress_step=False)
+    elif dem_groups:
+        for index, pstate in player_parse_state.items():
+            if not pstate["finalized"]:
+                emit_player(index, 4, f"解析 Demo 1/{max(1, int(pstate['total_files']))}…")
         with ProcessPoolExecutor(
-            max_workers=min(parse_worker_count, len(parse_jobs)),
+            max_workers=min(parse_worker_count, len(dem_groups)),
             mp_context=multiprocessing.get_context("spawn"),
+            initializer=_lower_worker_process_priority,
         ) as parse_pool:
             parse_futures = {
                 parse_pool.submit(
-                    _parse_player_output,
-                    index,
-                    player,
-                    demos_and_files,
-                    normalized_map,
-                    str(result_dir),
-                    demos_found,
+                    _parse_demo_group_worker,
+                    dem_file,
+                    targets,
                     start_s,
                     end_s,
-                ): (index, player)
-                for index, player, demos_and_files, demos_found in parse_jobs
+                ): (dem_file, targets)
+                for dem_file, targets in dem_groups
             }
             try:
                 for future in as_completed(parse_futures):
                     _raise_if_cancelled(cancel_event)
-                    index, player = parse_futures[future]
+                    _dem_file, targets = parse_futures[future]
                     try:
-                        accept_parse_result(future.result())
+                        produced = future.result()
                     except Exception:
-                        accept_parse_result((index, None, {
-                            "username": player.nickname,
-                            "reason": "Demo 并行解析失败",
-                        }))
+                        produced = []
+                    handle_group_entries(targets, produced, emit_progress_step=True)
             finally:
                 if cancel_event is not None and cancel_event.is_set():
                     for future in parse_futures:
