@@ -124,6 +124,7 @@ def test_cs_scout_spec_asset_and_hiddenimport_contracts():
     for required_import in (
         "tray",
         "demoparser2",
+        "polars",
         "cryptography",
         "websocket",
         "flask",
@@ -134,6 +135,9 @@ def test_cs_scout_spec_asset_and_hiddenimport_contracts():
         "urllib3",
     ):
         assert required_import in hiddenimports
+
+    for token in ("_polars_runtime_32", "collect_submodules", "copy_metadata"):
+        assert token in spec_text, f"cs-scout.spec missing Polars runtime hook token: {token}"
 
     for required_data in (
         "VERSION",
@@ -193,6 +197,9 @@ def test_build_and_verify_scripts_contracts():
     assert "Verify-Windows-Package.ps1" in verify_text
     assert "CS_SCOUT_HEADLESS_SMOKE" in verify_text
     assert "Shell_NotifyIconW" in verify_text
+    assert "_polars_runtime" in build_text
+    assert "_polars_runtime" in verify_text
+    assert "verify_parser_runtime" in verify_text
 
 
 def test_ci_workflow_has_test_matrix_and_windows_exe_job():

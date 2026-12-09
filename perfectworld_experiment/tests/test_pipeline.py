@@ -670,3 +670,43 @@ def test_roster_pipeline_shares_multi_target_parse_for_shared_match(tmp_path, mo
     assert set(multi_calls[0][1]) == {"76561198111111111", "76561198222222222"}
     assert len(combat_multi_calls) == 1
     assert [r["username"] for r in summary["results"]] == ["Alpha", "Bravo"]
+
+
+def test_parse_demo_group_worker_catches_non_exit_base_exception(monkeypatch):
+    class _FakePanicException(BaseException):
+        pass
+
+    def panicking_multi(*_args, **_kwargs):
+        raise _FakePanicException("called unwrap on No module named 'polars'")
+
+    def panicking_single(*_args, **_kwargs):
+        raise _FakePanicException("called unwrap on No module named 'polars'")
+
+    fake_parse = SimpleNamespace(
+        parse_demo_multi=panicking_multi,
+        parse_demo_with_context=panicking_single,
+    )
+    fake_combat = SimpleNamespace(
+        parse_combat_stats_multi=lambda *_a, **_kw: {},
+        parse_combat_stats_from_context=lambda *_a, **_kw: None,
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "_load_cs_scout_modules",
+        lambda: (fake_combat, SimpleNamespace(), fake_parse, SimpleNamespace()),
+    )
+
+    multi_entries = pipeline._parse_demo_group_worker(
+        "shared.dem",
+        ((0, "76561198111111111", 0, 0), (1, "76561198222222222", 0, 0)),
+    )
+    assert len(multi_entries) == 2
+    assert all(entry["records"] == [] and entry["combat_stats"] is None for entry in multi_entries)
+
+    single_entries = pipeline._parse_demo_group_worker(
+        "single.dem",
+        ((0, "76561198111111111", 0, 0),),
+    )
+    assert len(single_entries) == 1
+    assert single_entries[0]["records"] == []
+    assert single_entries[0]["combat_stats"] is None

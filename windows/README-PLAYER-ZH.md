@@ -16,9 +16,9 @@
 ## 二、下载和解压
 
 1. 在 GitHub Releases 页面下载
-   `CS-Scout-Windows-x64-v2.5.0-alpha.5.zip` Windows 发布包。
+   `CS-Scout-Windows-x64-v2.5.0-alpha.6.zip` Windows 发布包。
 2. 同时下载 `SHA256SUMS.txt`，在 ZIP 所在目录运行
-   `Get-FileHash -Algorithm SHA256 .\CS-Scout-Windows-x64-v2.5.0-alpha.5.zip`，确认结果与
+   `Get-FileHash -Algorithm SHA256 .\CS-Scout-Windows-x64-v2.5.0-alpha.6.zip`，确认结果与
    校验文件中的 64 位散列完全相同；不同就不要运行。
 3. 不要下载 GitHub 自动生成的 `Source code (zip)` 或 `Source code (tar.gz)`；它们不含打包好的可执行程序和雷达地图。
 4. 右键 ZIP，选择“全部解压”。不要直接在压缩包预览窗口里运行 `CS-Scout.exe`。
@@ -85,7 +85,7 @@
 点击或双击右下角系统托盘里的 `CS-Scout` 图标，或右键选择“打开 CS-Scout”即可重新打开。
 
 ### 5E 显示“未开启监听”或“未启动”
-这是 v2.5.0-alpha.5 的正常待命状态。请按页面提示点击“打开 5E”或“重启 5E”，并在弹出 Windows UAC 确认时允许启动。
+这是 v2.5.0-alpha.6 的正常待命状态。请按页面提示点击“打开 5E”或“重启 5E”，并在弹出 Windows UAC 确认时允许启动。
 
 ### 提示可用磁盘不足 9 GB / 16 GB
 - 低于 16 GB 时会记录警告提醒；建议先使用“普通”模式并把每人 Demo 数设为 1–2。

@@ -341,13 +341,13 @@ def test_config_frozen_bundle_root_and_version_resolution(monkeypatch, tmp_path)
     import importlib
     from pathlib import Path
 
-    assert config.APP_VERSION == "2.5.0-alpha.5"
+    assert config.APP_VERSION == "2.5.0-alpha.6"
     assert config.IS_FROZEN is False
     assert config.BUNDLE_ROOT == Path(config.__file__).resolve().parent.parent
 
     meipass = tmp_path / "_internal"
     (meipass / "server" / "data").mkdir(parents=True)
-    (meipass / "VERSION").write_text("2.5.0-alpha.5\n", encoding="utf-8")
+    (meipass / "VERSION").write_text("2.5.0-alpha.6\n", encoding="utf-8")
 
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "_MEIPASS", str(meipass), raising=False)
@@ -357,11 +357,11 @@ def test_config_frozen_bundle_root_and_version_resolution(monkeypatch, tmp_path)
         assert reloaded.BUNDLE_ROOT == meipass
         assert Path(reloaded.BASE_DIR) == meipass / "server"
         assert Path(reloaded.DATA_DIR) == meipass / "server" / "data"
-        assert reloaded.APP_VERSION == "2.5.0-alpha.5"
+        assert reloaded.APP_VERSION == "2.5.0-alpha.6"
 
-        # Missing VERSION falls back cleanly to 2.5.0-alpha.5
+        # Missing VERSION falls back cleanly to 2.5.0-alpha.6
         (meipass / "VERSION").unlink()
-        assert reloaded._load_app_version() == "2.5.0-alpha.5"
+        assert reloaded._load_app_version() == "2.5.0-alpha.6"
     finally:
         monkeypatch.undo()
         importlib.reload(config)

@@ -58,6 +58,7 @@ hiddenimports = [
     "perfectworld_experiment.watch_stage",
     "perfectworld_experiment.web_server",
     "demoparser2",
+    "polars",
     "cryptography",
     "websocket",
     "flask",
@@ -68,12 +69,43 @@ hiddenimports = [
     "urllib3",
 ]
 
+import importlib.util
+from PyInstaller.utils.hooks import (
+    collect_dynamic_libs,
+    collect_submodules,
+    copy_metadata,
+)
+
+polars_datas = []
+polars_binaries = []
+polars_hiddenimports = []
+
+try:
+    polars_datas.extend(copy_metadata("polars"))
+except Exception:
+    pass
+if importlib.util.find_spec("polars") is not None:
+    polars_binaries.extend(collect_dynamic_libs("polars"))
+
+for runtime_pkg, dist_name in (
+    ("_polars_runtime_32", "polars-runtime-32"),
+    ("_polars_runtime_64", "polars-runtime-64"),
+    ("_polars_runtime_compat", "polars-runtime-compat"),
+):
+    if importlib.util.find_spec(runtime_pkg) is not None:
+        polars_hiddenimports.extend(collect_submodules(runtime_pkg))
+        polars_binaries.extend(collect_dynamic_libs(runtime_pkg))
+        try:
+            polars_datas.extend(copy_metadata(dist_name))
+        except Exception:
+            pass
+
 a = Analysis(
     [str(repo_root / "windows" / "launcher.py")],
     pathex=[str(repo_root), str(repo_root / "server"), str(repo_root / "windows")],
-    binaries=[],
-    datas=datas,
-    hiddenimports=hiddenimports,
+    binaries=polars_binaries,
+    datas=datas + polars_datas,
+    hiddenimports=hiddenimports + polars_hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

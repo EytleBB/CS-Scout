@@ -2214,6 +2214,8 @@ class AutoScoutService:
                         max_demos,
                         **run_kwargs,
                     )
+                except (KeyboardInterrupt, SystemExit, GeneratorExit):
+                    raise
                 except AnalysisCancelled:
                     self._analysis_cancel.clear()
                     self._update(
@@ -2221,8 +2223,11 @@ class AutoScoutService:
                         message="分析已取消，可重新开始",
                     )
                     continue
-                except Exception as exc:
-                    # Protocol errors are deliberately sanitized by lower layers.
+                except BaseException as exc:
+                    # Protocol errors are deliberately sanitized by lower layers;
+                    # catching BaseException also ensures PyO3 PanicException cannot
+                    # kill the watcher thread while leaving phase stuck on "analyzing".
+                    log.exception("Automatic Perfect World scouting failed")
                     self._update(phase="error", message=f"自动侦察失败：{exc}")
                     self._retry_match_id = match_key
                     self._retry_after = time.monotonic() + 30.0

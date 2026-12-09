@@ -415,6 +415,19 @@ function Assert-StagedExeRelease([string]$PackageRoot) {
         Assert-True ((Read-Utf8Text $iconPath) -match '(?i)<svg\b') "Bundled icon is not valid SVG: $iconFile"
     }
     Assert-X86Executable (Join-Path $internalDir "perfectworld_experiment\native\bin\PwaSwapBridge.exe")
+
+    $polarsDistInfo = @(Get-ChildItem -LiteralPath $internalDir -Directory -Filter "polars-*.dist-info" -Force -ErrorAction SilentlyContinue)
+    Assert-True ($polarsDistInfo.Count -ge 1) "Missing bundled Polars metadata (polars-*.dist-info) in _internal."
+
+    $polarsNativePyds = @(
+        Get-ChildItem -LiteralPath $internalDir -Recurse -File -Filter "_polars_runtime*.pyd" -Force -ErrorAction SilentlyContinue
+    ) + @(
+        Get-ChildItem -LiteralPath (Join-Path $internalDir "polars") -Recurse -File -Filter "polars*.pyd" -Force -ErrorAction SilentlyContinue
+    )
+    Assert-True ($polarsNativePyds.Count -ge 1) "Missing bundled Polars native runtime (.pyd) in _internal."
+    foreach ($pyd in $polarsNativePyds) {
+        Assert-True ($pyd.Length -gt 0) "Bundled Polars native runtime is empty: $($pyd.FullName)"
+    }
 }
 
 function Invoke-ExeSmokeTest([string]$PackageRoot, [string]$SmokeWorkRoot) {

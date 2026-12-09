@@ -1,14 +1,17 @@
 import logging
 import math
 import os
+import pickle
 import sys
 import types
 
 import numpy as np
 import pandas as pd
+import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import combat
 import parse
 
 
@@ -161,3 +164,52 @@ def test_death_parser_requires_a_finite_tick_column():
         "765",
     )
     assert result == {1: 0.125}
+
+
+class _FakePanicException(BaseException):
+    """Simulates pyo3_runtime.PanicException (inherits BaseException, not Exception)."""
+
+
+class _PanickingDemoParser:
+    def parse_events(self, names, other):
+        raise _FakePanicException("called `Result::unwrap()` on an `Err` value: No module named 'polars'")
+
+
+class _InterruptingDemoParser:
+    def parse_events(self, names, other):
+        raise KeyboardInterrupt()
+
+
+def test_parse_converts_non_exit_base_exception_to_picklable_runtime_error(monkeypatch):
+    _install_demo_parser(monkeypatch, _PanickingDemoParser())
+
+    with pytest.raises(RuntimeError, match="_FakePanicException") as exc_info:
+        parse.parse_demo_with_context("panic.dem", "765")
+    # Pickling must succeed across ProcessPoolExecutor boundaries.
+    roundtripped = pickle.loads(pickle.dumps(exc_info.value))
+    assert "_FakePanicException" in str(roundtripped)
+
+    with pytest.raises(RuntimeError, match="_FakePanicException") as multi_exc_info:
+        parse.parse_demo_multi("panic.dem", ["765", "888"])
+    pickle.loads(pickle.dumps(multi_exc_info.value))
+
+
+def test_parse_demo_and_combat_isolate_base_exception_but_propagate_interrupt(monkeypatch, caplog):
+    _install_demo_parser(monkeypatch, _PanickingDemoParser())
+    with caplog.at_level(logging.WARNING, logger="parse"):
+        assert parse.parse_demo("panic.dem", "765") == []
+    assert "parse_demo failed panic.dem" in caplog.text
+
+    monkeypatch.setattr(combat, "DemoParser", lambda _path: _PanickingDemoParser())
+    with caplog.at_level(logging.WARNING, logger="combat"):
+        assert combat.parse_combat_stats("panic.dem", "765") is None
+    assert "combat parse failed panic.dem" in caplog.text
+
+    _install_demo_parser(monkeypatch, _InterruptingDemoParser())
+    with pytest.raises(KeyboardInterrupt):
+        parse.parse_demo_with_context("interrupt.dem", "765")
+    with pytest.raises(KeyboardInterrupt):
+        parse.parse_demo("interrupt.dem", "765")
+    monkeypatch.setattr(combat, "DemoParser", lambda _path: _InterruptingDemoParser())
+    with pytest.raises(KeyboardInterrupt):
+        combat.parse_combat_stats("interrupt.dem", "765")

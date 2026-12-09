@@ -252,6 +252,8 @@ foreach ($bundled in @(
     "PwaSwapBridge.exe",
     "PwaSwapBridge.cs",
     "demoparser2",
+    "polars",
+    "_polars_runtime_32",
     "cryptography",
     "websocket"
 )) {
@@ -284,6 +286,7 @@ Assert-True ($launcherScript -match '/readyz') "launcher.py must poll /readyz."
 Assert-True ($launcherScript -match 'CS_SCOUT_LOCAL_MODE') "launcher.py must enable CS_SCOUT_LOCAL_MODE=1."
 Assert-True ($launcherScript -match 'CS_SCOUT_5E_AUTO_LAUNCH') "launcher.py must configure CS_SCOUT_5E_AUTO_LAUNCH=0."
 Assert-True ($launcherScript -match 'CS_SCOUT_HEADLESS_SMOKE') "launcher.py must support CS_SCOUT_HEADLESS_SMOKE."
+Assert-True ($launcherScript -match 'verify_parser_runtime') "launcher.py must verify parser runtime in smoke mode."
 Assert-True ($launcherScript -match 'RotatingFileHandler') "launcher.py must configure RotatingFileHandler."
 
 Assert-True ($trayScript -match 'Shell_NotifyIconW') "tray.py must use Shell_NotifyIconW."
@@ -320,6 +323,17 @@ if (-not [string]::IsNullOrWhiteSpace($StagedDir)) {
     Assert-True (Test-Path -LiteralPath $internal -PathType Container) "Staged _internal directory is missing."
     Assert-NonEmptyFile (Join-Path $internal "VERSION") "_internal\VERSION"
     Assert-NonEmptyFile (Join-Path $internal "perfectworld_experiment\native\bin\PwaSwapBridge.exe") "_internal\perfectworld_experiment\native\bin\PwaSwapBridge.exe"
+    $polarsDistInfo = @(Get-ChildItem -LiteralPath $internal -Directory -Filter "polars-*.dist-info" -Force -ErrorAction SilentlyContinue)
+    Assert-True ($polarsDistInfo.Count -ge 1) "Staged _internal is missing polars-*.dist-info metadata."
+    $polarsNativePyds = @(
+        Get-ChildItem -LiteralPath $internal -Recurse -File -Filter "_polars_runtime*.pyd" -Force -ErrorAction SilentlyContinue
+    ) + @(
+        Get-ChildItem -LiteralPath (Join-Path $internal "polars") -Recurse -File -Filter "polars*.pyd" -Force -ErrorAction SilentlyContinue
+    )
+    Assert-True ($polarsNativePyds.Count -ge 1) "Staged _internal is missing Polars native runtime (.pyd)."
+    foreach ($pyd in $polarsNativePyds) {
+        Assert-True ($pyd.Length -gt 0) "Staged Polars native runtime is empty: $($pyd.FullName)"
+    }
     foreach ($map in $maps) {
         Assert-MapMetadata (Join-Path $internal "server\data\maps\$map\meta.json") "_internal\server\data\maps\$map\meta.json"
         Assert-PngFile (Join-Path $internal "server\data\maps\$map\radar.png") "_internal\server\data\maps\$map\radar.png"

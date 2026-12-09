@@ -610,11 +610,14 @@ def _inspect_one_demo(
         if not rounds:
             raise LocalDemoError(f"Demo 中没有可用回合：{display_name}")
         players = _collect_demo_players(parser, rounds, display_name)
-    except LocalDemoError:
+    except (KeyboardInterrupt, SystemExit, GeneratorExit, LocalDemoError):
         raise
     except Exception as exc:
         log.warning("Could not inspect local demo %s: %s", path, exc)
         raise LocalDemoError(f"无法读取 Demo 文件：{display_name}") from exc
+    except BaseException as exc:
+        log.warning("Could not inspect local demo %s: %s", path, exc)
+        raise LocalDemoError(f"无法读取 Demo 文件：{display_name}") from None
 
     return {
         "name": display_name,
@@ -1013,9 +1016,9 @@ def run_local_demos_multi(
             combat_map = combat.parse_combat_stats_multi(
                 parser, evts, steamids, classified_by
             )
-        except pipeline.AnalysisCancelled:
+        except (KeyboardInterrupt, SystemExit, GeneratorExit, pipeline.AnalysisCancelled):
             raise
-        except Exception as exc:
+        except BaseException as exc:
             log.warning("Local demo parse failed for %s: %s", path, exc, exc_info=True)
             continue
 

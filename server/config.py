@@ -31,7 +31,7 @@ def _load_app_version():
             return text
     except OSError:
         pass
-    return "2.5.0-alpha.5"
+    return "2.5.0-alpha.6"
 
 
 APP_VERSION = _load_app_version()

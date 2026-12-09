@@ -7,6 +7,8 @@ import config
 
 log = logging.getLogger("parse")
 
+_NON_CATCHABLE_BASE = (KeyboardInterrupt, SystemExit, GeneratorExit)
+
 _PARSE_EVENTS = [
     "round_freeze_end",
     "round_announce_match_start",
@@ -652,54 +654,64 @@ def parse_demo_with_context(
         window_start_s, window_end_s
     )
     sid = str(target_steamid)
-    p = DemoParser(path)
-    evts = dict(p.parse_events(_PARSE_EVENTS, other=["tick"]))
-    rounds = get_round_table(evts)
-    if not rounds:
-        log.warning("parse_demo failed %s: no valid round table", path)
-        return [], p, evts, []
+    try:
+        p = DemoParser(path)
+        evts = dict(p.parse_events(_PARSE_EVENTS, other=["tick"]))
+        rounds = get_round_table(evts)
+        if not rounds:
+            log.warning("parse_demo failed %s: no valid round table", path)
+            return [], p, evts, []
 
-    tick_frame = _parse_combined_tick_frame(
-        p, rounds, evts, {sid}, start_off, end_off
-    )
-    classified = classify_rounds_from_frame(rounds, tick_frame, {sid})
-    has_pos_cols = {"tick", "steamid", "X", "Y"}.issubset(tick_frame.columns)
-    if has_pos_cols:
-        positions = positions_from_frame(
-            tick_frame, classified, sid, window_start_s=start_s, window_end_s=end_s
+        tick_frame = _parse_combined_tick_frame(
+            p, rounds, evts, {sid}, start_off, end_off
         )
-    else:
-        positions = parse_positions(
+        classified = classify_rounds_from_frame(rounds, tick_frame, {sid})
+        has_pos_cols = {"tick", "steamid", "X", "Y"}.issubset(tick_frame.columns)
+        if has_pos_cols:
+            positions = positions_from_frame(
+                tick_frame, classified, sid, window_start_s=start_s, window_end_s=end_s
+            )
+        else:
+            positions = parse_positions(
+                p, classified, sid, window_start_s=start_s, window_end_s=end_s
+            )
+        nades = parse_grenades_for_rounds(
             p, classified, sid, window_start_s=start_s, window_end_s=end_s
         )
-    nades = parse_grenades_for_rounds(
-        p, classified, sid, window_start_s=start_s, window_end_s=end_s
-    )
-    death_records = _parse_death_records(
-        evts, classified, sid, window_start_s=start_s, window_end_s=end_s
-    )
-    deaths = {num: dt for num, (dt, _tick) in death_records.items()}
-    pre_window_ticks = {
-        num: tick for num, (dt, tick) in death_records.items() if dt < start_s
-    }
-    if pre_window_ticks:
-        death_positions = (
-            _death_positions_from_frame(tick_frame, {sid: pre_window_ticks}).get(sid, {})
-            if has_pos_cols
-            else _extract_death_positions(p, {sid: pre_window_ticks}).get(sid, {})
+        death_records = _parse_death_records(
+            evts, classified, sid, window_start_s=start_s, window_end_s=end_s
         )
-    else:
-        death_positions = {}
-    out = _merge_records(
-        positions,
-        nades,
-        deaths,
-        death_positions=death_positions,
-        classified=classified,
-        start_off=start_off,
-        end_off=end_off,
-    )
-    return out, p, evts, classified
+        deaths = {num: dt for num, (dt, _tick) in death_records.items()}
+        pre_window_ticks = {
+            num: tick for num, (dt, tick) in death_records.items() if dt < start_s
+        }
+        if pre_window_ticks:
+            death_positions = (
+                _death_positions_from_frame(tick_frame, {sid: pre_window_ticks}).get(sid, {})
+                if has_pos_cols
+                else _extract_death_positions(p, {sid: pre_window_ticks}).get(sid, {})
+            )
+        else:
+            death_positions = {}
+        out = _merge_records(
+            positions,
+            nades,
+            deaths,
+            death_positions=death_positions,
+            classified=classified,
+            start_off=start_off,
+            end_off=end_off,
+        )
+        return out, p, evts, classified
+    except _NON_CATCHABLE_BASE:
+        raise
+    except Exception:
+        raise
+    except BaseException as exc:
+        # Convert PyO3 PanicException (a BaseException, not Exception) into a
+        # picklable RuntimeError without chaining the unpicklable cause.
+        log.exception("Demo parser runtime panic on %s", path)
+        raise RuntimeError(f"Demo parser runtime panic ({type(exc).__name__}): {exc}") from None
 
 
 def parse_demo(path, target_steamid, window_start_s=0.0, window_end_s=None):
@@ -713,7 +725,9 @@ def parse_demo(path, target_steamid, window_start_s=0.0, window_end_s=None):
             window_end_s=end_s,
         )
         return records
-    except Exception as exc:
+    except _NON_CATCHABLE_BASE:
+        raise
+    except BaseException as exc:
         # A single malformed demo must not abort the pipeline for every player.
         log.warning("parse_demo failed %s: %s", path, exc)
         return []
@@ -733,70 +747,78 @@ def parse_demo_multi(path, steamids, window_start_s=0.0, window_end_s=None):
         window_start_s, window_end_s
     )
     targets = [str(sid) for sid in dict.fromkeys(steamids)]
-    p = DemoParser(path)
-    evts = dict(p.parse_events(_PARSE_EVENTS, other=["tick"]))
-    rounds = get_round_table(evts)
-    if not rounds:
-        log.warning("parse_demo_multi failed %s: no valid round table", path)
-        return {sid: [] for sid in targets}, p, evts, {}
+    try:
+        p = DemoParser(path)
+        evts = dict(p.parse_events(_PARSE_EVENTS, other=["tick"]))
+        rounds = get_round_table(evts)
+        if not rounds:
+            log.warning("parse_demo_multi failed %s: no valid round table", path)
+            return {sid: [] for sid in targets}, p, evts, {}
 
-    tick_frame = _parse_combined_tick_frame(
-        p, rounds, evts, set(targets), start_off, end_off
-    )
-    has_pos_cols = {"tick", "steamid", "X", "Y"}.issubset(tick_frame.columns)
-    grenade_frame = load_grenade_frame(p)
+        tick_frame = _parse_combined_tick_frame(
+            p, rounds, evts, set(targets), start_off, end_off
+        )
+        has_pos_cols = {"tick", "steamid", "X", "Y"}.issubset(tick_frame.columns)
+        grenade_frame = load_grenade_frame(p)
 
-    positions_by: dict[str, list] = {}
-    nades_by: dict[str, dict] = {}
-    deaths_by: dict[str, dict] = {}
-    classified_by: dict[str, list] = {}
-    pre_window_ticks_by_sid: dict[str, dict[int, int]] = {}
-    for sid in targets:
-        classified = classify_rounds_from_frame(rounds, tick_frame, {sid})
-        classified_by[sid] = classified
-        if has_pos_cols:
-            positions_by[sid] = positions_from_frame(
-                tick_frame, classified, sid, window_start_s=start_s, window_end_s=end_s
+        positions_by: dict[str, list] = {}
+        nades_by: dict[str, dict] = {}
+        deaths_by: dict[str, dict] = {}
+        classified_by: dict[str, list] = {}
+        pre_window_ticks_by_sid: dict[str, dict[int, int]] = {}
+        for sid in targets:
+            classified = classify_rounds_from_frame(rounds, tick_frame, {sid})
+            classified_by[sid] = classified
+            if has_pos_cols:
+                positions_by[sid] = positions_from_frame(
+                    tick_frame, classified, sid, window_start_s=start_s, window_end_s=end_s
+                )
+            else:
+                positions_by[sid] = parse_positions(
+                    p, classified, sid, window_start_s=start_s, window_end_s=end_s
+                )
+            nades_by[sid] = grenades_from_frame(
+                grenade_frame,
+                classified,
+                sid,
+                window_start_s=start_s,
+                window_end_s=end_s,
+            )
+            death_records = _parse_death_records(
+                evts, classified, sid, window_start_s=start_s, window_end_s=end_s
+            )
+            deaths_by[sid] = {num: dt for num, (dt, _tick) in death_records.items()}
+            pre_ticks = {
+                num: tick for num, (dt, tick) in death_records.items() if dt < start_s
+            }
+            if pre_ticks:
+                pre_window_ticks_by_sid[sid] = pre_ticks
+
+        if pre_window_ticks_by_sid:
+            death_positions_by_sid = (
+                _death_positions_from_frame(tick_frame, pre_window_ticks_by_sid)
+                if has_pos_cols
+                else _extract_death_positions(p, pre_window_ticks_by_sid)
             )
         else:
-            positions_by[sid] = parse_positions(
-                p, classified, sid, window_start_s=start_s, window_end_s=end_s
+            death_positions_by_sid = {}
+
+        results: dict[str, list] = {}
+        for sid in targets:
+            results[sid] = _merge_records(
+                positions_by[sid],
+                nades_by[sid],
+                deaths_by[sid],
+                death_positions=death_positions_by_sid.get(sid, {}),
+                classified=classified_by[sid],
+                start_off=start_off,
+                end_off=end_off,
             )
-        nades_by[sid] = grenades_from_frame(
-            grenade_frame,
-            classified,
-            sid,
-            window_start_s=start_s,
-            window_end_s=end_s,
-        )
-        death_records = _parse_death_records(
-            evts, classified, sid, window_start_s=start_s, window_end_s=end_s
-        )
-        deaths_by[sid] = {num: dt for num, (dt, _tick) in death_records.items()}
-        pre_ticks = {
-            num: tick for num, (dt, tick) in death_records.items() if dt < start_s
-        }
-        if pre_ticks:
-            pre_window_ticks_by_sid[sid] = pre_ticks
-
-    if pre_window_ticks_by_sid:
-        death_positions_by_sid = (
-            _death_positions_from_frame(tick_frame, pre_window_ticks_by_sid)
-            if has_pos_cols
-            else _extract_death_positions(p, pre_window_ticks_by_sid)
-        )
-    else:
-        death_positions_by_sid = {}
-
-    results: dict[str, list] = {}
-    for sid in targets:
-        results[sid] = _merge_records(
-            positions_by[sid],
-            nades_by[sid],
-            deaths_by[sid],
-            death_positions=death_positions_by_sid.get(sid, {}),
-            classified=classified_by[sid],
-            start_off=start_off,
-            end_off=end_off,
-        )
-    return results, p, evts, classified_by
+        return results, p, evts, classified_by
+    except _NON_CATCHABLE_BASE:
+        raise
+    except Exception:
+        raise
+    except BaseException as exc:
+        log.exception("Demo parser runtime panic on %s", path)
+        raise RuntimeError(f"Demo parser runtime panic ({type(exc).__name__}): {exc}") from None

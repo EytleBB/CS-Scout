@@ -2408,6 +2408,8 @@ def _run_local_demo_analysis(
             state["results"] = results
             state["failed"] = failed
         return True
+    except (KeyboardInterrupt, SystemExit, GeneratorExit):
+        raise
     except pipeline.AnalysisCancelled:
         with state_lock:
             state["status"] = "cancelled"
@@ -2418,7 +2420,7 @@ def _run_local_demo_analysis(
             state["status"] = "error"
             state["message"] = str(exc)
         return False
-    except Exception:
+    except BaseException:
         log.exception("Local demo analysis failed for session %s", session_id)
         with state_lock:
             state["status"] = "error"
@@ -2695,7 +2697,9 @@ def _run_pwa_manual_analysis(
             else:
                 state.pop("verify_only", None)
         return True
-    except Exception as exc:
+    except (KeyboardInterrupt, SystemExit, GeneratorExit):
+        raise
+    except BaseException as exc:
         from perfectworld_experiment.pipeline import AnalysisCancelled
 
         if isinstance(exc, AnalysisCancelled):
@@ -2770,13 +2774,15 @@ def _run_analysis(
             state["failed"] = failed
             message = str(state["message"])
         return True, message
+    except (KeyboardInterrupt, SystemExit, GeneratorExit):
+        raise
     except pipeline.AnalysisCancelled:
         with state_lock:
             state["status"] = "cancelled"
             state["message"] = "分析已取消，可重新开始"
             message = str(state["message"])
         return False, message
-    except Exception:
+    except BaseException:
         # Keep filesystem paths, upstream URLs and parser details in server
         # logs. /api/status is public so visitors can follow live progress.
         log.exception("Analysis failed")

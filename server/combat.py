@@ -7,11 +7,15 @@ import parse
 
 log = logging.getLogger("combat")
 
+_NON_CATCHABLE_BASE = (KeyboardInterrupt, SystemExit, GeneratorExit)
+
 def parse_combat_stats(path, steamid):
     """Parse one demo without allowing malformed combat data to abort a run."""
     try:
         return _parse_combat_stats(path, steamid)
-    except Exception as exc:
+    except _NON_CATCHABLE_BASE:
+        raise
+    except BaseException as exc:
         log.warning("combat parse failed %s: %s", path, exc)
         return None
 
@@ -21,7 +25,9 @@ def _parse_combat_stats(path, steamid):
     try:
         p = DemoParser(path)
         evts = dict(p.parse_events(parse._PARSE_EVENTS, other=["tick"]))
-    except Exception as e:
+    except _NON_CATCHABLE_BASE:
+        raise
+    except BaseException as e:
         log.warning(f"combat parse failed {path}: {e}")
         return None
 
@@ -69,7 +75,9 @@ def _scoreboard_frame(parser, events):
         sb = pd.DataFrame(
             parser.parse_ticks(["kills_total", "deaths_total", "steamid"], ticks=[last])
         )
-    except Exception as exc:
+    except _NON_CATCHABLE_BASE:
+        raise
+    except BaseException as exc:
         log.warning("scoreboard parse failed: %s", exc)
         return None
     required = {"steamid", "kills_total", "deaths_total"}
@@ -113,7 +121,9 @@ def _inventory_frame(parser, sample_ticks):
         df = pd.DataFrame(
             parser.parse_ticks(["inventory", "steamid"], ticks=sample_ticks)
         )
-    except Exception as exc:
+    except _NON_CATCHABLE_BASE:
+        raise
+    except BaseException as exc:
         log.warning("inventory parse failed while calculating AWP rate: %s", exc)
         return None
     required = {"tick", "steamid", "inventory"}

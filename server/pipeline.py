@@ -967,7 +967,9 @@ def _run_normal(
                     window_end_s=window_end_s,
                 )
                 records = assemble_round_offset(records or [], item["dem_idx"])
-            except Exception:
+            except (KeyboardInterrupt, SystemExit, GeneratorExit, AnalysisCancelled):
+                raise
+            except BaseException:
                 log.exception("Demo parse failed unexpectedly: %s", item["dem_file"])
                 continue
             if records:
@@ -985,13 +987,17 @@ def _run_normal(
                     parsed_stats.append(
                         combat.parse_combat_stats(dem_file, item["steamid"])
                     )
-                except Exception:
+                except (KeyboardInterrupt, SystemExit, GeneratorExit, AnalysisCancelled):
+                    raise
+                except BaseException:
                     log.exception(
                         "Combat parse failed unexpectedly: %s", dem_file
                     )
             try:
                 cstats = combat.aggregate_combat_stats(parsed_stats)
-            except Exception:
+            except (KeyboardInterrupt, SystemExit, GeneratorExit, AnalysisCancelled):
+                raise
+            except BaseException:
                 log.exception("Combat aggregation failed unexpectedly for %s", name)
                 cstats = None
             cstats = cstats or DEFAULT_COMBAT_STATS.copy()
@@ -1304,7 +1310,9 @@ def _parse_fast_demo_group_worker(
             window_start_s=window_start_s,
             window_end_s=window_end_s,
         )
-    except Exception:
+    except (KeyboardInterrupt, SystemExit, GeneratorExit, AnalysisCancelled):
+        raise
+    except BaseException:
         log.exception("Shared demo parse failed unexpectedly: %s", dem_file)
         parser = None
         events = None
@@ -1315,7 +1323,9 @@ def _parse_fast_demo_group_worker(
             stats_by = combat.parse_combat_stats_multi(
                 parser, events, steamids, classified_by
             )
-        except Exception:
+        except (KeyboardInterrupt, SystemExit, GeneratorExit, AnalysisCancelled):
+            raise
+        except BaseException:
             log.exception("Shared combat parse failed unexpectedly: %s", dem_file)
             stats_by = {}
 
@@ -1352,7 +1362,9 @@ def _parse_fast_demo_worker(
             window_end_s=window_end_s,
         )
         records = records or []
-    except Exception:
+    except (KeyboardInterrupt, SystemExit, GeneratorExit, AnalysisCancelled):
+        raise
+    except BaseException:
         log.exception("Demo parse failed unexpectedly: %s", dem_file)
         records = []
 
@@ -1362,7 +1374,9 @@ def _parse_fast_demo_worker(
             stats = combat.parse_combat_stats_from_context(
                 parser, events, steamid, classified=classified
             )
-        except Exception:
+        except (KeyboardInterrupt, SystemExit, GeneratorExit, AnalysisCancelled):
+            raise
+        except BaseException:
             log.exception("Combat parse failed unexpectedly: %s", dem_file)
     return {
         "demo_order": demo_order,

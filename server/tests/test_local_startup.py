@@ -445,3 +445,7 @@ def test_launcher_headless_smoke_subprocess_lifecycle(tmp_path):
 def test_tray_tooltip_formatting():
     assert tray.format_tooltip("2.5.0-alpha.4") == "CS-Scout v2.5.0-alpha.4"
     assert len(tray.format_tooltip("x" * 200)) <= 127
+
+
+def test_launcher_verify_parser_runtime():
+    launcher.verify_parser_runtime()

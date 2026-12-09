@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 import inspect
 import json
+import logging
 import multiprocessing
 import os
 from pathlib import Path
@@ -52,6 +53,9 @@ def _default_parse_workers(cpu_count: int) -> int:
 PWA_PARSE_WORKERS = _default_parse_workers(os.cpu_count() or 1)
 PWA_PARSE_MEMORY_PER_WORKER_MB = 2048
 PWA_PARSE_MEMORY_RESERVE_MB = 768
+
+log = logging.getLogger("pwa-pipeline")
+_NON_CATCHABLE_BASE = (KeyboardInterrupt, SystemExit, GeneratorExit)
 
 
 def _lower_worker_process_priority() -> None:
@@ -324,7 +328,10 @@ def _parse_single_target_demo(
                 window_start_s=start_s,
                 window_end_s=end_s,
             )
-        except Exception:
+        except (*_NON_CATCHABLE_BASE, AnalysisCancelled):
+            raise
+        except BaseException:
+            log.exception("Demo parse failed unexpectedly: %s", dem_file)
             records, parser, events, classified = [], None, None, None
         try:
             stats = (
@@ -334,7 +341,10 @@ def _parse_single_target_demo(
                 if parser is not None and events is not None
                 else None
             )
-        except Exception:
+        except (*_NON_CATCHABLE_BASE, AnalysisCancelled):
+            raise
+        except BaseException:
+            log.exception("Combat parse failed unexpectedly: %s", dem_file)
             stats = None
         return list(records or []), stats
 
@@ -346,11 +356,17 @@ def _parse_single_target_demo(
             window_start_s=start_s,
             window_end_s=end_s,
         ) or []
-    except Exception:
+    except (*_NON_CATCHABLE_BASE, AnalysisCancelled):
+        raise
+    except BaseException:
+        log.exception("Demo parse failed unexpectedly: %s", dem_file)
         records = []
     try:
         stats = combat.parse_combat_stats(dem_file, steamid)
-    except Exception:
+    except (*_NON_CATCHABLE_BASE, AnalysisCancelled):
+        raise
+    except BaseException:
+        log.exception("Combat parse failed unexpectedly: %s", dem_file)
         stats = None
     return list(records), stats
 
@@ -384,7 +400,10 @@ def _parse_demo_group_worker(
                 window_start_s=start_s,
                 window_end_s=end_s,
             )
-        except Exception:
+        except (*_NON_CATCHABLE_BASE, AnalysisCancelled):
+            raise
+        except BaseException:
+            log.exception("Shared demo parse failed unexpectedly: %s", dem_file)
             records_by = {}
             parser = None
             events = None
@@ -394,7 +413,10 @@ def _parse_demo_group_worker(
                 stats_by = combat.parse_combat_stats_multi(
                     parser, events, steamids, classified_by
                 )
-            except Exception:
+            except (*_NON_CATCHABLE_BASE, AnalysisCancelled):
+                raise
+            except BaseException:
+                log.exception("Shared combat parse failed unexpectedly: %s", dem_file)
                 stats_by = {}
         return [
             {
@@ -569,11 +591,17 @@ def run(
                     window_start_s=start_s,
                     window_end_s=end_s,
                 ) or []
-            except Exception:
+            except (*_NON_CATCHABLE_BASE, AnalysisCancelled):
+                raise
+            except BaseException:
+                log.exception("Demo parse failed unexpectedly: %s", dem_file)
                 records = []
             try:
                 stats = combat.parse_combat_stats(dem_file, safe_steamid)
-            except Exception:
+            except (*_NON_CATCHABLE_BASE, AnalysisCancelled):
+                raise
+            except BaseException:
+                log.exception("Combat parse failed unexpectedly: %s", dem_file)
                 stats = None
             if stats is not None:
                 parsed_stats.append(stats)
@@ -1219,7 +1247,10 @@ def run_roster(
                     _dem_file, targets = parse_futures[future]
                     try:
                         produced = future.result()
-                    except Exception:
+                    except (*_NON_CATCHABLE_BASE, AnalysisCancelled):
+                        raise
+                    except BaseException:
+                        log.exception("Perfect World demo worker failed unexpectedly")
                         produced = []
                     handle_group_entries(targets, produced, emit_progress_step=True)
             finally:

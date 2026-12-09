@@ -543,6 +543,21 @@ def configure_runtime_environment(
     os.environ["PYTHONUTF8"] = "1"
 
 
+def verify_parser_runtime() -> None:
+    """Verify demoparser2 and its hidden polars/pyarrow/pandas runtime chain."""
+    import demoparser2
+    import pandas
+    import polars
+    import pyarrow
+
+    if not hasattr(demoparser2, "DemoParser"):
+        raise RuntimeError("demoparser2.DemoParser is unavailable")
+    table = pyarrow.table({"tick": [1, 2], "steamid": ["1", "2"]})
+    frame = polars.from_arrow(table).to_pandas()
+    if not isinstance(frame, pandas.DataFrame) or len(frame) != 2:
+        raise RuntimeError("polars -> pandas conversion check failed")
+
+
 def wait_for_ready(
     port: int,
     server_thread: threading.Thread,
@@ -666,6 +681,15 @@ def main() -> int:
             log.warning("Available disk space is %s GB (< 16 GB recommended)", free_gb)
 
         configure_runtime_environment(dirs, bundle_root)
+
+        if headless:
+            try:
+                verify_parser_runtime()
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except BaseException:
+                log.exception("Headless smoke parser runtime check failed")
+                return 1
 
         import config
         import local_demo_pipeline

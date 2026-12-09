@@ -1633,3 +1633,67 @@ def test_auto_scout_service_tracks_per_player_progress_schema(monkeypatch):
         ]
     finally:
         service.stop()
+
+
+def test_auto_scout_transitions_to_error_when_run_raises_base_exception(monkeypatch):
+    class _FakePanicException(BaseException):
+        pass
+
+    monkeypatch.setattr(
+        "perfectworld_experiment.native_signer.get_dll_status",
+        lambda **_kwargs: {
+            "ready": True, "code": "ready", "message": "ready",
+            "path": "C:/client/plugin/PvpAlive.dll", "source": "test",
+        },
+    )
+    match = SimpleNamespace(
+        match_id="match-panic-1", map_name="de_mirage", players=[object()],
+    )
+    session = SimpleNamespace(account_steamid="76561198000000000")
+    local_active = SimpleNamespace(current_match=match, session=session)
+
+    class FakeFollower:
+        def __init__(self, *_args, **_kwargs):
+            self.state = SimpleNamespace(account_steamid=None)
+
+        def poll(self):
+            return False
+
+        def snapshot(self):
+            return local_active
+
+        def diagnostics(self):
+            return {"file_exists": True, "watching": "logs", "log_dir": "logs"}
+
+    def panicking_run(*_args, **_kwargs):
+        raise _FakePanicException("No module named 'polars'")
+
+    monkeypatch.setattr(
+        "perfectworld_experiment.web_server.wait_for_current_match",
+        lambda *_args, **_kwargs: local_active,
+    )
+    monkeypatch.setattr("perfectworld_experiment.web_server.LogFollower", FakeFollower)
+    monkeypatch.setattr(
+        "perfectworld_experiment.web_server.prepare_auto_state",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            players=[SimpleNamespace(nickname="Enemy1", steamid="76561198000000001")],
+        ),
+    )
+    monkeypatch.setattr("perfectworld_experiment.web_server.run_auto_state", panicking_run)
+
+    service = AutoScoutService(max_demos=3, auto_analyze=True)
+    service.start()
+    try:
+        deadline = time.monotonic() + 8.0
+        snap = None
+        while time.monotonic() < deadline:
+            snap = service.snapshot()
+            if snap["phase"] == "error":
+                break
+            time.sleep(0.05)
+        assert snap is not None
+        assert snap["phase"] == "error"
+        assert "No module named 'polars'" in str(snap["message"])
+        assert service._thread is not None and service._thread.is_alive()
+    finally:
+        service.stop()
